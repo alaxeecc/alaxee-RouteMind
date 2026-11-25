@@ -1,0 +1,140 @@
+package main
+
+import (
+	"testing"
+	"time"
+)
+
+func testEngine(t *testing.T, now time.Time) *Engine {
+	cfg := DefaultConfig()
+	cfg.DataDir = t.TempDir()
+	return &Engine{cfg: cfg, st: &State{Nodes: map[string]*NodeStat{}}, logf: func(string, ...any) {}, now: func() time.Time { return now }}
+}
+
+func TestScoreDecayAndFails(t *testing.T) {
+	now := time.Now()
+	e := testEngine(t, now)
+	e.st.Nodes["a"] = &NodeStat{EWMA: 40, Samples: 3, LastTested: now.Add(-time.Hour)}
+	e.st.Nodes["b"] = &NodeStat{EWMA: 40, Samples: 3, LastTested: now.Add(-7 * time.Hour)}
+	e.st.Nodes["c"] = &NodeStat{EWMA: 40, Samples: 3, LastTested: now.Add(-25 * time.Hour)}
+	e.st.Nodes["d"] = &NodeStat{EWMA: 40, Samples: 3, Fails: 2, LastTested: now}
+	if e.Score("a") != 40 || e.Score("b") != 30 || e.Score("c") != 20 || e.Score("d") != 0 {
+		t.Fatalf("scores: %v %v %v %v", e.Score("a"), e.Score("b"), e.Score("c"), e.Score("d"))
+	}
+	if e.Score("missing") != 0 {
+		t.Fatal("untested node must score 0")
+	}
+}
+
+func TestRecordEWMA(t *testing.T) {
+	e := testEngine(t, time.Now())
+	e.record("n", ProbeResult{Mbps: 10})
+	e.record("n", ProbeResult{Mbps: 30})
+	if got := e.st.Nodes["n"].EWMA; got != 20 {
+		t.Fatalf("ewma=%v", got)
+	}
+	e.record("n", ProbeResult{Err: errTest})
+	e.record("n", ProbeResult{Err: errTest})
+	if e.Score("n") != 0 {
+		t.Fatal("two consecutive failures must zero the score")
+	}
+	e.record("n", ProbeResult{Mbps: 30})
+	if e.Score("n") != 25 {
+		t.Fatalf("recovered score=%v", e.Score("n"))
+	}
+}
+
+type testErr struct{}
+
+func (testErr) Error() string { return "x" }
+
+var errTest = testErr{}
+
+func TestDecide(t *testing.T) {
+	start := time.Now()
+	now := start.Add(2 * time.Minute)
+	e := testEngine(t, now)
+	// 从没完整测过 → 马上完整测速（启动延迟过后）
+	if run, full := e.Decide(0, start); !run || !full {
+		t.Fatal("first run must be full")
+	}
+	if run, _ := e.Decide(0, now); run {
+		t.Fatal("must wait startup delay")
+	}
+	e.st.LastFull, e.st.LastRound, e.st.DownMark = now.Add(-time.Hour), now.Add(-61*time.Minute), 100
+	// 没用网 → 不测
+	if run, _ := e.Decide(100+1<<20, start); run {
+		t.Fatal("idle user must not trigger a round")
+	}
+	// 用了网，1 小时到了 → 快速复测
+	if run, full := e.Decide(100+30<<20, start); !run || full {
+		t.Fatal("active user must trigger quick round")
+	}
+	// 12 小时到了 → 完整测速
+	e.st.LastFull = now.Add(-13 * time.Hour)
+	if run, full := e.Decide(100+30<<20, start); !run || !full {
+		t.Fatal("must trigger full round after 12h")
+	}
+	// 内核重启，计数器变小
+	e.st.DownMark = 1 << 30
+	if run, _ := e.Decide(50<<20, start); !run {
+		t.Fatal("counter reset must be treated as fresh usage")
+	}
+}
+
+func TestChooseTargetsExplores(t *testing.T) {
+	now := time.Now()
+	e := testEngine(t, now)
+	v := &groupsView{alive: map[string]bool{}}
+	for _, n := range []string{"n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "dead"} {
+		v.nodes = append(v.nodes, n)
+		v.alive[n] = n != "dead"
+	}
+	for i, n := range []string{"n1", "n2", "n3", "n4", "n5", "n6"} {
+		e.st.Nodes[n] = &NodeStat{EWMA: float64(60 - i*10), Samples: 1, LastTested: now.Add(-time.Duration(i) * time.Minute)}
+	}
+	got := e.chooseTargets(v, false)
+	want := []string{"n1", "n2", "n3", "n4", "n5", "n7", "n8"} // 前 5 + 2 个从没测过的
+	if len(got) != len(want) {
+		t.Fatalf("got %v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v want %v", got, want)
+		}
+	}
+	if full := e.chooseTargets(v, true); len(full) != 8 {
+		t.Fatalf("full round must test all alive nodes, got %v", full)
+	}
+}
+
+func TestSteerHysteresis(t *testing.T) {
+	now := time.Now()
+	e := testEngine(t, now)
+	v := &groupsView{nodes: []string{"a", "b", "c", "d"}, alive: map[string]bool{}, fallback: "SMART", topAll: map[string]map[string]bool{}, topNow: map[string]string{}}
+	set := func(n string, m float64) { e.st.Nodes[n] = &NodeStat{EWMA: m, Samples: 1, LastTested: now} }
+	set("a", 30)
+	set("b", 20)
+	set("c", 10)
+	if err := e.Steer(v); err != nil {
+		t.Fatal(err)
+	}
+	if e.st.Top[0] != "a" || e.st.Top[1] != "b" || e.st.Top[2] != "c" {
+		t.Fatalf("top=%v", e.st.Top)
+	}
+	set("d", 33) // 只快 10%：第 1 名不换，但进前三
+	_ = e.Steer(v)
+	if e.st.Top[0] != "a" || e.st.Top[1] != "d" {
+		t.Fatalf("hysteresis failed: %v", e.st.Top)
+	}
+	set("d", 40) // 快 33%：换
+	_ = e.Steer(v)
+	if e.st.Top[0] != "d" || e.st.Top[1] != "a" {
+		t.Fatalf("challenger should win: %v", e.st.Top)
+	}
+	e.st.Nodes["d"].Fails = 2 // 第 1 名挂了：马上换
+	_ = e.Steer(v)
+	if e.st.Top[0] != "a" {
+		t.Fatalf("dead incumbent must be replaced: %v", e.st.Top)
+	}
+}
