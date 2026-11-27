@@ -194,7 +194,14 @@ func install(self string) error {
 		return err
 	}
 	if !strings.EqualFold(filepath.Clean(self), filepath.Clean(dst)) {
-		if err := copyFile(self, dst); err != nil {
+		var err error
+		for i := 0; i < 8; i++ { // 刚结束的旧版可能还没完全退出，文件被占用，多试几次
+			if err = copyFile(self, dst); err == nil {
+				break
+			}
+			time.Sleep(time.Second)
+		}
+		if err != nil {
 			return fmt.Errorf("复制程序失败：%w", err)
 		}
 	}
@@ -211,8 +218,13 @@ func install(self string) error {
 	return nil
 }
 
-func uninstall(self string) error {
+// stopRunning：结束正在后台运行的助手（不包括自己）。
+func stopRunning() {
 	_ = hidden(exec.Command("taskkill.exe", "/F", "/IM", exeName, "/FI", fmt.Sprintf("PID ne %d", os.Getpid()))).Run()
+}
+
+func uninstall(self string) error {
+	stopRunning()
 	_ = hidden(exec.Command("reg.exe", "delete", runKey, "/v", runValue, "/f")).Run()
 	dir := dataDir()
 	if strings.HasPrefix(strings.ToLower(filepath.Clean(self)), strings.ToLower(filepath.Clean(dir))+`\`) {

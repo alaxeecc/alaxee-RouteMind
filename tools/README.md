@@ -63,7 +63,9 @@ python tools\diag_readonly.py --url http://127.0.0.1:9090 --secret 你的secret
 - 安装：双击 `helper/release/routemind-helper.exe` 一次。它会复制到 `%LOCALAPPDATA%\RouteMind\`，并设为开机自启（注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 里的 `RouteMind`）。
 - 看状态：`%LOCALAPPDATA%\RouteMind\status.txt`（当前排名），`log.txt`（每轮测速记录）。
 - 卸载：再双击一次，选「是」。三个分组会交还给 Smart，自启项和文件夹会删掉。
-- 流量：第一次完整测速每个节点约 4 MB；之后只在你用网时，每小时复测 7 个节点（每个最多 8 MB），每 12 小时完整测一轮（88 个节点约 300 MB）。你正在大量下载时会自动推迟。
+- 什么时候测：只在你没在用网时（上一分钟平均 < 150 KB/s）。测到一半你开始上网，会在 2 秒内停下，等你空闲了再接着测剩下的节点。
+- 流量：完整测速每个节点最多 3 MB（88 个节点约 200 MB，每 12 小时一轮，可以分几次测完）；你用过网后，每小时复测 7 个节点（每个最多 6 MB）。
+- 升级：双击新版 exe，会自动替换正在运行的旧版，测速成绩保留。
 
 开发：
 ```

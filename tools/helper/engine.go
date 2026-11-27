@@ -44,8 +44,11 @@ type Config struct {
 	Timeout      time.Duration
 	QuickEvery   time.Duration
 	FullEvery    time.Duration
-	ActiveBytes  int64 // 距离上次测速，用户至少用了这么多流量才算「在用网」
-	BusyRate     float64
+	ActiveBytes  int64   // 距离上次测速，用户至少用了这么多流量，才值得再测
+	IdleRate     float64 // 用户下载速度低于这个（字节/秒）才算「没在用网」，才开始测
+	IdleMinute   float64 // 上一分钟的平均下载速度也要低于这个
+	YieldRate    float64 // 测速途中，两次测速的间隙里发现用户流量超过这个，就马上停
+	Gap          time.Duration
 	StartupDelay time.Duration
 	Tick         time.Duration
 	TopK         int
@@ -60,17 +63,20 @@ func DefaultConfig() Config {
 			"http://cachefly.cachefly.net/100mb.test",
 			"https://speedtest.fremont.linode.com/100MB-fremont.bin",
 		},
-		Streams:      3,
-		QuickBytes:   8 << 20,
-		FullBytes:    4 << 20,
-		QuickDur:     4 * time.Second,
-		FullDur:      3 * time.Second,
+		Streams:      2,
+		QuickBytes:   6 << 20,
+		FullBytes:    3 << 20,
+		QuickDur:     3 * time.Second,
+		FullDur:      2500 * time.Millisecond,
 		Timeout:      6 * time.Second,
 		QuickEvery:   60 * time.Minute,
 		FullEvery:    12 * time.Hour,
 		ActiveBytes:  20 << 20,
-		BusyRate:     1.5 * 1024 * 1024,
-		StartupDelay: 60 * time.Second,
+		IdleRate:     100 << 10,
+		IdleMinute:   150 << 10,
+		YieldRate:    60 << 10,
+		Gap:          1500 * time.Millisecond,
+		StartupDelay: 3 * time.Minute,
 		Tick:         time.Minute,
 		TopK:         5,
 		Explore:      2,
@@ -88,6 +94,7 @@ type NodeStat struct {
 type State struct {
 	Nodes     map[string]*NodeStat `json:"nodes"`
 	LastFull  time.Time            `json:"last_full"`
+	FullStart time.Time            `json:"full_start"` // 非零 = 有一轮完整测速做到一半（被用户用网打断），下次接着测
 	LastRound time.Time            `json:"last_round"`
 	DownMark  int64                `json:"down_mark"`
 	Top       []string             `json:"top"`
@@ -101,10 +108,17 @@ type Engine struct {
 	logf  func(string, ...any)
 	now   func() time.Time
 	probe func(context.Context, ProbeSpec) ProbeResult
+
+	yield     bool  // 测速途中给用户让路（--once 调试时关掉）
+	prevTotal int64 // 上一次检查时的下载总量（判断上一分钟用户有没有在用网）
+	prevAt    time.Time
 }
 
+// ErrYield：测到一半发现用户在用网，主动让路。
+var ErrYield = errors.New("你在用网，先暂停测速，等你空闲了再接着测")
+
 func NewEngine(cfg Config, ctl *Ctl, logger *log.Logger) *Engine {
-	e := &Engine{cfg: cfg, ctl: ctl, logf: logger.Printf, now: time.Now, probe: Probe}
+	e := &Engine{cfg: cfg, ctl: ctl, logf: logger.Printf, now: time.Now, probe: Probe, yield: true}
 	e.st = e.loadState()
 	return e
 }
@@ -248,7 +262,15 @@ func (e *Engine) chooseTargets(v *groupsView, full bool) []string {
 		}
 	}
 	if full {
-		return alive
+		// 完整测速可以分几次做完：只测这一轮还没测到的，最久没测的排前面
+		var todo []string
+		for _, n := range alive {
+			if s := e.st.Nodes[n]; s == nil || e.st.FullStart.IsZero() || !s.LastTested.After(e.st.FullStart) {
+				todo = append(todo, n)
+			}
+		}
+		sort.SliceStable(todo, func(i, j int) bool { return e.lastTested(todo[i]).Before(e.lastTested(todo[j])) })
+		return todo
 	}
 	ranked := append([]string(nil), alive...)
 	sort.SliceStable(ranked, func(i, j int) bool { return e.Score(ranked[i]) > e.Score(ranked[j]) })
@@ -270,20 +292,36 @@ func (e *Engine) chooseTargets(v *groupsView, full bool) []string {
 			rest = append(rest, n)
 		}
 	}
-	sort.SliceStable(rest, func(i, j int) bool {
-		ti, tj := time.Time{}, time.Time{}
-		if s := e.st.Nodes[rest[i]]; s != nil {
-			ti = s.LastTested
-		}
-		if s := e.st.Nodes[rest[j]]; s != nil {
-			tj = s.LastTested
-		}
-		return ti.Before(tj)
-	})
+	sort.SliceStable(rest, func(i, j int) bool { return e.lastTested(rest[i]).Before(e.lastTested(rest[j])) })
 	for i := 0; i < e.cfg.Explore && i < len(rest); i++ {
 		out = append(out, rest[i])
 	}
 	return out
+}
+
+func (e *Engine) lastTested(n string) time.Time {
+	if s := e.st.Nodes[n]; s != nil {
+		return s.LastTested
+	}
+	return time.Time{}
+}
+
+// userBusy：不测速的时候量一小段时间的下载量，这时的流量全是用户自己的。
+func (e *Engine) userBusy(ctx context.Context) bool {
+	a, err := e.ctl.DownloadTotal()
+	if err != nil {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return true
+	case <-time.After(e.cfg.Gap):
+	}
+	b, err := e.ctl.DownloadTotal()
+	if err != nil {
+		return false
+	}
+	return float64(b-a)/e.cfg.Gap.Seconds() > e.cfg.YieldRate
 }
 
 func (e *Engine) Round(ctx context.Context, full bool) error {
@@ -291,8 +329,15 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 	if err != nil {
 		return err
 	}
+	if full && e.st.FullStart.IsZero() {
+		e.st.FullStart = e.now()
+	}
 	targets := e.chooseTargets(v, full)
 	if len(targets) == 0 {
+		if full { // 上次已经测到最后一个了
+			e.st.LastFull, e.st.FullStart = e.now(), time.Time{}
+			return e.Steer(v)
+		}
 		return errors.New("没有可测的节点")
 	}
 	kind := "快速复测"
@@ -310,11 +355,21 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 		return err
 	}
 	e.logf("%s开始：%d 个节点，测试文件 %s", kind, len(targets), u)
-	okCount := 0
+	okCount, done := 0, 0
 	for _, n := range targets {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		// 每测一个节点前先停一下，看看用户是不是开始用网了；是的话马上让路
+		if e.yield && e.userBusy(ctx) {
+			e.st.LastRound = e.now()
+			e.logf("%s暂停：已测 %d / %d，%v", kind, done, len(targets), ErrYield)
+			if err := e.Steer(v); err != nil {
+				return err
+			}
+			return ErrYield
+		}
+		done++
 		if err := e.ctl.Select(GroupProbe, n); err != nil {
 			return err
 		}
@@ -331,7 +386,7 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 	}
 	e.st.LastRound = e.now()
 	if full {
-		e.st.LastFull = e.st.LastRound
+		e.st.LastFull, e.st.FullStart = e.st.LastRound, time.Time{}
 	}
 	e.logf("%s结束：成功 %d / %d", kind, okCount, len(targets))
 	return e.Steer(v)
@@ -361,7 +416,7 @@ func (e *Engine) Steer(v *groupsView) error {
 	want := make([]string, len(TopGroups))
 	// 第 1 名防抖：现任还在前列，且挑战者快不到 20%，就不换
 	cur := ""
-	if len(e.st.Top) > 0 {
+	if len(e.st.Top) > 0 && e.st.Top[0] != v.fallback {
 		cur = e.st.Top[0]
 	}
 	if len(rank) > 0 {
@@ -473,8 +528,8 @@ func (e *Engine) Decide(down int64, started time.Time) (run bool, full bool) {
 		used = down
 	}
 	active := used >= e.cfg.ActiveBytes
-	if e.st.LastFull.IsZero() {
-		return true, true
+	if e.st.LastFull.IsZero() || !e.st.FullStart.IsZero() {
+		return true, true // 从没测完过，或者上一轮完整测速被打断了：接着测
 	}
 	if !active {
 		return false, false
@@ -523,23 +578,31 @@ func (e *Engine) Run(ctx context.Context) {
 		if err != nil {
 			continue
 		}
+		// 上一分钟用户的平均下载速度（内核重启、计数变小时当作 0）
+		minuteRate := 0.0
+		if !e.prevAt.IsZero() && down >= e.prevTotal {
+			if sec := e.now().Sub(e.prevAt).Seconds(); sec > 0 {
+				minuteRate = float64(down-e.prevTotal) / sec
+			}
+		}
+		e.prevTotal, e.prevAt = down, e.now()
 		run, full := e.Decide(down, started)
 		if !run {
 			continue
 		}
+		if minuteRate > e.cfg.IdleMinute {
+			continue // 刚才还在用网（看视频、下载、刷网页），不打扰
+		}
 		rate, _, err := e.trafficRate(ctx)
-		if err != nil {
+		if err != nil || rate > e.cfg.IdleRate {
 			continue
 		}
-		if rate > e.cfg.BusyRate {
-			e.logf("你正在大量下载（%.1f MB/s），推迟测速", rate/1024/1024)
-			continue
-		}
-		if err := e.Round(ctx, full); err != nil {
+		if err := e.Round(ctx, full); err != nil && !errors.Is(err, ErrYield) {
 			e.logf("测速中断：%v", err)
 		}
 		if d, err := e.ctl.DownloadTotal(); err == nil {
 			e.st.DownMark = d // 测速自己用掉的流量不算「用户在用网」
+			e.prevTotal, e.prevAt = d, e.now()
 		}
 		e.saveState()
 	}

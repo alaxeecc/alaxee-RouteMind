@@ -38,3 +38,5 @@ func messageBox(title, text string, yesNo bool) bool {
 }
 func install(self string) error   { return fmt.Errorf("只支持 Windows") }
 func uninstall(self string) error { return fmt.Errorf("只支持 Windows") }
+
+func stopRunning() {}

@@ -30,6 +30,9 @@ import (
 
 const title = "RouteMind 测速助手"
 
+// Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
+const Version = "2"
+
 func main() {
 	var (
 		run       = flag.Bool("run", false, "后台运行")
@@ -53,6 +56,7 @@ func main() {
 	}
 	if *fast {
 		cfg.StartupDelay, cfg.Tick, cfg.QuickEvery, cfg.ActiveBytes = 0, 2*time.Second, 5*time.Second, 0
+		cfg.Gap = 500 * time.Millisecond
 	}
 	_ = os.MkdirAll(cfg.DataDir, 0o755)
 	self, _ := os.Executable()
@@ -90,7 +94,10 @@ func runBackground(cfg Config, once bool) {
 	}
 	defer release()
 	logger := newLogger(cfg, once)
-	logger.Printf("==== 测速助手启动（数据目录 %s）====", cfg.DataDir)
+	logger.Printf("==== 测速助手第 %s 版启动（数据目录 %s）====", Version, cfg.DataDir)
+	if !once {
+		_ = os.WriteFile(filepath.Join(cfg.DataDir, "version.txt"), []byte(Version), 0o644)
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -115,6 +122,7 @@ func runBackground(cfg Config, once bool) {
 	logger.Printf("已连上内核：%s", ctl.Desc)
 	e := NewEngine(cfg, ctl, logger)
 	if once {
+		e.yield = false
 		if err := e.Round(ctx, true); err != nil {
 			logger.Printf("测速失败：%v", err)
 			os.Exit(1)
@@ -127,6 +135,18 @@ func runBackground(cfg Config, once bool) {
 }
 
 func interactive(cfg Config, self string) {
+	if instanceRunning() && installedVersion(cfg) != Version {
+		// 正在运行的是旧版：直接换成新版，测速成绩保留
+		stopRunning()
+		time.Sleep(time.Second)
+		if err := install(self); err != nil {
+			messageBox(title, "升级失败："+err.Error(), false)
+			return
+		}
+		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
+			"这一版只在你没在用网的时候测速；你一开始上网，它会马上停下来，等你空闲了再接着测。", false)
+		return
+	}
 	if instanceRunning() {
 		if messageBox(title, "测速助手已经在后台运行了。\n\n要卸载它吗？\n（卸载后，下载和视频会交还给 Smart 自动选择）", true) {
 			doUninstall(cfg, self)
@@ -150,8 +170,9 @@ func interactive(cfg Config, self string) {
 		return
 	}
 	messageBox(title, fmt.Sprintf("安装完成，已经在后台运行，以后开机会自动运行。\n\n"+
-		"大约 1 分钟后开始第一次完整测速，要几分钟，期间网速可能略受影响。\n"+
-		"测完后，Clash Party「代理」页面的「测速第1名」分组会显示它选出的最快节点。\n\n"+
+		"它只在你没在用网的时候测速；你一开始上网，它会马上停下来，等你空闲了再接着测。\n"+
+		"第一次要把所有节点测一遍，可能要分几次、几个小时才测完；测完一部分就会先用起来。\n"+
+		"之后，Clash Party「代理」页面的「测速第1名」分组会显示它选出的最快节点。\n\n"+
 		"测速结果：%s\n要卸载：再双击一次这个程序。", filepath.Join(cfg.DataDir, "status.txt")), false)
 }
 
@@ -164,4 +185,12 @@ func doUninstall(cfg Config, self string) {
 		e.Reset()
 	}
 	messageBox(title, "已卸载。下载和视频已交还给 Smart 自动选择。\n\n如果也不想要相关规则了，把覆写换回旧版即可（不换也不影响上网）。", false)
+}
+
+func installedVersion(cfg Config) string {
+	b, err := os.ReadFile(filepath.Join(cfg.DataDir, "version.txt"))
+	if err != nil {
+		return "1" // 第 1 版还不写这个文件
+	}
+	return strings.TrimSpace(string(b))
 }

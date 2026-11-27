@@ -52,7 +52,7 @@ var errTest = testErr{}
 
 func TestDecide(t *testing.T) {
 	start := time.Now()
-	now := start.Add(2 * time.Minute)
+	now := start.Add(5 * time.Minute)
 	e := testEngine(t, now)
 	// 从没完整测过 → 马上完整测速（启动延迟过后）
 	if run, full := e.Decide(0, start); !run || !full {
@@ -75,6 +75,13 @@ func TestDecide(t *testing.T) {
 	if run, full := e.Decide(100+30<<20, start); !run || !full {
 		t.Fatal("must trigger full round after 12h")
 	}
+	// 完整测速被打断过 → 即使没用网也接着测
+	e.st.LastFull, e.st.FullStart = now.Add(-time.Hour), now.Add(-10*time.Minute)
+	if run, full := e.Decide(100, start); !run || !full {
+		t.Fatal("interrupted full round must resume")
+	}
+	e.st.FullStart = time.Time{}
+	e.st.LastFull = now.Add(-13 * time.Hour)
 	// 内核重启，计数器变小
 	e.st.DownMark = 1 << 30
 	if run, _ := e.Decide(50<<20, start); !run {
@@ -136,5 +143,18 @@ func TestSteerHysteresis(t *testing.T) {
 	_ = e.Steer(v)
 	if e.st.Top[0] != "a" {
 		t.Fatalf("dead incumbent must be replaced: %v", e.st.Top)
+	}
+}
+
+func TestFullRoundResumes(t *testing.T) {
+	now := time.Now()
+	e := testEngine(t, now)
+	v := &groupsView{nodes: []string{"a", "b", "c", "d"}, alive: map[string]bool{"a": true, "b": true, "c": true, "d": true}}
+	e.st.FullStart = now.Add(-10 * time.Minute)
+	e.st.Nodes["a"] = &NodeStat{EWMA: 10, Samples: 1, LastTested: now.Add(-5 * time.Minute)} // 这一轮已测
+	e.st.Nodes["c"] = &NodeStat{EWMA: 10, Samples: 1, LastTested: now.Add(-48 * time.Hour)}  // 很久以前测过
+	got := e.chooseTargets(v, true)
+	if len(got) != 3 || got[0] != "b" || got[1] != "d" || got[2] != "c" {
+		t.Fatalf("resume order wrong: %v", got)
 	}
 }
