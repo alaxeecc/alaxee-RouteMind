@@ -1,0 +1,356 @@
+# 实际环境观察记录
+
+> 来源：用户截图（Clash Party「代理组与节点」页面，2026-11-22）+ 对照用户**同一版本**内核与 Clash Party 的源码逐行核实。
+> 不含订阅地址、节点凭据、Controller 密钥。节点名只记录家族前缀。
+
+## 1. 截图里能确定的事
+
+| 项目 | 观察值 | 含义 |
+|---|---|---|
+| 内核版本 | `alpha-smart-6a80483` | 正好是 vernesong/mihomo `Alpha` 分支最新提交 `6a80483`（2026-11-18），下面的源码结论都基于这个版本 |
+| 主分组 | `SMART-NEXUS`，类型 Smart，当前值 `Smart - Select` | 源码 `smart.go: Now()`：没有钉住任何节点时才返回 `"Smart - Select"`。**→ Smart 正在自动选，没被手动固定** |
+| 分组名 | 没有 `(Smart Group)` 后缀 | 这是配置里原生写的 smart 组，不是 Clash Party 从 url-test 转换来的 |
+| 节点数 | 88 | 偏多 |
+| 节点协议 | 全部 VLESS，全部标 xudp | — |
+| 模式 | 规则模式；系统代理 开；虚拟网卡(TUN) 关；嗅探 关；DNS 开 | 不走系统代理的 App 不会被代理 |
+| 代理组总数 | 8 | 见下方「8 个分组」 |
+
+### 节点池其实是两个"家族"（列表按延迟从低到高排）
+
+| 家族 | 名字特征 | 截图里的延迟 | 数量（估） |
+|---|---|---|---|
+| A | `[Alaxee] 天诚优选1 \| JP/KR/HK/SG …` | 51 – 105 ms | ~21 |
+| B | `[Pages] 优选IPv4_LAX/FRA …`、`[Pages] 优选域名 …`、`[Alaxee] JP 电信优选[某域名]` | 173 ms 起（其中一个电信优选 91 ms） | Pages 约 18 个；电信优选数量未知 |
+
+> 更正（看到第二张截图后）：88 个里排在 216 ms 之后、截图没露出名字的那 50 多个，**大部分属于 ALAXEE 订阅**（ALAXEE-SUB-GROUP 有 68 项，PAGES-SUB-GROUP 只有 19 项，且每个组都含一个 DIRECT）。所以「慢的那批 ≈ 66 个 Cloudflare 节点」的说法不准确：Cloudflare 风格的 Pages 节点约 18 个，其余慢节点名字未知。优先级覆写只按名字压低 `Pages` 和 `电信优选`，其余节点交给 Smart 按延迟自己判断。
+
+### 8 个分组（第二张截图）
+
+| 分组 | 类型 | 当前选中 | 项数 |
+|---|---|---|---|
+| SMART-NEXUS | Smart | Smart - Select（自动） | 88 |
+| ALAXEE-SUB-GROUP | Selector | DIRECT | 68 |
+| PAGES-SUB-GROUP | Selector | DIRECT | 19 |
+| STRAWBERRY-SUB-GROUP | Selector | DIRECT | 3 |
+| VPS-MANUAL | Selector | Alaxee-VPS-B | 3 |
+| MANUAL-SELECT | Selector | SMART-NEXUS | 6 |
+| PROXY | Selector | SMART-NEXUS | 7 |
+| GLOBAL | Selector | **REJECT** | 11 |
+
+- 没有任何 url-test / load-balance 组 → Clash Party 走的是「找到现成 smart 组 + 改写规则」那条路。
+- 没有「国内直连」「广告拦截」「AI 专用」这类分组 → 第 3 节担心的大部分后果**不成立**。
+- 主要入口 PROXY 和 MANUAL-SELECT 本来就选的 SMART-NEXUS → 改写前后流量走向基本一样。
+- 唯一可能被改写影响的：如果有规则原本专门指向 VPS-MANUAL 或某个 SUB-GROUP，现在也会改走 SMART-NEXUS。无法从截图确认，影响面小。
+- **GLOBAL 当前是 REJECT**：只在点了「全局」模式时生效，届时会拦截所有流量。规则模式下无影响。
+
+B 家族的命名方式（“优选 IP / 优选域名 / Pages”）非常像 Cloudflare Workers / Pages 一类搭法。**这一点是从名字推断的，未核实。** 如果属实，这类节点常见的问题是：
+- 真正的 UDP 基本走不通（标了 xudp 也一样）；
+- 访问同样托管在 Cloudflare 上的网站时可能失败（除非配了中转 IP）；
+- 出口 IP 经常变，长连接（看视频）容易断。
+
+这些都和"偶尔打不开 / 视频卡"对得上，但需要实际连接记录才能坐实。
+
+## 2. 从源码核实的 Smart 行为（版本 6a80483）
+
+1. **按网站分别学习**：每个目标站点（或 ASN）单独记账，选出最多 10 个候选（`maxSelected = 10`），一次**同时拨 5 个**（`parallelDials = 5`），谁先通用谁，然后对这个站点"粘住"赢家。
+2. **新网站（没有历史数据）时**：候选按「节点优先级系数 → 测速延迟」排序。**只要设了优先级，系数比延迟优先**——系数高的节点会整体排在前面。
+3. **`policy-priority` 方向**：`>1` 抬高，`<1` 压低，默认 1。格式 `规则:系数;规则:系数`，按节点名匹配，第一个命中的生效。系数同时乘在权重上（LightGBM 开着时也一样）。
+   - 注意：解析时会先去掉反斜杠再当正则编译，所以 `[Pages]` 这种带方括号的写法会被当成"字符集"误匹配几乎所有节点。**要写成不带方括号的 `Pages`。**
+4. 还内置了：卡顿检测、出口异常检测、丢包/失败拉黑与恢复、MAD 异常波动判断。它比官方文档描述的复杂得多。
+
+## 3. 一个新发现的隐患：「使用自动 Smart 规则覆写」会改写规则
+
+来源：Clash Party 源码 `src/main/config/smartOverride.ts`，以及界面提示原文：
+
+> 替换 url-test 和 load-balance 为 Smart 规则组；**如果没有上述规则组，则提取订阅中的所有节点，并替换默认规则**
+
+具体逻辑：
+- **如果配置里有 url-test / load-balance 组**：只把它们改成 smart 并加 `(Smart Group)` 后缀，规则不动。无害。
+- **如果没有**（只找到现成的 smart 组，比如 `SMART-NEXUS`）：把**所有**规则的目标，除了字面写成 `DIRECT / REJECT / REJECT-DROP / PASS / COMPATIBLE` 的，**全部改指向这个 smart 组**。
+
+可能的后果（取决于配置里其余 7 个组是什么）：
+- 原本指向「全球直连」这类**组**的国内网站 → 被送去日本/韩国绕一圈 → 国内网页/App 变慢、国内视频卡；
+- 原本指向「广告拦截」组的规则 → 失效；
+- 原本指向「AI / 美国」专用组的网站 → 被送进含香港节点的 Smart → 某些服务直接拒绝。
+
+**结论（第二张截图后）：基本未命中，不需要关这个开关。** 详见第 1 节「8 个分组」。
+
+执行顺序（`src/main/core/factory.ts`）：用户自己的覆写 → 规则覆写 → **Smart 自动覆写最后执行**。Smart 自动覆写只在 `policy-priority` 为空时才写入空值，所以用户覆写里设的优先级不会被冲掉。
+
+## 4. 用户确认的节点构成（第三次对话）
+
+用户原话要点：88 个节点里约 67 个是 Cloudflare 节点（由 edgetunnel 和另一个 CF 项目创建）；另有 1 个机场订阅（几个节点）；2 台 VPS，其中 1 台近期莫名不能用，另 1 台正常（即 VPS-MANUAL 当前选中的 Alaxee-VPS-B）。
+
+结合分组数量：ALAXEE-SUB-GROUP 67 + PAGES-SUB-GROUP 18（各去掉一个 DIRECT）≈ 85 个都在 Cloudflare 上，**真正不走 Cloudflare 的只有 ~2 个机场节点 + 1 台能用的 VPS**。第 1 节里「天诚优选」那批低延迟节点，也是 Cloudflare 节点（用的是低延迟的优选入口 IP）。
+
+### 这对「智能选节点」意味着什么
+
+在 85 个 Cloudflare 节点之间挑，变的主要是「从用户家到 Cloudflare 的入口」，出口那一段都是 Cloudflare 的网络，共享同一组限制（Cloudflare 官方文档已核实）：
+
+| 限制 | 出处 | 对体验的影响 |
+|---|---|---|
+| Workers 出站 TCP **不能连 Cloudflare 自己的 IP 段** | developers.cloudflare.com/workers/runtime-apis/tcp-sockets/ →「Outbound TCP sockets to Cloudflare IP ranges are blocked」 | 大量网站本身就托管在 Cloudflare 上。edgetunnel 这类项目靠一个中转地址（PROXYIP）绕过；中转慢或失效 → 这些网站慢、打不开、要刷新 |
+| 不支持 UDP 出站（`connect()` 只有 TCP） | 同上 | 语音/视频通话、游戏类 UDP 流量走不通 |
+| 免费版每天 100,000 次请求 | developers.cloudflare.com/workers/platform/limits/ | 每条新连接都算一次请求；超了以后，这个账号下的节点当天全挂 |
+
+结论：
+- 节点选择**的天花板被 Cloudflare 的共同限制压住了**，在 Cloudflare 节点之间再怎么挑也绕不开这三条。
+- 池子里那 ~3 个非 Cloudflare 节点是唯一能兜住这三类情况的后备。Smart 按网站分别学习（第 2 节），理论上会学到「某些网站只有走它们才通」。**它们必须留在 SMART-NEXUS 里，并且保持可用。**
+- 「偶尔打不开 / 要刷新几次」的头号嫌疑从「选错节点」改为「Cloudflare 网站 + 中转地址质量」。需要连接记录才能坐实。
+
+### 第三张截图里的变化
+
+- 左上角当前配置变成了 **edgetunnel**（之前是本地的 Alaxee-Merged-Mihomo），代理组数 8 → 9，「DNS 覆写」变成关闭。
+- 覆写页面已有一个 Clash Party 自动生成的 **Smart Core Override**（来自「使用自动 Smart 规则覆写」开关），保持开启即可。
+- 用户粘贴的 v1 脚本执行成功，但日志里没有「已设置节点优先级」→ 当时配置里没有 smart 类型的分组（推测 edgetunnel 配置里是 url-test，要等 Smart Core Override 最后一步才转成 smart）。已改为 v2。
+- 如果当前用的是 edgetunnel 配置，里面很可能只有 edgetunnel 自己的节点，**连那 ~3 个非 Cloudflare 后备都没有**。
+
+## 5. 第四次对话：v2 生效 + 用户要求重写配置
+
+### v2 执行日志（第四张截图）
+v2 在当前配置里生效：`♻️ 自动选择 (url-test)`、`负载均衡 (load-balance)` 已写入优先级。日志里看到的分组还有 `故障转移 (fallback)`、`🎯 全球直连`、`全球拦截`、`🐟 漏网之鱼`、`CloudFlareCDN`（均为 select），这是 **edgetunnel 订阅自带的配置**，不是用户让 AI 合并的 Alaxee-Merged-Mihomo（后者的分组是 SMART-NEXUS / ALAXEE-SUB-GROUP / …）。用户以为自己在用合并配置，实际还停在 edgetunnel 配置上。
+
+在 edgetunnel 配置下，Smart Core Override 走「转换」分支：url-test / load-balance 改成 smart 并改名加 `(Smart Group)`，规则不改写。流量是否真的进 Smart，取决于外层 select 分组当前选了什么。
+
+### 用户请求
+「帮我检查 AI 写的合并配置，看有没有优化的地方，重新写一个；我可以把订阅和节点信息给你。」
+
+### 决定：不让用户发订阅地址和节点信息
+- 订阅地址 / UUID 就是钥匙，发到对话里有泄露风险，也违反本项目「不存凭据」的约束。
+- 也没必要：优化做成**覆写脚本**，直接套在用户电脑上已有的合并配置上，节点信息不离开本机；开关一拨就能对比新旧，随时撤销。
+- 为此 v3 = v2 + 只读体检：把配置**结构**打印到执行日志（订阅源类型、节点家族和是否像 CF、分组、规则汇总、DNS），**不打印**地址、UUID、密码、密钥、服务器 IP。已用含假凭据的样例配置验证输出里不含任何凭据。
+
+### 重写方向草案（拿到体检结果后定稿）
+1. **Cloudflare 上的网站优先走非 CF 节点**：新增一个 Smart 分组，成员相同，但用 `policy-priority` 把 VPS / 机场节点抬高（新网站排序时系数先于延迟，见第 2 节）；规则用 Cloudflare 官方 IP 段（`IP-CIDR`，列表见第 6 节）指向该分组，放在国内直连之后、「国外网站 → 代理」类规则之前。CF 节点访问这类网站要绕中转地址（PROXYIP），非 CF 节点直接连。CF 节点仍是后备。
+   - 代价：只有 1 台能用的 VPS + 2 个机场节点来接这部分流量，带宽集中；需要观察。
+2. 主分组保持「一个 Smart 装全部能用的节点」，那台坏掉的 VPS 先移出。
+3. 保留国内直连；检查 DNS 是否合理（国内/国外分开解析、节点域名解析不绕代理）。
+4. 只做体检结果证明有问题的改动，不为改而改。
+
+## 6. 第五次对话：合并配置的体检日志（只收到最后一屏）
+
+用户已切到 Alaxee-Merged-Mihomo，v3 生效：`已设置优先级：SMART-NEXUS`。截图只包含日志末尾：
+
+| 项目 | 值 | 评价 |
+|---|---|---|
+| DNS | 开，fake-ip，ipv6=false，nameserver = doh.pub、dns.alidns.com，fallback 空，节点域名解析 = doh.pub、dns.alidns.com，nameserver-policy 0 条 | 常见的「fake-ip + 国内 DoH」写法，合理。**和 Clash Party 自带的默认 DNS 完全一样**（源码 `src/shared/appConfig.ts`：fake-ip + doh.pub + alidns） |
+| 嗅探 / TUN | 配置里有这两个字段，但都没开 | 只用系统代理时，嗅探作用不大 |
+| 其他 | unified-delay=true，tcp-concurrent=true，ipv6=false，geodata-mode=false（用 MMDB） | 合理 |
+| 顶层字段 | 有 `lgbm-url`、`lgbm-auto-update`、`sub-rules`、`rule-providers`、`hosts` | 配置自带 LightGBM 模型地址；规则里用了子规则 |
+
+### 用户问：切到合并配置后，「DNS 覆写」变开、「嗅探覆写」变关
+- **DNS 覆写**：打开时，用 Clash Party 自己的 DNS 设置替换配置里的 DNS。两边内容一模一样 → **开关怎么拨效果都一样，不用管。**
+- **嗅探覆写**：打开时，Clash Party 会塞入它自己的嗅探设置（Clash Party 默认就是开）。只开系统代理时，浏览器本来就会把网址告诉代理，嗅探作用很小；有些 App 只用 IP 连接时才有帮助。**建议开着，没坏处。**
+- 用户不确定这两个开关是谁拨的。Clash Party 有一个「DNS 保护」：配置里写了 `proxy-server-nameserver` / `nameserver-policy` 时，会自动关掉 DNS 覆写（`src/main/core/dnsOverrideGuard.ts`）。具体为什么在两个配置间来回变，没必要深究，因为上面已经说明两种状态效果一样。
+
+### 用户说「节点信息发给你也没关系」
+仍然建议不发，理由是和他本人体验直接相关的：别人拿到 edgetunnel 订阅地址 / UUID，就能用他的 Workers，消耗同一份每天 10 万次的免费额度 → 他的节点会提前用完、晚上挂掉。而且滚动截日志比找、复制配置文件更省事。尊重用户选择，但不主动索取。
+
+### 准备好的素材：Cloudflare 官方 IP 段（2026-11-22 从 cloudflare.com/ips-v4、ips-v6 获取）
+IPv4：173.245.48.0/20, 103.21.244.0/22, 103.22.200.0/22, 103.31.4.0/22, 141.101.64.0/18, 108.162.192.0/18, 190.93.240.0/20, 188.114.96.0/20, 197.234.240.0/22, 198.41.128.0/17, 162.158.0.0/15, 104.16.0.0/13, 104.24.0.0/14, 172.64.0.0/13, 131.0.72.0/22
+IPv6：2400:cb00::/32, 2606:4700::/32, 2803:f800::/32, 2405:b500::/32, 2405:8100::/32, 2a06:98c0::/29, 2c0f:f248::/32
+
+用途：第 5 节方案 1 的规则直接写这些 IP 段（`IP-CIDR`），不依赖 GEOIP 数据库里有没有 `cloudflare` 分类（当前 geodata-mode=false，用的是 MMDB，未核实是否带该分类），也不需要下载规则集。
+插入位置要看规则顺序：必须在国内直连规则之后、「大部分国外网站 → 代理」那类规则之前，否则命中不到。**这就是还需要日志上半部分的原因。**
+
+## 7. 第六次对话：合并配置的完整体检结果 → v4 优化
+
+### 体检日志上半部分（三张截图）
+| 项目 | 值 |
+|---|---|
+| 直接写在配置里的节点 | 2 个：`VPS-A-USD-REALITY`、`Alaxee-VPS-B`（都是 vless/tcp/tls/reality/udp/443，不是 CF） |
+| 节点订阅源 | 3 个 http：`STRAWBERRY-SUB`（前缀 [Strawberry]）、`PAGES-SUB`（[Pages]）、`ALAXEE-SUB`（[Alaxee]），**测速间隔都是 300 秒** |
+| SMART-NEXUS | smart，直接成员 `Alaxee-VPS-B` + 三个订阅源，容差 50（坏掉的 VPS-A 不在里面，正确） |
+| 其他分组 | ALAXEE/PAGES/STRAWBERRY-SUB-GROUP（select，DIRECT + 对应订阅源）；VPS-MANUAL [VPS-B, VPS-A, DIRECT]；MANUAL-SELECT、PROXY（select，各组 + DIRECT） |
+| **规则** | **只有 1 条：`MATCH,PROXY`**，规则集 0 个 |
+
+### 三个实质问题（按影响排序）
+1. **没有国内直连规则**：所有流量（百度、B 站、淘宝、微信……）都经 PROXY → SMART-NEXUS → 绕到国外 Cloudflare 节点。直接对应「网页/App 打开慢」和国内视频卡；国内服务看到的是国外 IP。另外再加上 Smart Core Override 的改写，实际是 `MATCH,SMART-NEXUS`。
+2. **国内流量也在消耗 Cloudflare 每日免费额度**：每条经 CF 节点的新连接 = 一次 Worker 请求；免费版每天 10 万次，UTC 零点（北京时间早上 8 点）重置，超了返回 Error 1027（官方 limits 文档已核实；Pages Functions 共用这份额度，官方 Pages pricing 文档已核实）。用到傍晚或晚上额度耗光 → 节点集体失效，可以解释「晚上变慢 / 打不开」。**是否真的超额未核实**，需要看 Cloudflare 后台。
+3. **测速本身也在耗额度**：provider health-check 默认 lazy=true，但 SMART-NEXUS 一直在用，所以每 300 秒会把每个节点测一遍（源码 adapter/provider/healthcheck.go）。如果约 85 个 CF 节点在同一个账号下：85 × 288 ≈ **每天 2.4 万次**，约占免费额度的四分之一。
+
+另外（官方 limits 文档）：Cloudflare 例行升级运行时会给已有 WebSocket 连接最多 20 分钟收尾，之后断开 → 长时间看视频偶尔断流，这一点通过选节点改变不了。
+
+### v4（`overrides/smart-priority.js`）
+1. 主分组优先级不变（Pages 0.5、电信优选 0.6）。
+2. 接管 Smart 学习设置：所有 smart 组 `uselightgbm: true`、`collectdata: true`，`profile.smart-collector-size: 100`（和用户当前界面设置一致，不引入新变量）。
+3. 新增 `CF-SITES`（smart，成员复制 SMART-NEXUS），`policy-priority: VPS:3;Strawberry:3;Pages:0.5;电信优选:0.6`。
+4. 规则前面插入：`GEOSITE,private` + 私有网段 → DIRECT；`GEOSITE,cn` → DIRECT；Cloudflare 官方 15 段 IPv4 + 7 段 IPv6 → CF-SITES；`GEOIP,CN` → DIRECT；最后保留原来的 `MATCH,PROXY`。已有国内直连规则时不重复添加；脚本可重复执行（已测试）。
+5. 订阅源测速间隔 < 900 秒的改为 900 秒（2.4 万 → 约 8 千次/天，按上面的假设）。
+
+**必须关掉「使用自动 Smart 规则覆写」**：它在这个配置上走「找到现成 smart 组」分支，会把所有非内置目标的规则改指向第一个 smart 组（SMART-NEXUS），CF-SITES 规则会被吞掉；国内直连（目标是 DIRECT）不受影响。它原本做的另外两件事（LightGBM/收集数据、数据文件大小）由 v4 第 2 步接管。
+
+验证情况：
+- 规则类型 `GEOSITE / GEOIP / IP-CIDR / IP-CIDR6 / MATCH` 及 `no-resolve` 参数在 6a80483 的 rules/parser.go 中均存在；`smart-collector-size` 在 config/config.go 中存在；Clash Party 随附 geosite.dat / country.mmdb（factory.ts 的 copy 列表）。
+- 用模拟的同结构配置跑过脚本：生成 35 条规则、CF-SITES 分组成员正确、重复执行不重复添加。
+- **未能用真实内核跑 `mihomo -t`**：沙箱无法访问 GitHub release 资源域名，下载内核二进制失败。
+
+### 预期效果（诚实版）
+- 国内网站/App：应明显变快（直连，不再绕国外）。最有把握的一项。
+- CF 额度：国内流量和测速不再消耗 → 额度更不容易用完。
+- Cloudflare 上的网站：先走 VPS-B / 机场节点。效果取决于这 3 个节点的质量，需要观察。
+- 改变不了：Cloudflare 例行升级导致的长连接断开；晚高峰入口拥堵。
+
+## 8. 关于「收集数据，以后用自己的数据训练模型」（已核实，结论：不作为目标）
+
+用户问：做完 v4 后，是不是就持续收集数据，过一段时间用自己的数据训练？
+
+核实结果（内核 6a80483 源码 + 官方 LightGBM-Model 发布说明）：
+1. **训练标签是 Smart 自己算的分**：`smart.go` 中写入 CSV 的是 `collectedWeight := adjWeight / priorityFactor`，即传统公式算出的权重；只对失败/降级连接做了强制压低。用这份数据训练，模型学到的是「模仿现有打分公式」，上限基本就是这个公式，很难比它更聪明。
+2. **个性化学习本来就在自动进行**：Smart 按「网站 × 节点」记录真实连接的成功率、延迟、流量（第 2 节），这部分不依赖 LightGBM，也不需要训练。
+3. **官方没有训练工具**：发布说明只写了「如需自行训练，可参考 transform.go 的特征变换，支持 LightGBM v4.x」，需要自己写训练程序。
+4. **数据文件写满 100 MB 会自动停止收集**（`collector.go`：「Maximum file size limit reached … stopping data collection」），删掉文件会重新开始。开着无害。
+
+结论：不需要、也不建议把「训练自己的模型」当成目标。收集开关保持现状即可。真正值得做的后续动作见第 7 节下一步。
+
+## 8.5 VPS-A 连不上（用户描述）
+
+用户：VPS 服务商后台显示主机正常运行，但代理连不上，SSH 也登不上。
+
+- 不影响当前体验：VPS-A 本来就不在 SMART-NEXUS / CF-SITES 里（第 7 节）。
+- 「后台显示正常，但从国内完全连不上（包括 SSH）」最常见的原因是 **IP 被封**；其次是机器内部问题（防火墙、SSH 服务挂了、内存或硬盘满），或服务商的网络故障。
+- 区分方法（不用命令行）：用在线测速网站，分别从**国内**和**国外**测 `IP:22`（或节点端口 443）是否能连通：
+  - 国内全不通、国外通 → IP 被封。只能换 IP（找服务商）或换机器；换了以后同样的用法仍可能再被封。
+  - 国内国外都不通 → 机器本身的问题。用服务商后台的 VNC / 网页控制台直接登录，或先在后台重启一次。
+- 价值：修好后多一个非 CF 节点，CF-SITES 更稳。优先级低于「看 Cloudflare 每日请求数」。
+
+### 8.6 VPS-A 实测结果（2026-11-22，用 check-host.net 从国外测；IP 不入库）
+- 端口 22：法国、德国、以色列×2、伊朗、摩尔多瓦、荷兰、俄罗斯、瑞典、乌克兰 10 个节点**全部能连**（约 150–220 ms）。
+- 端口 443：日本、新加坡、美国洛杉矶、越南**全部能连**；洛杉矶约 2 ms，说明机器就在洛杉矶。香港节点没有返回结果（未完成，不算失败）。
+- 结论：机器在运行，SSH 和代理端口都在监听；用户从国内全都连不上 → **几乎可以确定是 IP 被国内封了**。没有国内测试节点可用，这条结论由「国外全通 + 用户在国内全不通」推断得出。
+- 注意：沙箱里直接用 `/dev/tcp` 测端口不可信，对任意 IP 和端口（包括 192.0.2.1 这种保留地址）都显示「连通」，是沙箱出口代理造成的假象。
+- 处理：替用户写好英文工单，请 DediRock 更换 IPv4（是否收费以对方回复为准）。拿到新 IP 后，由覆写脚本改写 VPS-A 的 server 字段，并把它加回 SMART-NEXUS / CF-SITES，用户不需要手动改配置。
+
+### 8.7 被封的 IP 还能怎么用（给用户的选项，按省事程度排序）
+已知：22 和 443 两个端口在国内都不通 → 整个 IP 被封，不是只封了某个端口，所以**换端口没用**。
+1. **找服务商换 IP**：工单已写好。最省事；可能收费；以后仍可能再被封。
+2. **让流量先经过 Cloudflare 再到 VPS（俗称「套 CDN」或用 Cloudflare Tunnel）**：国内只连 Cloudflare，Cloudflare 再去连 VPS，被封的 IP 不用直接面对国内。和 Workers 节点不同，**出口仍是 VPS 自己的 IP**，所以：
+   - 访问放在 Cloudflare 上的网站不需要中转地址（PROXYIP）；
+   - 不占 Workers 每天 10 万次的免费额度；
+   - 代价：要改服务器端的配置（Reality 不能经过 CDN，要换成 ws/xhttp + TLS）；稳定使用需要一个托管在 Cloudflare 的域名；延迟 = 国内到 Cloudflare 再到洛杉矶。
+   - 要登录服务器：国内 SSH 不通，可以用服务商后台的网页控制台，或在 Clash Party 打开「虚拟网卡」后通过代理 SSH。
+3. **IPv6**：如果 VPS 和家里宽带都有 IPv6，IPv6 地址可能没被封。未核实这台 VPS 有没有 IPv6；合并配置里 `ipv6: false`，要一起改。
+4. **等**：封锁有时几周到几个月后会解除，不保证。
+- 提醒用户：网上声称「付费解封」的服务基本不可信，封锁在国内这一侧，服务商和第三方都解不了。
+
+### 8.8 用户选择：VPS-A 走 Cloudflare Tunnel（方案草案）
+用户判断换 IP 治标不治本，要「一劳永逸」的 Cloudflare 方案。
+
+- **能做到的**：国内只会看到 Cloudflare，看不到 VPS 的 IP，所以「IP 被封」这个问题基本不会再发生。出口仍是 VPS 自己的 IP：访问 Cloudflare 网站不需要 PROXYIP，不占 Workers 额度；VLESS 的 UDP 会封装在 WebSocket 里一起传，语音、视频通话类流量也能走（CF Workers 节点做不到）。
+- **不是绝对一劳永逸**：域名可能被国内封（换一个子域名或域名即可，几分钟、几乎零成本，不用换 IP）；晚高峰国内到 Cloudflare 的入口可能拥堵；速度上限取决于 VPS 带宽。
+- **架构**：VPS 上跑一个独立的 Xray（只监听本机端口，vless + ws），加一个 cloudflared（主动连到 Cloudflare，不需要开端口、不需要证书）→ Cloudflare 后台把 `子域名.用户的域名` 指到本机端口 → 客户端连优选 IP 或域名，走 443 端口 + TLS + ws。
+- **不动原有配置**：用独立的服务名和目录，不覆盖 VPS 上原有的 Reality / 面板配置。
+- **前置条件（待确认）**：① 用户有没有托管在 Cloudflare 的域名（命名隧道必须有）；② 怎么登录 VPS（国内 SSH 不通，需要在 Clash Party 打开「虚拟网卡」后经代理 SSH，或者用 DediRock 网页控制台）。
+- 仓库是私有的，脚本不能用 `curl` 远程拉取 → 设计成让用户整段粘贴进终端执行。
+
+### 8.9 实现（用户确认有域名 alaxee.cc）
+- `tools/vps/cf-tunnel-setup.sh`：VPS 端一键脚本（仓库里是占位符版本）。流程：装基础工具 → 在 /opt/routemind 装独立的 Xray（只监听 127.0.0.1，vless+ws）→ 装 cloudflared → `cloudflared tunnel login`（用户在浏览器里点一次授权）→ 创建隧道 `routemind-vpsa`、绑定 `cf-vpsa.alaxee.cc` → 独立的 systemd 服务 → 自检（经 Cloudflare 访问 ws 路径，返回 400/404 才算通）。
+  - 可以重复运行：已经授权过就跳过登录，隧道已存在就直接复用。
+  - 已在沙箱里用桩命令（curl、systemctl、cloudflared、apt 都换成假的）跑通整个流程；生成的 xray.json 是合法 JSON；cloudflared 的 `tunnel list -o json -n` 参数和缩进 JSON 输出格式已对照 cloudflared 源码核实（`renderOutput` 用了 `SetIndent`），解析逻辑也按缩进格式修正过。
+  - **没有在真实 VPS 上跑过。**
+  - 给用户的版本外面包了一层 `cat > /root/rm-setup.sh <<'RMEOF' … RMEOF; bash /root/rm-setup.sh`：脚本里有 `set -e` 和 `exit`，如果直接粘进交互式终端，出错时会把 SSH 会话一起关掉。
+- `overrides/smart-priority.js` v5：新增 `VPS-A-CF`（server = 隧道域名）、`VPS-A-CF-优选入口`（server = saas.sin.fan，用户配置里已经在用的优选域名），都是 vless/ws/tls/443，servername 和 Host 填隧道域名；加进 SMART-NEXUS、VPS-MANUAL，CF-SITES 会复制过去（名字带 VPS → 在 CF-SITES 里优先）。UUID 是占位符时自动跳过；重复执行不会重复添加（已测试）。
+- 真实的 UUID 和 ws 路径只出现在对话里，**不入库**（已用 grep 确认两个文件里都没有）。
+- 用户登录 VPS 的方式未知：国内 SSH 不通 → 先在 Clash Party 打开「虚拟网卡」，让 SSH 也走代理。
+
+### 8.10 实际运行结果（2026-11-22）
+- VPS 端：用户通过 SSH 登录成功（走 Clash Party 虚拟网卡）。脚本 6 步全部通过：Cloudflare 授权成功，Xray 服务 active，隧道服务 active，经 Cloudflare 访问返回 HTTP 400（正常，说明请求已经通过隧道到达 Xray）。
+- 客户端：覆写 v5 的执行日志显示：已加入 VPS-A-CF、VPS-A-CF-优选入口；新增 CF-SITES；规则 1 → 新增 34 条；3 个订阅源测速间隔改为 900 秒；脚本执行成功。**这也说明 v4 的内容已经生效。**
+- 国内实测（VPS-MANUAL 分组测速，image-12）：VPS-A-CF **397 ms，能连通** ✅；作为对比，Alaxee-VPS-B 155 ms，DIRECT 39 ms。VPS-A-CF-优选入口：**超时**（用户开了「隐藏不可用节点」，所以截图里看不到它）。→ 覆写升级到 **v6**，删掉这个入口。原因：它的名字带 VPS，在 CF-SITES 里会按 3 倍优先级被尝试，留着反而拖慢。v6 已用 node 测试，重复执行结果不变。
+- 原来写的「还没确认」：从国内实际测出的延迟（让用户到 VPS-MANUAL 分组里点测速看数字，不要在 Smart 分组里点）。
+
+### 8.11 只在覆写列表里禁用「Smart Core Override」不够牢靠（源码核实）
+- 用户说覆写页一共有 3 个：Smart 那个已经在列表里手动禁用，还剩 2 个开着（其中一个是新建 JS，另一个是什么还不知道）。
+- clash-party `src/main/config/smartOverride.ts`：只要「内核设置 → 使用自动 Smart 规则覆写」还开着，`manageSmartOverride()` 每次热重载都会调用 `createSmartOverride()`。生成的模板内容一旦变化（比如改了 LightGBM、收集数据或收集大小这些设置，或者软件更新换了模板），`addOverrideItem` 就会把整项覆盖掉，并带上 `global: true`，**在列表里手动禁用的状态会被悄悄改回启用**。
+- 开关关掉时会调用 `removeSmartOverride()`，把这一项直接从列表里删掉。所以：**列表里还能看到 Smart Core Override，就说明内核设置里的开关还开着。** 正确做法是去内核设置里把开关关掉，关掉后列表应该只剩 2 项。
+- `factory.ts` 的 `getOrderedOverrideIds`：Smart 覆写永远排在所有普通覆写之后执行，会把非直连规则改指向 Smart 组，还会把 url-test 类型的分组改名，会冲掉 v6 新加的 CF-SITES 规则。
+
+- 第二个开着的文件，从执行日志（image-13）看是之前给的 **v3 体检版**：日志里有「体检结束」和「已设置优先级：SMART-NEXUS」。新建 JS 里的 v6 已经包含它全部的优化，两份同时开着属于重复，而且执行先后顺序会影响 SMART-NEXUS 的优先级最后由谁来写。→ 建议关掉它的全局启用，文件留着以后体检用，最终只开新建 JS 一个。
+- 体检日志里顺便看到的当前状态：DNS 开，fake-ip，ipv6=false；nameserver 和节点域名解析都用 doh.pub、dns.alidns.com；fallback 为空；没有分流条目。嗅探开，TUN 关；unified-delay 和 tcp-concurrent 都是 true。没发现问题。
+
+### 8.12 用户反馈「总是优先 VPS，可 VPS 不快」→ v7 取消所有偏好（2026-11-22）
+- 用户的判断是对的，原因出在我的设置上。核对了内核源码（vernesong/mihomo Alpha 分支 `adapter/outboundgroup/smart.go` 里的 `filterProxies`）：
+  - 历史数据不够时，Smart 用 `less()` 给候选节点排序，顺序是：是否可疑 → **policy-priority 系数（系数高的永远排前面）** → 延迟（差距在 tolerance 以内算一样）→ 节点在列表里的位置。所以系数一高，延迟再差也会被排到前面。
+  - `CalculateWeight(input, priorityFactor)` 算出来的权重还要再乘一次这个系数。
+  - v4–v6 的 CF-SITES 给 VPS 设了 3 倍系数，主分组又把 Pages 和电信优选压到 0.5、0.6，等于把 VPS 硬推到前面。
+- v7 的改法：
+  - 删掉所有 smart 分组上的 policy-priority；不再建 CF-SITES，也不再加 Cloudflare IP 段规则。
+  - VPS-A-CF 放到 SMART-NEXUS 列表末尾，这样延迟差不多时，它不会因为排位靠前而被多选。
+  - 保留：国内直连规则、测速间隔 900 秒、Smart 学习设置。
+  - 已用 node 测试：原有的系数会被清掉；重复执行结果不变；UUID 是占位符时不加节点。
+- 取舍：Workers 节点本身连不上 Cloudflare 自己的 IP。如果某个节点没配好 PROXYIP（中转地址），访问 Cloudflare 托管的网站会失败一次，之后 Smart 会针对这个网站记住失败、改用别的节点。我判断这比硬推慢的 VPS 好。
+- 需要用户确认：PROXY 分组选的是不是 SMART-NEXUS。如果选成了 VPS-MANUAL，全部流量都会走 VPS。
+- 必须跟用户讲清楚的上限：88 个节点里约 85 个是 Cloudflare 节点，晚高峰的表现取决于 Cloudflare 在国内的线路。选节点只能在现有节点里挑最好的；如果这些节点本身都慢，换哪个都快不起来。
+
+- 用户确认（image-14）：PROXY 分组选的是 **SMART-NEXUS** ✅。各分组当前所选节点的测速：ALAXEE 33 ms、STRAWBERRY 38 ms、PAGES 39 ms、MANUAL-SELECT 44 ms、SMART-NEXUS 55 ms，VPS-MANUAL（当前是 VPS-A-CF）347 ms。从国内看，Cloudflare 节点的延迟远低于 VPS，进一步说明 v4–v6 偏向 VPS 是错的。注意：这些数字只是延迟，不代表带宽。
+
+### 8.13 用户反馈「Smart 挑不出下载最快的线路，IDM 下载慢，网页也没变快」→ v8（2026-11-22）
+- 核对源码（vernesong/mihomo Alpha 分支 `component/smart/weight.go`）：
+  - Smart 的权重里**确实有吞吐量**（`calculateTrafficFactor`、按场景分配的 `trafficWeight`；识别为下载类场景 sceneTransfer 时，这个权重是 1.8），但这只是在基础分（成功率、连接耗时、延迟）上再乘一个加成。
+  - 更关键的是，这些数据只有在**用过这个节点之后**才有。下载往往发生在一个新的 CDN 域名上，Smart 对它没有历史数据，只能按延迟排序（见 `filterProxies`）。
+  - mihomo 里没有任何分组是按吞吐量挑节点的：url-test、fallback、load-balance 看的都是延迟或存活状态。
+- v8 的改法（已用真实 mihomo 1.19.34 内核 `-t` 校验通过：用 npm 包 @pkgship/mihomo-linux-amd64，geodata 从 MetaCubeX/meta-rules-dat 的 release 分支 sparse clone 下来；smart 分组临时换成 url-test 来测。node 测试重复执行结果不变）：
+  1. 新建「下载加速」分组：load-balance + round-robin（轮流分配），成员复制自 SMART-NEXUS。新规则 `AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN)))),下载加速`，放在 GEOSITE,cn 后面。IDM 一个文件开多条连接，轮流分给不同节点，相当于几条线路一起下载；IDM 会把更多分段交给快的连接。这个分组不设 url，直接沿用订阅源的测速结果，不会增加 Workers 请求次数。
+     - 代价：少数把下载链接和 IP 绑定的网站，换了 IP 可能报错，IDM 会自动重试。
+  2. `GEOSITE,geolocation-!cn,<MATCH 的目标>`，放在 GEOIP,CN 前面。原因：GEOIP 规则要先把域名解析成 IP 才能判断，所以原来每个外国网站都要先在本地查一次 DoH，然后才走代理。现在已知的外国域名直接按名字交给代理。
+  3. 如果 find-process-mode 是 off，改成 strict。Clash Party 默认就是 strict。
+- 没做的：主动测吞吐量的工具（PowerShell 读取 smart_weight_data.csv 出速度报告）。沙箱里没有 PowerShell 无法验证，所以先不给用户。备注：这个 CSV 在 `%APPDATA%\mihomo-party\work\`（可能在以配置 ID 命名的子目录里），其中 maxdownloadrate_kb、download_mb 存的是 log1p 之后的值，要用 expm1 还原；表里有 host_raw 等浏览记录，只能在本地汇总，不能发出去。
+- 跟用户说清楚的上限：大约 85/88 是 Workers 节点，ws 方式每条新连接都要额外握手一次，这是这类节点本身的特点，换节点也改不掉。
+
+### 8.14 用户实测：手动选 VPS 下载快，用 Smart 下载慢 → v9（2026-11-22）
+- 这条证据直接说明，问题是 Smart 根本选不到 VPS，而不是 VPS 慢。原因：Smart 对新网站按延迟排序（tolerance 50），VPS 在国内测的延迟是 155 / 397 ms，Cloudflare 节点只有 33–55 ms，VPS 进不了候选，也就永远攒不到它下载快的数据（weight.go 里的吞吐量加成只对用过的节点生效）。
+- v9 把「下载加速」改成 fallback [VPS-轮流, SMART-NEXUS]。VPS-轮流是一个隐藏的 load-balance round-robin 分组，成员是 SMART-NEXUS 里直接写在配置里的节点，也就是用户自己的 Alaxee-VPS-B 和 VPS-A-CF。已经失效的 VPS-A-USD-REALITY 本来就不在 SMART-NEXUS 里，所以不会混进来。
+  - 好处：不用知道哪台 VPS 更快，IDM 会把更多分段交给快的那台；两台都不通时，fallback 自动改走 Smart。
+  - 已用真实 mihomo 1.19.34 `-t` 校验通过，node 测试重复执行结果不变。Clash Party 支持 `hidden` 分组（mihomoApi.ts 里有过滤）。
+- v8 的全节点轮流方案已经弃用（会把 VPS 冲淡到 2/88）。
+- 还没做、等用户反馈的：视频是不是也该走 VPS。需要用户对比：手动选 VPS 和 Smart 各看一次 YouTube，哪个更流畅。用户确认后，再加 GEOSITE youtube 之类的规则，指向同一个分组。
+
+### 8.15 用户否决 v9 → 测速助手 + v10（2026-11-25）
+- 用户原话：v9「限制太多…别的节点不一定就比 vps 差…太简陋」。要求：在**全部节点**里按**真实下载速度**选，不能固定偏向某个节点。
+- 核实结论：只靠覆写做不到。mihomo 的 url-test / fallback / smart 健康检查都只发 HTTP **HEAD**（`adapter/adapter.go` URLTest），量的是延迟，不是带宽；Smart 的吞吐量加成只来自已经跑过的真实流量。所以必须有一个程序**真的去下载**。用户问「必须得用额外的小程序吗？」，解释后同意（「做」）。
+- 方案（两部分，缺了助手也能正常用）：
+  1. **覆写 v10**（`overrides/smart-priority.js`）：保留 v7 的基础部分，去掉 v9 的 VPS-轮流 / 下载加速。新增：
+     - `RM-测速`（隐藏，select，全部节点）+ 本机测速入口 listener `127.0.0.1:47890`，`proxy: RM-测速`（`listener/inbound/base.go` 的 SpecialProxy 字段），助手从这里下载，不影响用户流量；
+     - `测速第1名`（可见）/ `RM-第2名` / `RM-第3名`（隐藏）：select，第一个成员是 SMART-NEXUS，所以助手不在时默认就是 Smart；
+     - `RM-下载池` = load-balance round-robin [前三名]；`下载优选` = fallback [RM-下载池, SMART-NEXUS]；`视频优选` = fallback [测速第1名, SMART-NEXUS]；
+     - 规则：IDMan.exe（非 CN IP）→ 下载优选；GEOSITE youtube/netflix/disney/hbo/primevideo/twitch/vimeo → 视频优选；网页仍走 Smart。
+     - 已校验：mihomo 1.19.34 `-t` 通过；listener 和全部视频 GEOSITE 都能加载；重复执行结果不变。
+  2. **测速助手**（`tools/helper/`，Go，只用标准库，Windows 单文件 exe 约 7.4 MB）：
+     - 通过 Clash Party 的命名管道（`\\.\pipe\MihomoParty\mihomo-user-…`，不需要 secret）控制内核；找不到管道时，从 Clash Party 的 work 目录 config.yaml 读 external-controller。
+     - 每轮：在 RM-测速 里逐个切节点，经 47890 下载同一个测试文件（3 条并发、几秒、几 MB 封顶），EWMA 计分；把前三名写进三个分组。第 1 名防抖：挑战者要快 20% 以上才换；节点连续失败 2 次立刻出局。
+     - 节奏：第一次启动做完整测速（全部存活节点）；之后只有用户在用网时，才每小时快速复测「前 5 名 + 2 个最久没测的」（约 50 MB），每 12 小时一次完整测速（88 个节点约 300 MB）。用户正在大量下载（> 1.5 MB/s）时推迟。
+     - 分组被重置（Clash Party 重载配置）时自动补回；退出 / 卸载时把三个分组交还给 SMART-NEXUS。
+     - 安装：双击一次 → 复制到 `%LOCALAPPDATA%\RouteMind\`，写 `HKCU\…\Run` 的 RouteMind 开机自启。再双击 → 问是否卸载。状态在 `status.txt`，日志在 `log.txt`（2 MB 轮换）。
+- 端到端测试（沙箱：真实 mihomo 1.19.34 + 假网络，节点按指定速率限速）：
+  - 订阅节点不在 `GET /proxies` 里，只在 `GET /providers/proxies` 里，第一次只找到 1 个节点 → 已修复（合并两处）。
+  - 测得 39.9 / 25.0 / 12.0 / 3.0 Mbps（设定 40 / 25 / 12 / 3），排名正确写入分组；对调速率后下一轮复测就换了第 1 名（快了 33%）。
+  - 手动把分组改回 Smart → 助手下一分钟补回；模拟用户大量下载 → 推迟测速，下载结束后继续；收到退出信号 → 三个分组回到 SMART-NEXUS。
+  - unix socket 方式（对应 Windows 管道）连接成功。单元测试 `go test` 覆盖计分、决策、选测节点、防抖。
+- 没能验证的：**真实 Windows 上的管道发现**（沙箱没有 Windows）、SmartScreen 对未签名 exe 的提示、真实节点上的测试文件可用性（内置 3 个测试地址，按顺序挑能下的）。
+- 用户确认（image-15/16）：v10 已生效。「测速第1名」有 90 个成员（SMART-NEXUS + 89 个节点），当前是 SMART-NEXUS，也就是助手还没跑完第一轮或者还没装；「下载优选」→ RM-下载池，「视频优选」→ 测速第1名，都正常；VPS-A-CF 也在列表里。另外看到 GLOBAL 选的是 REJECT，只有切到「全局」模式时才有影响。
+- 用户反馈（2026-11-27）：「一点也不好用，有时候都没网了」。没有日志，也不知道助手有没有装上。
+  - 我自己设计上的毛病：第 1 版装好 1 分钟后就开始完整测速（89 个节点，每个 3 条连接满速下 3 秒，一共 5 分钟以上），而且只在开始前检查一次用户是不是在下载（> 1.5 MB/s 才算忙），测到一半用户开始上网也不会停。快速复测的触发条件还恰好是「用户刚用过网」。所以测速期间会占满带宽，网页看起来像断网。
+  - **第 2 版**：
+    - 只在用户空闲时测：上一分钟平均 < 150 KB/s，而且当下 < 100 KB/s；装好后等 3 分钟才开始。
+    - 每测一个节点前停 1.5 秒，量用户自己的流量；> 60 KB/s 就马上暂停，先用已经测到的结果设好分组。
+    - 完整测速可以分几次做完（state.full_start），下次只测剩下的。
+    - 测速更轻：2 条连接，完整测速 2.5 秒 / 3 MB，快速复测 3 秒 / 6 MB。
+    - 升级：新版写 version.txt；双击新版时，如果正在运行的是旧版，就自动结束旧版、替换文件、重新启动，测速成绩保留。
+  - 端到端测试：开始测速 5 秒后模拟看视频（500 KB/s），测完第 3 个节点就暂停；用户停下后只测剩下的 4 个，然后完成这一轮。
+  - 还不确定的：断网也可能跟助手无关（症状 4「偶尔打不开」本来就有，多半是 Cloudflare 节点的问题）。要用户的 log.txt 才能分清楚。
+- 用户（2026-11-27）：「完全没感到提升，我已经关掉了；没有真正能提升体验的东西就算了」。没有升级到第 2 版。
+  - 结论：在现有节点池里换着挑（Smart、覆写、测速助手）提升有限，因为约 85/88 是免费的 Cloudflare Workers/Pages 节点，晚高峰时它们从国内出去的线路是共同的瓶颈。真正能提升的只有线路本身，比如去中国大陆方向有优化线路的 VPS，或者付费的专线服务，但需要用户花钱，由用户决定。
+  - 已告诉用户怎么彻底还原：双击 exe 卸载（不然开机还会自启，而且直接结束进程不会把分组交还给 Smart），覆写换回 v7 或关掉。
+
+## 9. 下一步
+
+1. ~~用户截图 8 个分组~~ → 已完成，隐患基本未命中，保留「使用自动 Smart 规则覆写」。
+2. ~~启用 v1~~ → 已启用，但在 edgetunnel 配置下没起作用。
+3. 用户确认当前配置是不是特意切到 edgetunnel 的；不是的话切回 Alaxee-Merged-Mihomo（它包含全部节点和那 ~3 个非 Cloudflare 后备）。
+4. ~~用 v2 替换~~ → 已生效（但是在 edgetunnel 配置上）。
+4b. ~~切到 Alaxee-Merged-Mihomo，用 v3 替换~~ → 已完成，只收到日志最后一屏（第 6 节）。
+4c. ~~需要日志上半部分~~ → 已收到（第 7 节），v4 已写好。
+5'. 用户：关闭「使用自动 Smart 规则覆写」→ 用 v4 替换「新建 JS」→ 截执行日志 → 正常使用几天，反馈「国内网站快没快、还会不会打不开」。
+6'. 之后按价值排序（可选）：① Cloudflare 后台看每日请求数是否接近 10 万（1 分钟，能验证「晚上挂」的猜测）；② 修好 VPS-A（多一个非 CF 节点，CF-SITES 更稳）；③ LightGBM 开/关对比。自训练模型不做（第 8 节）。
+5. 之后的方向（按价值排序，暂不展开）：中转地址（PROXYIP）质量 → 每日请求额度 → 修好那台坏掉的 VPS。
+7. 当前（2026-11-25）：用户用 v10 替换「新建 JS」→ 双击一次 routemind-helper.exe → 几分钟后看 status.txt 和「测速第1名」分组 → 反馈 IDM / 视频是否变快。出问题要 log.txt 或截图。
