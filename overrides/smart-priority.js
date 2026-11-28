@@ -1,4 +1,7 @@
-// RouteMind 优化覆写 v10 —— 网页交给 Smart；下载和视频交给「测速助手」实测出来的最快节点
+// RouteMind 优化覆写 v11 —— 浏览器（网页、视频）全部交给 Smart；只有 IDM 下载交给「测速助手」实测出来的最快节点
+//
+// v11 相对 v10：去掉「视频优选」分组和视频网站规则。用户反馈：下载变快了，但浏览器老是断联。
+// 下载速度最快的节点常常延迟很高（例如 VPS 在 380 ms 左右），拿来开网页、看 YouTube 反而不稳。
 //
 // 适用：Alaxee-Merged-Mihomo（体检结果见 docs/ENV_FINDINGS.md 第 7 节）。
 // 前提：关掉 Clash Party「内核设置 → 使用自动 Smart 规则覆写」，并且覆写页只开本项。
@@ -14,11 +17,10 @@
 //        测速第1名 / RM-第2名 / RM-第3名（select）：第一个成员是 SMART-NEXUS，所以助手没在运行时
 //          它们就等于 Smart。助手运行时，会把它们设成实测下载最快的三个节点。
 //        RM-下载池（隐藏，load-balance round-robin）= [第1名, 第2名, 第3名]：IDM 的多条连接分给最快的三个节点。
-//        下载优选 = fallback [RM-下载池, SMART-NEXUS]；视频优选 = fallback [测速第1名, SMART-NEXUS]。
+//        下载优选 = fallback [RM-下载池, SMART-NEXUS]。
 //          选中的节点突然不通时，5 分钟内自动退回 Smart。
-//      为什么视频只用第 1 名：视频地址常常和 IP 绑定，几条线路轮流用可能出错。
 //   4. 规则（从上往下）：局域网、国内域名 → 直连；IDM（目标不是国内 IP）→ 下载优选；
-//      视频网站 → 视频优选；已知的外国域名 → 原来的兜底分组（省掉一次本地 DNS 查询）；
+//      已知的外国域名 → 原来的兜底分组（省掉一次本地 DNS 查询）；
 //      国内 IP → 直连；其余照旧。
 //   5. 节点订阅源测速间隔 300 秒 → 900 秒（节省 Cloudflare 每天的免费额度）。
 //   6. VPS-A 经 Cloudflare Tunnel 接入：VPS-A-CF 加到 SMART-NEXUS 末尾、VPS-MANUAL 最前面。
@@ -81,10 +83,9 @@ function main(config) {
   const TOP = ['测速第1名', 'RM-第2名', 'RM-第3名']
   const POOL = 'RM-下载池'
   const DL = '下载优选'
-  const VIDEO = '视频优选'
   const PROBE_PORT = 47890
   const nexus = groups.find((g) => g && g.name === 'SMART-NEXUS') || groups.find(isSmart)
-  let helperReady = hasGroup(PROBE) && hasGroup(DL) && hasGroup(VIDEO)
+  let helperReady = hasGroup(PROBE) && hasGroup(DL)
   if (nexus && !helperReady) {
     const members = (extra) => {
       const o = {}
@@ -101,7 +102,6 @@ function main(config) {
     TOP.forEach((n, i) => add(Object.assign({ name: n, type: 'select', hidden: i > 0 }, members([nexus.name]))))
     add({ name: POOL, type: 'load-balance', strategy: 'round-robin', proxies: TOP.slice(), hidden: true, lazy: true, interval: 300 })
     add({ name: DL, type: 'fallback', proxies: [POOL, nexus.name], lazy: true, interval: 300 })
-    add({ name: VIDEO, type: 'fallback', proxies: [TOP[0], nexus.name], lazy: true, interval: 300 })
 
     config.listeners = Array.isArray(config.listeners) ? config.listeners : []
     if (!config.listeners.some((l) => l && l.name === 'rm-probe')) {
@@ -115,7 +115,6 @@ function main(config) {
   // ---- 规则 ----
   const PRIVATE_V4 = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16']
   const PRIVATE_V6 = ['fc00::/7', 'fe80::/10', '::1/128']
-  const VIDEO_SITES = ['youtube', 'netflix', 'disney', 'hbo', 'primevideo', 'twitch', 'vimeo']
   const has = (re) => rules.some((r) => typeof r === 'string' && re.test(r))
   const matchRule = rules.find((r) => typeof r === 'string' && /^MATCH,/i.test(r))
   const fallback = matchRule ? matchRule.split(',')[1].trim() : (hasGroup('PROXY') ? 'PROXY' : '')
@@ -127,9 +126,6 @@ function main(config) {
     head.push('GEOSITE,cn,DIRECT')
   }
   if (helperReady && !has(/IDMan\.exe/i)) head.push('AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN)))),' + DL)
-  if (helperReady) {
-    for (const s of VIDEO_SITES) if (!has(new RegExp('^GEOSITE,' + s + ',', 'i'))) head.push('GEOSITE,' + s + ',' + VIDEO)
-  }
   if (fallback && fallback !== 'DIRECT' && !has(/^GEOSITE,geolocation-!cn,/i)) head.push('GEOSITE,geolocation-!cn,' + fallback)
   if (!has(/^GEOIP,CN,/i)) head.push('GEOIP,CN,DIRECT')
   config.rules = head.concat(rules)
@@ -145,6 +141,6 @@ function main(config) {
   }
   if (slowed) log('订阅源测速间隔改为 900 秒：' + slowed + ' 个')
 
-  log('完成（v10）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
+  log('完成（v11）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
   return config
 }
