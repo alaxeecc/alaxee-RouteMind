@@ -1,9 +1,10 @@
 // RouteMind 测速助手
 //
-// 在电脑后台定时通过每个节点真实下载一小段数据，量出实际下载速度，
-// 再把 Clash Party 里的「测速第1名」「RM-第2名」「RM-第3名」三个分组设成当前最快的节点。
-// IDM 下载、看视频的流量由覆写（overrides/smart-priority.js v10）的规则交给这几个分组；
-// 网页等其他流量仍由 Smart 负责。助手没在运行时，这几个分组默认就是 SMART-NEXUS。
+// 在电脑空闲时，经过每个节点真实下载一小段数据、并量一次新连接的延迟：
+//   - 下载（IDM）：「测速第1名 / RM-第2名 / RM-第3名」设成下载最快的三个节点；
+//   - 浏览器：「RM-浏览1…6」设成「下载速度够用、延迟又低」的节点，覆写（overrides/smart-priority.js v12）
+//     里的「浏览优选」Smart 分组在它们和 SMART-NEXUS 之间按网站挑。
+// 助手没在运行时，这些分组默认就是 SMART-NEXUS。
 //
 // 用法（Windows）：
 //   双击                → 安装（复制到 %LOCALAPPDATA%\RouteMind，设为开机自动运行，并马上在后台启动）
@@ -31,7 +32,7 @@ import (
 const title = "RouteMind 测速助手"
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "2"
+const Version = "3"
 
 func main() {
 	var (
@@ -41,6 +42,7 @@ func main() {
 		testURLs  = flag.String("test-url", "", "测试文件地址，多个用逗号分开")
 		probePort = flag.Int("probe-port", 0, "测速入口端口（默认 47890）")
 		fast      = flag.Bool("fast", false, "测试用：缩短所有间隔")
+		latURL    = flag.String("latency-url", "", "量延迟用的网址（默认 https://www.gstatic.com/generate_204）")
 	)
 	flag.StringVar(&flagController, "controller", "", "HTTP 控制地址，例如 http://127.0.0.1:9090")
 	flag.StringVar(&flagSecret, "secret", "", "控制接口 secret")
@@ -50,6 +52,9 @@ func main() {
 	cfg.DataDir = dataDir()
 	if *testURLs != "" {
 		cfg.TestURLs = strings.Split(*testURLs, ",")
+	}
+	if *latURL != "" {
+		cfg.LatencyURL = *latURL
 	}
 	if *probePort > 0 {
 		cfg.ProbePort = *probePort
@@ -144,11 +149,11 @@ func interactive(cfg Config, self string) {
 			return
 		}
 		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
-			"这一版只在你没在用网的时候测速；你一开始上网，它会马上停下来，等你空闲了再接着测。", false)
+			"这一版：下载用测出来最快的节点；浏览器用「速度够快、延迟又低」的节点。\n测速只在你没在用网的时候进行，你一上网就停。", false)
 		return
 	}
 	if instanceRunning() {
-		if messageBox(title, "测速助手已经在后台运行了。\n\n要卸载它吗？\n（卸载后，下载和视频会交还给 Smart 自动选择）", true) {
+		if messageBox(title, "测速助手已经在后台运行了。\n\n要卸载它吗？\n（卸载后，下载和浏览器都会交还给 Smart 自动选择）", true) {
 			doUninstall(cfg, self)
 		}
 		return
@@ -181,10 +186,10 @@ func doUninstall(cfg Config, self string) {
 		messageBox(title, "卸载时出错："+err.Error(), false)
 	}
 	if ctl, err := Discover(); err == nil {
-		e := &Engine{cfg: cfg, ctl: ctl, logf: func(string, ...any) {}, now: time.Now, st: &State{Nodes: map[string]*NodeStat{}}}
+		e := &Engine{cfg: Config{}, ctl: ctl, logf: func(string, ...any) {}, now: time.Now, st: &State{Nodes: map[string]*NodeStat{}}} // 不写文件（目录正在删除）
 		e.Reset()
 	}
-	messageBox(title, "已卸载。下载和视频已交还给 Smart 自动选择。\n\n如果也不想要相关规则了，把覆写换回旧版即可（不换也不影响上网）。", false)
+	messageBox(title, "已卸载。下载和浏览器都已交还给 Smart 自动选择。\n\n如果也不想要相关规则了，把覆写换回旧版即可（不换也不影响上网）。", false)
 }
 
 func installedVersion(cfg Config) string {

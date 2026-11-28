@@ -7,7 +7,8 @@ package main
 //   快速复测：当前排名前 5 + 2 个「很久没测/从没测过」的节点。每 30 分钟一次，但只在这段时间里确实用过网时才测。
 //   用户正在大量下载（> 1.5 MB/s）时推迟，不跟用户抢带宽。
 // 打分：每个节点的下载速度取指数滑动平均（新结果占 50%），太久没测的打折，连续失败的清零。
-// 选优：测速第1名 / RM-第2名 / RM-第3名 设成得分最高的三个节点。第 1 名有防抖：新节点要快 20% 以上才换。
+// 选优：测速第1名 / RM-第2名 / RM-第3名 设成得分最高的三个节点（给 IDM 下载）。第 1 名有防抖：新节点要快 20% 以上才换。
+//       浏览器用的 6 个位置见 browse.go（吞吐量过门槛后按延迟挑）。
 
 import (
 	"context"
@@ -53,6 +54,12 @@ type Config struct {
 	Tick         time.Duration
 	TopK         int
 	Explore      int
+
+	LatencyURL        string  // 量延迟用的小网址
+	BrowseFloorMin    float64 // 浏览器节点的下载速度门槛（Mbps）：至少这么多
+	BrowseFloorFrac   float64 // ……并且不低于最快节点的这个比例
+	BrowseFloorMax    float64 // ……但门槛最高到这里
+	BrowsePerProvider int     // 6 个浏览位置里，同一个订阅源最多占几个
 }
 
 func DefaultConfig() Config {
@@ -80,6 +87,12 @@ func DefaultConfig() Config {
 		Tick:         time.Minute,
 		TopK:         5,
 		Explore:      2,
+
+		LatencyURL:        "https://www.gstatic.com/generate_204",
+		BrowseFloorMin:    8,
+		BrowseFloorFrac:   0.2,
+		BrowseFloorMax:    20,
+		BrowsePerProvider: 3,
 	}
 }
 
@@ -89,6 +102,9 @@ type NodeStat struct {
 	Samples    int       `json:"samples"`
 	Fails      int       `json:"fails"`
 	LastTested time.Time `json:"last_tested"`
+	LatMs      float64   `json:"lat_ms"`    // 实测延迟（毫秒，滑动平均）
+	LatFails   int       `json:"lat_fails"` // 连续几次量不出延迟
+	TTFBMs     float64   `json:"ttfb_ms"`   // 测速时的首字节时间（毫秒，滑动平均）；量不出延迟时拿它代替
 }
 
 type State struct {
@@ -98,6 +114,8 @@ type State struct {
 	LastRound time.Time            `json:"last_round"`
 	DownMark  int64                `json:"down_mark"`
 	Top       []string             `json:"top"`
+	Browse    []string             `json:"browse"`
+	BrowseOn  bool                 `json:"browse_on"` // 已经把 PROXY 之类的分组切到「浏览优选」
 }
 
 type Engine struct {
@@ -175,6 +193,13 @@ func (e *Engine) record(name string, r ProbeResult) {
 	}
 	ns.Fails = 0
 	ns.LastMbps = r.Mbps
+	if t := float64(r.TTFB.Milliseconds()); t > 0 {
+		if ns.TTFBMs == 0 {
+			ns.TTFBMs = t
+		} else {
+			ns.TTFBMs = 0.5*ns.TTFBMs + 0.5*t
+		}
+	}
 	if ns.Samples == 0 {
 		ns.EWMA = r.Mbps
 	} else {
@@ -184,11 +209,18 @@ func (e *Engine) record(name string, r ProbeResult) {
 }
 
 type groupsView struct {
-	nodes    []string // RM-测速 里的全部节点
-	alive    map[string]bool
-	fallback string // 测速第1名 的第一个成员（SMART-NEXUS），助手不工作时的默认值
-	topAll   map[string]map[string]bool
-	topNow   map[string]string
+	nodes     []string // RM-测速 里的全部节点
+	alive     map[string]bool
+	fallback  string // 测速第1名 的第一个成员（SMART-NEXUS），助手不工作时的默认值
+	topAll    map[string]map[string]bool
+	topNow    map[string]string
+	provider  map[string]string  // 节点 → 订阅源
+	selectors map[string]selInfo // 用户自己的 select 分组（例如 PROXY）
+}
+
+type selInfo struct {
+	has map[string]bool
+	now string
 }
 
 var ErrNoGroups = errors.New("没找到 RM-测速 / 测速第1名 分组：请先换上新版覆写（v10）")
@@ -206,7 +238,9 @@ func (e *Engine) view() (*groupsView, error) {
 	if !ok || len(t1.All) == 0 {
 		return nil, ErrNoGroups
 	}
-	v := &groupsView{alive: map[string]bool{}, fallback: t1.All[0], topAll: map[string]map[string]bool{}, topNow: map[string]string{}}
+	v := &groupsView{alive: map[string]bool{}, fallback: t1.All[0], topAll: map[string]map[string]bool{}, topNow: map[string]string{},
+		provider: map[string]string{}, selectors: map[string]selInfo{}}
+	ours := map[string]bool{GroupProbe: true}
 	for _, n := range pg.All {
 		info, ok := px[n]
 		if !ok {
@@ -214,8 +248,10 @@ func (e *Engine) view() (*groupsView, error) {
 		}
 		v.nodes = append(v.nodes, n)
 		v.alive[n] = info.IsAlive()
+		v.provider[n] = info.Provider
 	}
-	for _, g := range TopGroups {
+	for _, g := range append(append([]string{}, TopGroups...), BrowseSlots...) {
+		ours[g] = true
 		info, ok := px[g]
 		if !ok {
 			continue
@@ -226,6 +262,18 @@ func (e *Engine) view() (*groupsView, error) {
 		}
 		v.topAll[g] = set
 		v.topNow[g] = info.Now
+	}
+	for name, info := range px {
+		if ours[name] || !strings.EqualFold(info.Type, "Selector") {
+			continue
+		}
+		set := map[string]bool{}
+		for _, n := range info.All {
+			set[n] = true
+		}
+		if set[GroupBrowse] {
+			v.selectors[name] = selInfo{has: set, now: info.Now}
+		}
 	}
 	return v, nil
 }
@@ -295,6 +343,14 @@ func (e *Engine) chooseTargets(v *groupsView, full bool) []string {
 	sort.SliceStable(rest, func(i, j int) bool { return e.lastTested(rest[i]).Before(e.lastTested(rest[j])) })
 	for i := 0; i < e.cfg.Explore && i < len(rest); i++ {
 		out = append(out, rest[i])
+		picked[rest[i]] = true
+	}
+	// 浏览器正在用的节点也要复测（它们是按延迟挑的，不一定在下载前 5 名里）
+	for _, n := range e.st.Browse {
+		if n != "" && !picked[n] && v.alive[n] {
+			out = append(out, n)
+			picked[n] = true
+		}
 	}
 	return out
 }
@@ -355,6 +411,7 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 		return err
 	}
 	e.logf("%s开始：%d 个节点，测试文件 %s", kind, len(targets), u)
+	measureLat := len(e.browseSlots(v)) > 0
 	okCount, done := 0, 0
 	for _, n := range targets {
 		if ctx.Err() != nil {
@@ -373,6 +430,9 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 		if err := e.ctl.Select(GroupProbe, n); err != nil {
 			return err
 		}
+		if measureLat {
+			e.latProbe(ctx, n)
+		}
 		r := e.probe(ctx, e.spec(u, maxBytes, dur, e.cfg.Streams))
 		e.mu.Lock()
 		e.record(n, r)
@@ -381,7 +441,11 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 			e.logf("  %-28s 失败：%v", n, r.Err)
 		} else {
 			okCount++
-			e.logf("  %-28s %7.1f Mbps（首字节 %d ms）", n, r.Mbps, r.TTFB.Milliseconds())
+			lat := ""
+			if ns := e.st.Nodes[n]; measureLat && ns != nil && ns.LatFails == 0 && ns.LatMs > 0 {
+				lat = fmt.Sprintf("，延迟 %.0f ms", ns.LatMs)
+			}
+			e.logf("  %-28s %7.1f Mbps（首字节 %d ms%s）", n, r.Mbps, r.TTFB.Milliseconds(), lat)
 		}
 	}
 	e.st.LastRound = e.now()
@@ -454,6 +518,9 @@ func (e *Engine) Steer(v *groupsView) error {
 		e.logf("%s → %s（%.1f Mbps）", g, target, e.Score(target))
 	}
 	e.st.Top = want
+	if err := e.steerBrowse(v); err != nil {
+		return err
+	}
 	e.saveState()
 	e.writeStatus(v, rank)
 	return nil
@@ -470,6 +537,10 @@ func (e *Engine) Reset() {
 			_ = e.ctl.Select(g, v.fallback)
 		}
 	}
+	e.resetBrowse(v)
+	if e.cfg.DataDir != "" && e.st != nil {
+		e.saveState()
+	}
 }
 
 func (e *Engine) writeStatus(v *groupsView, rank []string) {
@@ -484,6 +555,16 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 		}
 		ns := e.st.Nodes[n]
 		fmt.Fprintf(&b, "  %2d. %-30s %7.1f Mbps   （测过 %d 次，最近一次 %s）\r\n", i+1, n, e.Score(n), ns.Samples, fmtTime(ns.LastTested))
+	}
+	if len(e.st.Browse) > 0 {
+		fmt.Fprintf(&b, "\r\n浏览器用的节点（下载速度至少 %.0f Mbps，再挑延迟低的；每个网站具体用哪个由 Smart 决定）：\r\n", e.browseFloor(v.nodes))
+		for i, n := range e.st.Browse {
+			if n == "" {
+				fmt.Fprintf(&b, "  %d. （空，交给 Smart）\r\n", i+1)
+				continue
+			}
+			fmt.Fprintf(&b, "  %d. %-30s 延迟 %4.0f ms   下载 %6.1f Mbps\r\n", i+1, n, e.latOf(n), e.Score(n))
+		}
 	}
 	_ = os.WriteFile(filepath.Join(e.cfg.DataDir, "status.txt"), []byte(b.String()), 0o644)
 }
@@ -565,6 +646,12 @@ func (e *Engine) Run(ctx context.Context) {
 		if v, err := e.view(); err == nil {
 			for i, g := range TopGroups {
 				if i < len(e.st.Top) && e.st.Top[i] != "" && v.topNow[g] != e.st.Top[i] {
+					_ = e.Steer(v)
+					break
+				}
+			}
+			for i, g := range e.browseSlots(v) {
+				if i < len(e.st.Browse) && e.st.Browse[i] != "" && v.topNow[g] != e.st.Browse[i] {
 					_ = e.Steer(v)
 					break
 				}

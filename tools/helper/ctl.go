@@ -27,13 +27,14 @@ type Ctl struct {
 }
 
 type ProxyInfo struct {
-	Name    string   `json:"name"`
-	Type    string   `json:"type"`
-	All     []string `json:"all"`
-	Now     string   `json:"now"`
-	Alive   *bool    `json:"alive"`
-	Hidden  bool     `json:"hidden"`
-	History []struct {
+	Name     string   `json:"name"`
+	Type     string   `json:"type"`
+	All      []string `json:"all"`
+	Now      string   `json:"now"`
+	Alive    *bool    `json:"alive"`
+	Hidden   bool     `json:"hidden"`
+	Provider string   `json:"-"` // 来自哪个订阅源（直接写在配置里的节点为空）
+	History  []struct {
 		Delay int `json:"delay"`
 	} `json:"history"`
 }
@@ -143,12 +144,13 @@ func (c *Ctl) Proxies() (map[string]ProxyInfo, error) {
 		} `json:"providers"`
 	}
 	if err := c.do("GET", "/providers/proxies", nil, &pv); err == nil {
-		for _, p := range pv.Providers {
+		for pname, p := range pv.Providers {
 			if strings.EqualFold(p.VehicleType, "Compatible") {
 				continue // 分组自带的「兼容」provider，成员已经在 /proxies 里
 			}
 			for _, n := range p.Proxies {
 				if _, exists := v.Proxies[n.Name]; !exists {
+					n.Provider = pname
 					v.Proxies[n.Name] = n
 				}
 			}

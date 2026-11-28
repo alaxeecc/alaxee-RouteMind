@@ -1,34 +1,23 @@
-// RouteMind 优化覆写 v11 —— 浏览器（网页、视频）全部交给 Smart；只有 IDM 下载交给「测速助手」实测出来的最快节点
+// RouteMind 优化覆写 v12 —— 下载看吞吐量，浏览器看「吞吐量 + 延迟」，每个网站具体用哪个仍由 Smart 决定
 //
-// v11 相对 v10：去掉「视频优选」分组和视频网站规则。用户反馈：下载变快了，但浏览器老是断联。
-// 下载速度最快的节点常常延迟很高（例如 VPS 在 380 ms 左右），拿来开网页、看 YouTube 反而不稳。
-//
-// 适用：Alaxee-Merged-Mihomo（体检结果见 docs/ENV_FINDINGS.md 第 7 节）。
-// 前提：关掉 Clash Party「内核设置 → 使用自动 Smart 规则覆写」，并且覆写页只开本项。
-// 撤销：覆写页面关掉本项的「全局启用」。
+// 前提：关掉 Clash Party「内核设置 → 使用自动 Smart 规则覆写」，覆写页只开本项。配合 tools/helper（测速助手 v3）。
+// 撤销：覆写页关掉本项的「全局启用」（并双击测速助手卸载）。
 //
 // 做了什么：
-//   1. 删掉所有 smart 分组上的 policy-priority，不偏袒任何节点（v7 起）。
-//      依据：smart.go filterProxies 排序时，系数比延迟优先；CalculateWeight 算出的权重还要乘以系数。
-//   2. 接管 Smart 学习设置：uselightgbm / collectdata / smart-collector-size。
-//   3. 测速助手用的分组（v10，配合 tools/helper 里的后台程序）：
-//        RM-测速（隐藏，select）：成员 = SMART-NEXUS 的全部节点。助手逐个切换它，通过测速入口量下载速度。
-//        测速入口：mihomo listener，127.0.0.1:47890，固定走 RM-测速，不经过任何规则。
-//        测速第1名 / RM-第2名 / RM-第3名（select）：第一个成员是 SMART-NEXUS，所以助手没在运行时
-//          它们就等于 Smart。助手运行时，会把它们设成实测下载最快的三个节点。
-//        RM-下载池（隐藏，load-balance round-robin）= [第1名, 第2名, 第3名]：IDM 的多条连接分给最快的三个节点。
-//        下载优选 = fallback [RM-下载池, SMART-NEXUS]。
-//          选中的节点突然不通时，5 分钟内自动退回 Smart。
-//   4. 规则（从上往下）：局域网、国内域名 → 直连；IDM（目标不是国内 IP）→ 下载优选；
-//      已知的外国域名 → 原来的兜底分组（省掉一次本地 DNS 查询）；
-//      国内 IP → 直连；其余照旧。
-//   5. 节点订阅源测速间隔 300 秒 → 900 秒（节省 Cloudflare 每天的免费额度）。
-//   6. VPS-A 经 Cloudflare Tunnel 接入：VPS-A-CF 加到 SMART-NEXUS 末尾、VPS-MANUAL 最前面。
-//      仓库里 UUID 是占位符，占位符没替换时自动跳过（需要先在 VPS 上运行 tools/vps/cf-tunnel-setup.sh）。
+//   1. 删掉 smart 分组上的 policy-priority，不偏袒任何节点；接管 Smart 学习设置。
+//   2. 测速助手用的分组：
+//        RM-测速（隐藏）+ 测速入口 listener 127.0.0.1:47890：助手经过这里量每个节点的真实下载速度。
+//        测速第1名 / RM-第2名 / RM-第3名 → RM-下载池（轮流）→ 下载优选 = fallback [RM-下载池, SMART-NEXUS]：给 IDM。
+//        RM-浏览1…6（隐藏）：助手放进「下载速度够用、延迟又低」的 6 个节点（同一订阅源最多 3 个）。
+//        浏览优选 = smart [RM-浏览1…6, SMART-NEXUS]：浏览器流量。每个网站用哪个由 Smart 按经验选；
+//          6 个都不行的网站，Smart 会改走 SMART-NEXUS（全部节点）。
+//        浏览优选 加进兜底分组（MATCH 指向的 select 分组，例如 PROXY）最前面；助手第一次选好节点后才把 PROXY 切过去，
+//          卸载时切回 SMART-NEXUS。助手不在时，这些位置都等于 SMART-NEXUS，跟原来一样。
+//   3. 规则：局域网、国内域名 → 直连；IDM（目标不是国内 IP）→ 下载优选；已知外国域名 → 原兜底分组；国内 IP → 直连。
+//      视频网站不单独处理（v11 起），跟网页一起走 浏览优选。
+//   4. 订阅源测速间隔 ≥ 900 秒；VPS-A 经 Cloudflare Tunnel 接入（占位符没替换时跳过）。
 //
-// 已核实：Clash Party 测速/健康检查只发 HEAD 请求（adapter.go URLTest），量不出下载速度，所以需要助手；
-// PROCESS-NAME 匹配不区分大小写；listener 的 proxy 字段（listener/inbound/base.go SpecialProxy）；
-// Clash Party 支持 hidden 分组。规则和分组已用真实 mihomo 1.19.34 内核 `-t` 校验，并做过端到端测试。
+// 版本记录：v10 视频固定走测速第1名 → 浏览器不稳；v11 浏览器全回 Smart；v12 浏览器改用吞吐量 + 延迟筛过的节点再交给 Smart。
 
 function main(config) {
   const log = (s) => console.log('[RM] ' + s)
@@ -83,9 +72,11 @@ function main(config) {
   const TOP = ['测速第1名', 'RM-第2名', 'RM-第3名']
   const POOL = 'RM-下载池'
   const DL = '下载优选'
+  const BROWSE = '浏览优选'
+  const SLOTS = ['RM-浏览1', 'RM-浏览2', 'RM-浏览3', 'RM-浏览4', 'RM-浏览5', 'RM-浏览6']
   const PROBE_PORT = 47890
   const nexus = groups.find((g) => g && g.name === 'SMART-NEXUS') || groups.find(isSmart)
-  let helperReady = hasGroup(PROBE) && hasGroup(DL)
+  let helperReady = hasGroup(PROBE) && hasGroup(DL) && hasGroup(BROWSE)
   if (nexus && !helperReady) {
     const members = (extra) => {
       const o = {}
@@ -102,6 +93,18 @@ function main(config) {
     TOP.forEach((n, i) => add(Object.assign({ name: n, type: 'select', hidden: i > 0 }, members([nexus.name]))))
     add({ name: POOL, type: 'load-balance', strategy: 'round-robin', proxies: TOP.slice(), hidden: true, lazy: true, interval: 300 })
     add({ name: DL, type: 'fallback', proxies: [POOL, nexus.name], lazy: true, interval: 300 })
+    SLOTS.forEach((n) => add(Object.assign({ name: n, type: 'select', hidden: true }, members([nexus.name]))))
+    const browse = { name: BROWSE, type: 'smart', proxies: SLOTS.concat([nexus.name]), uselightgbm: true, collectdata: true }
+    for (const k of ['tolerance', 'url', 'interval', 'lazy', 'timeout', 'max-failed-times', 'expected-status', 'sample-rate', 'prefer-asn', 'strategy']) {
+      if (nexus[k] !== undefined) browse[k] = nexus[k]
+    }
+    add(browse)
+    // 浏览优选 放进兜底分组（MATCH 规则指向的 select 分组，通常是 PROXY）最前面；选不选它由测速助手决定
+    const mr = rules.find((r) => typeof r === 'string' && /^MATCH,/i.test(r))
+    const mg = mr ? groups.find((g) => g && g.name === mr.split(',')[1].trim()) : null
+    if (mg && mg.type === 'select' && Array.isArray(mg.proxies) && mg.proxies.includes(nexus.name) && !mg.proxies.includes(BROWSE)) {
+      mg.proxies.unshift(BROWSE)
+    }
 
     config.listeners = Array.isArray(config.listeners) ? config.listeners : []
     if (!config.listeners.some((l) => l && l.name === 'rm-probe')) {
@@ -141,6 +144,6 @@ function main(config) {
   }
   if (slowed) log('订阅源测速间隔改为 900 秒：' + slowed + ' 个')
 
-  log('完成（v11）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
+  log('完成（v12）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
   return config
 }

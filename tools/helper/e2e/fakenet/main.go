@@ -1,5 +1,6 @@
 // 端到端测试用的假网络：一个大文件服务器 + 几个限速不同的「节点」（HTTP CONNECT 代理）。
-// 用法：fakenet -file :18080 -nodes 21001=2,21002=8,21003=40,21004=15
+// 用法：fakenet -file :18080 -nodes 21001=2,21002=8/300,21003=40,21004=15
+// 「/300」表示这个节点每条新连接额外延迟 300 ms（模拟远的节点）。
 // 每个节点的速度单位是 Mbps，同一节点的所有连接共享这个带宽（模拟真实节点的瓶颈）。
 package main
 
@@ -43,7 +44,7 @@ func (b *bucket) take(n int) {
 	}
 }
 
-func serveNode(addr string, mbps float64) {
+func serveNode(addr string, mbps float64, lat time.Duration) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatal(err)
@@ -61,6 +62,7 @@ func serveNode(addr string, mbps float64) {
 			if err != nil || req.Method != "CONNECT" {
 				return
 			}
+			time.Sleep(lat)
 			up, err := net.DialTimeout("tcp", req.Host, 3*time.Second)
 			if err != nil {
 				io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
@@ -102,8 +104,10 @@ func main() {
 	http.HandleFunc("/204", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	for _, kv := range strings.Split(*nodes, ",") {
 		p, r, _ := strings.Cut(kv, "=")
+		r, l, _ := strings.Cut(r, "/")
 		f, _ := strconv.ParseFloat(r, 64)
-		go serveNode("127.0.0.1:"+p, f)
+		ms, _ := strconv.Atoi(l)
+		go serveNode("127.0.0.1:"+p, f, time.Duration(ms)*time.Millisecond)
 	}
 	log.Fatal(http.ListenAndServe(*file, nil))
 }

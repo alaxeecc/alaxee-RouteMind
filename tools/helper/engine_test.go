@@ -158,3 +158,60 @@ func TestFullRoundResumes(t *testing.T) {
 		t.Fatalf("resume order wrong: %v", got)
 	}
 }
+
+func TestChooseBrowse(t *testing.T) {
+	now := time.Now()
+	e := testEngine(t, now)
+	v := &groupsView{alive: map[string]bool{}, fallback: "SMART", provider: map[string]string{},
+		topAll: map[string]map[string]bool{}, topNow: map[string]string{}}
+	add := func(n, prov string, mbps, lat float64) {
+		v.nodes = append(v.nodes, n)
+		v.alive[n] = true
+		v.provider[n] = prov
+		e.st.Nodes[n] = &NodeStat{EWMA: mbps, Samples: 1, LastTested: now, LatMs: lat}
+	}
+	add("vps-fast-far", "", 200, 380) // 下载最快，但延迟高
+	add("cf1", "P", 30, 60)
+	add("cf2", "P", 25, 50)
+	add("cf3", "P", 22, 55)
+	add("cf4", "P", 40, 45)      // P 已经有 3 个更快的？不，按延迟：cf4 45 < cf2 50 < cf3 55 < cf1 60 → cf1 被订阅源上限挡掉
+	add("slow-near", "Q", 3, 20) // 延迟最低，但下载太慢
+	add("q1", "Q", 15, 90)
+	add("q2", "Q", 21, 150) // 合格：20 Mbps 以上，延迟在上限内
+	all := []string{"SMART"}
+	all = append(all, v.nodes...)
+	for _, g := range BrowseSlots {
+		set := map[string]bool{}
+		for _, n := range all {
+			set[n] = true
+		}
+		v.topAll[g] = set
+		v.topNow[g] = "SMART"
+	}
+	// 门槛 = min(max(8, 200*0.2=40), 20) = 20 Mbps → slow-near 和 q1 不合格
+	if f := e.browseFloor(v.nodes); f != 20 {
+		t.Fatalf("floor=%v", f)
+	}
+	got := e.chooseBrowse(v)
+	// 延迟上限 = max(45*2, 45+150) = 195 ms → vps-fast-far（380 ms）不进浏览器位置
+	want := []string{"cf4", "cf2", "cf3", "q2", "", ""}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v want %v", got, want)
+		}
+	}
+	// 已经在位置上的节点不挪位置；延迟优惠 15%
+	v.topNow["RM-浏览1"] = "cf3"
+	got = e.chooseBrowse(v)
+	if got[0] != "cf3" {
+		t.Fatalf("incumbent should keep its slot: %v", got)
+	}
+	// 量不出延迟的节点不用
+	e.st.Nodes["cf4"].LatFails = 2
+	got = e.chooseBrowse(v)
+	for _, n := range got {
+		if n == "cf4" {
+			t.Fatalf("node without latency must be skipped: %v", got)
+		}
+	}
+}

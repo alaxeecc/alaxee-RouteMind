@@ -56,9 +56,12 @@ python tools\diag_readonly.py --url http://127.0.0.1:9090 --secret 你的secret
 
 ## helper/（测速助手，Windows）
 
-作用：定期经每个节点真实下载一小段测试文件，把下载最快的前三名填进覆写 v10 的「测速第1名 / RM-第2名 / RM-第3名」分组，IDM 和视频网站就走这几条最快的线路。网页照旧走 Smart。助手没在运行时，这几个分组默认就是 Smart。
+作用：电脑空闲时，经过每个节点真实下载一小段测试文件、再量一次新连接的延迟。
+- 下载（IDM）：下载最快的前三名 → 「测速第1名 / RM-第2名 / RM-第3名」。
+- 浏览器：下载速度够用（≥ 8–20 Mbps）、延迟又低的最多 6 个节点 → 「RM-浏览1…6」。覆写 v12 的「浏览优选」（Smart 分组）在这 6 个和 SMART-NEXUS 之间按网站挑。
+助手没在运行时，这些分组默认就是 SMART-NEXUS。
 
-需要：Clash Party 已打开，并且已换上覆写 v10（`overrides/smart-priority.js`）。
+需要：Clash Party 已打开，并且已换上覆写 v12（`overrides/smart-priority.js`）。
 
 - 安装：双击 `helper/release/routemind-helper.exe` 一次。它会复制到 `%LOCALAPPDATA%\RouteMind\`，并设为开机自启（注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 里的 `RouteMind`）。
 - 看状态：`%LOCALAPPDATA%\RouteMind\status.txt`（当前排名），`log.txt`（每轮测速记录）。
@@ -74,5 +77,6 @@ go test ./...
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-H windowsgui -s -w" -o release/routemind-helper.exe .
 # 本机联调（Linux）：--once 测一轮就退出；--fast 缩短间隔；--controller/--secret 或 RM_CTL_UNIX 指定内核
 go build -o /tmp/rmh . && RM_DATA_DIR=/tmp/rmhdata /tmp/rmh --once --controller http://127.0.0.1:9090 --secret xxx
-# 假网络：go run ./e2e/fakenet -file 127.0.0.1:18080 -nodes 21001=3,21002=12
+# 假网络（端口=Mbps/延迟ms）：go run ./e2e/fakenet -file 127.0.0.1:18080 -nodes 21001=3/20,21002=12/300
+# 联调时加 --latency-url http://127.0.0.1:18080/204（沙箱访问不了 gstatic）
 ```
