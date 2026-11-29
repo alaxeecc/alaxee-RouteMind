@@ -32,7 +32,7 @@ import (
 const title = "RouteMind 测速助手"
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "3"
+const Version = "4"
 
 func main() {
 	var (
@@ -62,6 +62,7 @@ func main() {
 	if *fast {
 		cfg.StartupDelay, cfg.Tick, cfg.QuickEvery, cfg.ActiveBytes = 0, 2*time.Second, 5*time.Second, 0
 		cfg.Gap = 500 * time.Millisecond
+		cfg.QuietFor = 0
 	}
 	_ = os.MkdirAll(cfg.DataDir, 0o755)
 	self, _ := os.Executable()
@@ -149,7 +150,7 @@ func interactive(cfg Config, self string) {
 			return
 		}
 		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
-			"这一版：下载用测出来最快的节点；浏览器用「速度够快、延迟又低」的节点。\n测速只在你没在用网的时候进行，你一上网就停。", false)
+			"这一版：下载用测出来最快的节点；浏览器交还给 Smart。\n测速只在你连续 5 分钟没用网时进行；你一打开网页，半秒内就停。", false)
 		return
 	}
 	if instanceRunning() {
@@ -175,7 +176,7 @@ func interactive(cfg Config, self string) {
 		return
 	}
 	messageBox(title, fmt.Sprintf("安装完成，已经在后台运行，以后开机会自动运行。\n\n"+
-		"它只在你没在用网的时候测速；你一开始上网，它会马上停下来，等你空闲了再接着测。\n"+
+		"它只在你连续 5 分钟没用网时测速；你一打开网页，半秒内就停，等你空闲了再接着测。\n"+
 		"第一次要把所有节点测一遍，可能要分几次、几个小时才测完；测完一部分就会先用起来。\n"+
 		"之后，Clash Party「代理」页面的「测速第1名」分组会显示它选出的最快节点。\n\n"+
 		"测速结果：%s\n要卸载：再双击一次这个程序。", filepath.Join(cfg.DataDir, "status.txt")), false)

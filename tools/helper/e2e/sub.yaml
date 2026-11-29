@@ -1,0 +1,8 @@
+# 端到端测试用的「订阅」：都指向 fakenet 的限速代理端口
+proxies:
+  - {name: "[Pages] A-near-slow", type: http, server: 127.0.0.1, port: 21001}
+  - {name: "[Pages] B-near-ok", type: http, server: 127.0.0.1, port: 21002}
+  - {name: "[Pages] C-mid-ok", type: http, server: 127.0.0.1, port: 21003}
+  - {name: "[Pages] D-near-fast", type: http, server: 127.0.0.1, port: 21005}
+  - {name: "[Pages] E-near-ok", type: http, server: 127.0.0.1, port: 21006}
+  - {name: "[Alaxee] F-far-ok", type: http, server: 127.0.0.1, port: 21007}

@@ -172,3 +172,50 @@ func (c *Ctl) DownloadTotal() (int64, error) {
 	err := c.do("GET", "/connections", nil, &v)
 	return v.DownloadTotal, err
 }
+
+// UserActivity：当前所有连接里，不属于测速助手的那些（chains 里没有 RM-测速）
+// 每条连接已下载的字节数（连接 id → 字节）。用来判断「用户是不是正在用网」，
+// 不会把测速自己的流量算进去。
+func (c *Ctl) UserActivity() (map[string]int64, error) {
+	var v struct {
+		Connections []struct {
+			ID       string   `json:"id"`
+			Download int64    `json:"download"`
+			Chains   []string `json:"chains"`
+			Metadata struct {
+				InboundName string `json:"inboundName"`
+			} `json:"metadata"`
+		} `json:"connections"`
+	}
+	if err := c.do("GET", "/connections", nil, &v); err != nil {
+		return nil, err
+	}
+	out := map[string]int64{}
+	for _, cn := range v.Connections {
+		probe := cn.Metadata.InboundName == "rm-probe"
+		for _, ch := range cn.Chains {
+			if ch == GroupProbe {
+				probe = true
+			}
+		}
+		if !probe {
+			out[cn.ID] = cn.Download
+		}
+	}
+	return out, nil
+}
+
+// activityDelta：两次快照之间，用户连接新下载的字节数（新出现的连接算全部）。
+func activityDelta(a, b map[string]int64) int64 {
+	var d int64
+	for id, nb := range b {
+		if na, ok := a[id]; ok {
+			if nb > na {
+				d += nb - na
+			}
+		} else {
+			d += nb + 1 // 新连接：哪怕还没下载数据，也说明用户刚打开了什么
+		}
+	}
+	return d
+}

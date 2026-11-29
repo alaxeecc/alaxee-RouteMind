@@ -226,16 +226,9 @@ func (e *Engine) steerBrowse(v *groupsView) error {
 		}
 	}
 	e.st.Browse = want
-	if filled > 0 && !e.st.BrowseOn {
-		for g, info := range v.selectors {
-			if info.has[GroupBrowse] && info.now == v.fallback {
-				if err := e.ctl.Select(g, GroupBrowse); err == nil {
-					e.logf("%s → %s（浏览器流量改由「吞吐量 + 延迟」选出来的节点承担）", g, GroupBrowse)
-				}
-			}
-		}
-		e.st.BrowseOn = true
-	}
+	// 第 4 版起不再自动把 PROXY 切到「浏览优选」：实际用下来，浏览器还是交给 Smart（它有几周的按网站经验）更好。
+	// 用户想试可以自己在 PROXY 里点「浏览优选」；卸载时会切回 SMART-NEXUS。
+	_ = filled
 	return nil
 }
 

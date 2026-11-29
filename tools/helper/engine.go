@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,6 +51,9 @@ type Config struct {
 	IdleMinute   float64 // 上一分钟的平均下载速度也要低于这个
 	YieldRate    float64 // 测速途中，两次测速的间隙里发现用户流量超过这个，就马上停
 	Gap          time.Duration
+	QuietRate    float64       // 每分钟平均低于这个（字节/秒）才算「安静」
+	QuietFor     time.Duration // 要连续安静这么久才开始测（读网页时停几秒不算空闲）
+	YieldBytes   int64         // 测速进行中，用户连接 0.4 秒内下载超过这么多就立刻停（新开连接也算）
 	StartupDelay time.Duration
 	Tick         time.Duration
 	TopK         int
@@ -83,6 +87,9 @@ func DefaultConfig() Config {
 		IdleMinute:   150 << 10,
 		YieldRate:    60 << 10,
 		Gap:          1500 * time.Millisecond,
+		QuietRate:    50 << 10,
+		QuietFor:     5 * time.Minute,
+		YieldBytes:   16 << 10,
 		StartupDelay: 3 * time.Minute,
 		Tick:         time.Minute,
 		TopK:         5,
@@ -127,9 +134,10 @@ type Engine struct {
 	now   func() time.Time
 	probe func(context.Context, ProbeSpec) ProbeResult
 
-	yield     bool  // 测速途中给用户让路（--once 调试时关掉）
-	prevTotal int64 // 上一次检查时的下载总量（判断上一分钟用户有没有在用网）
-	prevAt    time.Time
+	yield      bool  // 测速途中给用户让路（--once 调试时关掉）
+	prevTotal  int64 // 上一次检查时的下载总量（判断上一分钟用户有没有在用网）
+	prevAt     time.Time
+	quietSince time.Time // 从什么时候开始一直没在用网
 }
 
 // ErrYield：测到一半发现用户在用网，主动让路。
@@ -364,7 +372,7 @@ func (e *Engine) lastTested(n string) time.Time {
 
 // userBusy：不测速的时候量一小段时间的下载量，这时的流量全是用户自己的。
 func (e *Engine) userBusy(ctx context.Context) bool {
-	a, err := e.ctl.DownloadTotal()
+	a, err := e.ctl.UserActivity()
 	if err != nil {
 		return false
 	}
@@ -373,11 +381,50 @@ func (e *Engine) userBusy(ctx context.Context) bool {
 		return true
 	case <-time.After(e.cfg.Gap):
 	}
-	b, err := e.ctl.DownloadTotal()
+	b, err := e.ctl.UserActivity()
 	if err != nil {
 		return false
 	}
-	return float64(b-a)/e.cfg.Gap.Seconds() > e.cfg.YieldRate
+	return float64(activityDelta(a, b))/e.cfg.Gap.Seconds() > e.cfg.YieldRate
+}
+
+// guardedProbe：测速的同时每 0.4 秒看一眼用户的连接；用户一开网页（新连接或有下载），立刻停下。
+func (e *Engine) guardedProbe(ctx context.Context, spec ProbeSpec) (ProbeResult, bool) {
+	if !e.yield {
+		return e.probe(ctx, spec), false
+	}
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var yielded atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		prev, err := e.ctl.UserActivity()
+		if err != nil {
+			return
+		}
+		t := time.NewTicker(400 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+			}
+			cur, err := e.ctl.UserActivity()
+			if err != nil {
+				continue
+			}
+			if activityDelta(prev, cur) > e.cfg.YieldBytes {
+				yielded.Store(true)
+				cancel()
+				return
+			}
+			prev = cur
+		}
+	}()
+	r := e.probe(pctx, spec)
+	close(done)
+	return r, yielded.Load()
 }
 
 func (e *Engine) Round(ctx context.Context, full bool) error {
@@ -433,7 +480,15 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 		if measureLat {
 			e.latProbe(ctx, n)
 		}
-		r := e.probe(ctx, e.spec(u, maxBytes, dur, e.cfg.Streams))
+		r, yielded := e.guardedProbe(ctx, e.spec(u, maxBytes, dur, e.cfg.Streams))
+		if yielded { // 测到一半用户开始用网：这次结果作废（不算失败），先让路
+			e.st.LastRound = e.now()
+			e.logf("%s暂停：已测 %d / %d，%v", kind, done-1, len(targets), ErrYield)
+			if err := e.Steer(v); err != nil {
+				return err
+			}
+			return ErrYield
+		}
 		e.mu.Lock()
 		e.record(n, r)
 		e.mu.Unlock()
@@ -673,12 +728,15 @@ func (e *Engine) Run(ctx context.Context) {
 			}
 		}
 		e.prevTotal, e.prevAt = down, e.now()
+		if e.quietSince.IsZero() || minuteRate > e.cfg.QuietRate {
+			e.quietSince = e.now() // 刚才还在用网（看视频、下载、刷网页）
+		}
 		run, full := e.Decide(down, started)
 		if !run {
 			continue
 		}
-		if minuteRate > e.cfg.IdleMinute {
-			continue // 刚才还在用网（看视频、下载、刷网页），不打扰
+		if e.now().Sub(e.quietSince) < e.cfg.QuietFor {
+			continue // 要连续安静几分钟才测；读网页时停几秒不算
 		}
 		rate, _, err := e.trafficRate(ctx)
 		if err != nil || rate > e.cfg.IdleRate {
@@ -691,6 +749,7 @@ func (e *Engine) Run(ctx context.Context) {
 			e.st.DownMark = d // 测速自己用掉的流量不算「用户在用网」
 			e.prevTotal, e.prevAt = d, e.now()
 		}
+		e.quietSince = time.Time{} // 测速自己的流量不算用户在用网；下一分钟重新开始计
 		e.saveState()
 	}
 }
