@@ -1,6 +1,11 @@
-// RouteMind 优化覆写 v12 —— 下载看吞吐量，浏览器看「吞吐量 + 延迟」，每个网站具体用哪个仍由 Smart 决定
+// RouteMind 优化覆写 v13 —— 浏览器全交给 Smart（看完整建连延迟），下载走实测最快的节点
 //
-// 前提：关掉 Clash Party「内核设置 → 使用自动 Smart 规则覆写」，覆写页只开本项。配合 tools/helper（测速助手 v3）。
+// 前提：
+//   - 关掉 Clash Party「内核设置 → 使用自动 Smart 规则覆写」，覆写页只开本项。
+//   - 同一页面关掉「使用 1-RTT 延迟测试」（覆写改不了，Clash Party 会在覆写之后写回）。
+//     开着时延迟只量「连好之后的第二个请求」，Cloudflare 节点全在 33–55 ms，相差都在 tolerance 50 以内，
+//     Smart 给新网站挑节点基本按列表顺序。关掉后量的是完整新连接（几百到两千多 ms），Smart 才分得出快慢。
+//   - 配合 tools/helper（测速助手 v4，只管 IDM 下载）。
 // 撤销：覆写页关掉本项的「全局启用」（并双击测速助手卸载）。
 //
 // 做了什么：
@@ -8,16 +13,15 @@
 //   2. 测速助手用的分组：
 //        RM-测速（隐藏）+ 测速入口 listener 127.0.0.1:47890：助手经过这里量每个节点的真实下载速度。
 //        测速第1名 / RM-第2名 / RM-第3名 → RM-下载池（轮流）→ 下载优选 = fallback [RM-下载池, SMART-NEXUS]：给 IDM。
-//        RM-浏览1…6（隐藏）：助手放进「下载速度够用、延迟又低」的 6 个节点（同一订阅源最多 3 个）。
-//        浏览优选 = smart [RM-浏览1…6, SMART-NEXUS]：浏览器流量。每个网站用哪个由 Smart 按经验选；
-//          6 个都不行的网站，Smart 会改走 SMART-NEXUS（全部节点）。
-//        浏览优选 加进兜底分组（MATCH 指向的 select 分组，例如 PROXY）最前面；助手第一次选好节点后才把 PROXY 切过去，
-//          卸载时切回 SMART-NEXUS。助手不在时，这些位置都等于 SMART-NEXUS，跟原来一样。
-//   3. 规则：局域网、国内域名 → 直连；IDM（目标不是国内 IP）→ 下载优选；已知外国域名 → 原兜底分组；国内 IP → 直连。
-//      视频网站不单独处理（v11 起），跟网页一起走 浏览优选。
-//   4. 订阅源测速间隔 ≥ 900 秒；VPS-A 经 Cloudflare Tunnel 接入（占位符没替换时跳过）。
+//   3. 浏览器：v12 的「浏览优选」和 RM-浏览1…6 去掉（新建的 smart 分组没经验；助手挑的低延迟节点按真实建连算并不快）。
+//      SMART-NEXUS 移到兜底分组（PROXY）最前面：原来选着「浏览优选」的，重载后自动回到 SMART-NEXUS。
+//   4. 测速网址：http://…generate_204 改成 https://（同一网址），延迟里包含打开 https 网页必有的那次加密握手；
+//      请求次数不变，不额外占 Cloudflare 额度。没写网址的分组内核默认就是 https。
+//   5. 规则：局域网、国内域名 → 直连；IDM（目标不是国内 IP）→ 下载优选；已知外国域名 → 原兜底分组；国内 IP → 直连。
+//   6. 订阅源测速间隔 ≥ 900 秒（Cloudflare 免费额度）；VPS-A 经 Cloudflare Tunnel 接入（占位符没替换时跳过）。
 //
-// 版本记录：v10 视频固定走测速第1名 → 浏览器不稳；v11 浏览器全回 Smart；v12 浏览器改用吞吐量 + 延迟筛过的节点再交给 Smart。
+// 版本记录：v10 视频固定走测速第1名 → 浏览器不稳；v11 浏览器全回 Smart；v12 浏览优选（助手筛节点）→ 浏览器变差；
+//          v13 去掉浏览优选，改为让 Smart 看到真实建连延迟（配合关掉 1-RTT）。
 
 function main(config) {
   const log = (s) => console.log('[RM] ' + s)
@@ -72,11 +76,9 @@ function main(config) {
   const TOP = ['测速第1名', 'RM-第2名', 'RM-第3名']
   const POOL = 'RM-下载池'
   const DL = '下载优选'
-  const BROWSE = '浏览优选'
-  const SLOTS = ['RM-浏览1', 'RM-浏览2', 'RM-浏览3', 'RM-浏览4', 'RM-浏览5', 'RM-浏览6']
   const PROBE_PORT = 47890
   const nexus = groups.find((g) => g && g.name === 'SMART-NEXUS') || groups.find(isSmart)
-  let helperReady = hasGroup(PROBE) && hasGroup(DL) && hasGroup(BROWSE)
+  let helperReady = hasGroup(PROBE) && hasGroup(DL)
   if (nexus && !helperReady) {
     const members = (extra) => {
       const o = {}
@@ -93,18 +95,6 @@ function main(config) {
     TOP.forEach((n, i) => add(Object.assign({ name: n, type: 'select', hidden: i > 0 }, members([nexus.name]))))
     add({ name: POOL, type: 'load-balance', strategy: 'round-robin', proxies: TOP.slice(), hidden: true, lazy: true, interval: 300 })
     add({ name: DL, type: 'fallback', proxies: [POOL, nexus.name], lazy: true, interval: 300 })
-    SLOTS.forEach((n) => add(Object.assign({ name: n, type: 'select', hidden: true }, members([nexus.name]))))
-    const browse = { name: BROWSE, type: 'smart', proxies: SLOTS.concat([nexus.name]), uselightgbm: true, collectdata: true }
-    for (const k of ['tolerance', 'url', 'interval', 'lazy', 'timeout', 'max-failed-times', 'expected-status', 'sample-rate', 'prefer-asn', 'strategy']) {
-      if (nexus[k] !== undefined) browse[k] = nexus[k]
-    }
-    add(browse)
-    // 浏览优选 放进兜底分组（MATCH 规则指向的 select 分组，通常是 PROXY）最前面；选不选它由测速助手决定
-    const mr = rules.find((r) => typeof r === 'string' && /^MATCH,/i.test(r))
-    const mg = mr ? groups.find((g) => g && g.name === mr.split(',')[1].trim()) : null
-    if (mg && mg.type === 'select' && Array.isArray(mg.proxies) && mg.proxies.includes(nexus.name) && !mg.proxies.includes(BROWSE)) {
-      mg.proxies.unshift(BROWSE)
-    }
 
     config.listeners = Array.isArray(config.listeners) ? config.listeners : []
     if (!config.listeners.some((l) => l && l.name === 'rm-probe')) {
@@ -114,6 +104,33 @@ function main(config) {
     helperReady = true
     log('测速助手分组已就绪（测速入口 127.0.0.1:' + PROBE_PORT + '）')
   }
+
+  // ---- 浏览器：交给 SMART-NEXUS ----
+  const OLD = ['浏览优选', 'RM-浏览1', 'RM-浏览2', 'RM-浏览3', 'RM-浏览4', 'RM-浏览5', 'RM-浏览6']
+  for (let i = groups.length - 1; i >= 0; i--) {
+    if (groups[i] && OLD.includes(groups[i].name)) groups.splice(i, 1)
+  }
+  for (const g of groups) {
+    if (g && Array.isArray(g.proxies)) g.proxies = g.proxies.filter((n) => !OLD.includes(n))
+  }
+  const matchR = rules.find((r) => typeof r === 'string' && /^MATCH,/i.test(r))
+  const mg = matchR ? groups.find((g) => g && g.name === matchR.split(',')[1].trim()) : null
+  if (nexus && mg && mg !== nexus && String(mg.type || '').toLowerCase() === 'select' && Array.isArray(mg.proxies) && mg.proxies.includes(nexus.name)) {
+    mg.proxies = [nexus.name].concat(mg.proxies.filter((n) => n !== nexus.name))
+    log(mg.name + '：SMART-NEXUS 放到最前面（浏览器默认走它）')
+  }
+
+  // ---- 测速网址：http → https（同一网址）----
+  const toHttps = (u) => (typeof u === 'string' && /^http:\/\/(www\.gstatic\.com|connectivitycheck\.gstatic\.com|www\.google\.com|cp\.cloudflare\.com)\/generate_204/i.test(u)) ? u.replace(/^http:/i, 'https:') : u
+  let upgraded = 0
+  for (const g of groups) {
+    if (g && g.url && toHttps(g.url) !== g.url) { g.url = toHttps(g.url); upgraded++ }
+  }
+  for (const p of Object.values(config['proxy-providers'] || {})) {
+    const hc = p && p['health-check']
+    if (hc && hc.url && toHttps(hc.url) !== hc.url) { hc.url = toHttps(hc.url); upgraded++ }
+  }
+  if (upgraded) log('测速网址改成 https：' + upgraded + ' 处')
 
   // ---- 规则 ----
   const PRIVATE_V4 = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16']
@@ -144,6 +161,6 @@ function main(config) {
   }
   if (slowed) log('订阅源测速间隔改为 900 秒：' + slowed + ' 个')
 
-  log('完成（v12）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
+  log('完成（v13）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
   return config
 }
