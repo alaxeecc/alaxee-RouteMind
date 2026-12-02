@@ -391,6 +391,21 @@ IPv6：2400:cb00::/32, 2606:4700::/32, 2803:f800::/32, 2405:b500::/32, 2405:8100
   - **覆写 v14** = v13 + `视频优选` fallback [测速第1名, RM-第2名, RM-第3名, SMART-NEXUS] + 规则 `DOMAIN-SUFFIX,googlevideo.com,视频优选`（放在 IDM 规则之后、geolocation-!cn 之前）。
     - 助手的测速文件第一个就是 dl.google.com（谷歌 CDN），跟 googlevideo 同属谷歌，测出来的速度有参考价值。
     - 测试：node 模拟 + 重复执行结果不变；mihomo 1.19.34 -t 通过；实际运行时 googlevideo 走「视频优选 (match DomainSuffix/googlevideo.com)」，www.youtube.com 仍走 PROXY。
+- 用户：「光 youtube 也不行啊，不能我说哪个慢就处理哪个，没有更智能更一劳永逸的办法吗」。
+  - 根本原因不只在 YouTube：凡是需要持续速度的流量（视频、下载），Smart 都只用「连得快、不出错」的节点，不会去试更快的；助手却知道每个节点的真实速度。
+  - **测速助手 v5 + 覆写 v15**：助手每 5 秒看一次 /connections，按网站（heavyKey 归并：开头像编号的那段去掉，比如 `rr3---sn-x.googlevideo.com` → `+.googlevideo.com`；公共 CDN 域名不归并）累计下载量。2 分钟内 ≥ 20 MB 就记为大流量网站。不算：测速助手自己的连接、直连、IDM。14 天没再大流量就移除，最多 300 个。
+  - 列表在本机 `http://127.0.0.1:47891/heavy.txt` 提供，覆写 v15 定义规则集 `rm-heavy`（http，domain，text，interval 600，proxy DIRECT）和规则 `RULE-SET,rm-heavy,大流量优选`。列表变化时调 `PUT /providers/rules/rm-heavy`，内核马上重读。
+  - 大流量优选 = fallback [测速第1名, RM-第2名, RM-第3名, SMART-NEXUS]；保留 googlevideo.com 这条规则作为起始。
+  - 内核行为（mihomo 1.19.34 实测）：
+    - 启动时拿不到列表：重试约 7 秒后报错，然后照常运行，规则集为空。
+    - PUT 之后 ruleCount 正确更新；列表为空也不报错。
+    - 内核重启、助手不在时：用缓存文件 ruleset/rm-heavy.txt。
+  - 端到端测试（fakenet）：
+    - 「Smart」（测试里是 url-test）选的是延迟最低、只有 3 Mbps 的 A 节点；下载 26 MB 用了 69 秒。
+    - 助手在第 57 秒发现 `+.vid.e2e.test`，内核 ruleCount 变成 1。
+    - 换一个主机名再下 26 MB，走 `Alaxee-VPS-B ← 测速第1名 ← 大流量优选 (RuleSet rm-heavy)`，约 4 秒。
+    - 同时普通网站 `www.page.e2e.test` 仍走 SMART-NEXUS。
+  - 助手 v5 exe：sha256 534f7734…2d2409，7,950,336 字节。
 
 ## 9. 下一步
 

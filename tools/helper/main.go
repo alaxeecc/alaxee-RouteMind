@@ -2,8 +2,8 @@
 //
 // 在电脑空闲时，经过每个节点真实下载一小段数据、并量一次新连接的延迟：
 //   - 下载（IDM）：「测速第1名 / RM-第2名 / RM-第3名」设成下载最快的三个节点；
-//   - 浏览器：「RM-浏览1…6」设成「下载速度够用、延迟又低」的节点，覆写（overrides/smart-priority.js v12）
-//     里的「浏览优选」Smart 分组在它们和 SMART-NEXUS 之间按网站挑。
+//   - 大流量网站（第 5 版起，见 heavy.go）：自动发现正在大量下载的网站（看视频、下载），
+//     加进规则集 rm-heavy，让它们走测速最快的节点（覆写 v15 的「大流量优选」）；网页仍由 Smart 选。
 // 助手没在运行时，这些分组默认就是 SMART-NEXUS。
 //
 // 用法（Windows）：
@@ -31,8 +31,10 @@ import (
 
 const title = "RouteMind 测速助手"
 
+var flagHeavyPort *int
+
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "4"
+const Version = "5"
 
 func main() {
 	var (
@@ -44,6 +46,7 @@ func main() {
 		fast      = flag.Bool("fast", false, "测试用：缩短所有间隔")
 		latURL    = flag.String("latency-url", "", "量延迟用的网址（默认 https://www.gstatic.com/generate_204）")
 	)
+	flagHeavyPort = flag.Int("heavy-port", 0, "大流量网站列表的本机端口（默认 47891）")
 	flag.StringVar(&flagController, "controller", "", "HTTP 控制地址，例如 http://127.0.0.1:9090")
 	flag.StringVar(&flagSecret, "secret", "", "控制接口 secret")
 	flag.Parse()
@@ -127,6 +130,14 @@ func runBackground(cfg Config, once bool) {
 	}
 	logger.Printf("已连上内核：%s", ctl.Desc)
 	e := NewEngine(cfg, ctl, logger)
+	if !once {
+		hc := DefaultHeavyConfig()
+		if *flagHeavyPort > 0 {
+			hc.Port = *flagHeavyPort
+		}
+		h := NewHeavy(hc, cfg.DataDir, ctl, logger.Printf)
+		go h.Run(ctx)
+	}
 	if once {
 		e.yield = false
 		if err := e.Round(ctx, true); err != nil {
@@ -150,7 +161,7 @@ func interactive(cfg Config, self string) {
 			return
 		}
 		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
-			"这一版：下载用测出来最快的节点；浏览器交还给 Smart。\n测速只在你连续 5 分钟没用网时进行；你一打开网页，半秒内就停。", false)
+			"这一版：自动发现正在大量下载的网站（看视频、下载文件），让它们走测出来最快的节点；网页仍由 Smart 选。\n测速只在你连续 5 分钟没用网时进行；你一打开网页，半秒内就停。", false)
 		return
 	}
 	if instanceRunning() {
@@ -167,7 +178,7 @@ func interactive(cfg Config, self string) {
 	px, err := ctl.Proxies()
 	if err == nil {
 		if _, ok := px[GroupProbe]; !ok {
-			messageBox(title, "Clash Party 里还没有测速用的分组。\n\n请先把覆写换成新版（v10），确认执行日志里有「测速助手分组已就绪」，然后再双击一次这个程序。", false)
+			messageBox(title, "Clash Party 里还没有测速用的分组。\n\n请先把覆写换成新版（v15），确认执行日志里有「测速助手分组已就绪」，然后再双击一次这个程序。", false)
 			return
 		}
 	}

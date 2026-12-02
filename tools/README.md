@@ -87,3 +87,7 @@ go build -o /tmp/rmh . && RM_DATA_DIR=/tmp/rmhdata /tmp/rmh --once --controller 
 
 ## 覆写 v14（2026-12-02）
 v13 + YouTube 视频数据（只限 googlevideo.com）→ 视频优选 = fallback [测速第1名, RM-第2名, RM-第3名, SMART-NEXUS]。网页、缩略图仍走 Smart。测速助手不用换（仍是 v4）。
+
+## 测速助手 v5 + 覆写 v15（2026-12-02）
+助手新增「大流量网站自动学习」（tools/helper/heavy.go）：某个网站 2 分钟内下载 ≥ 20 MB → 加进规则集 rm-heavy（本机 127.0.0.1:47891 提供）
+→ 覆写 v15 的「大流量优选」（测速前三 → SMART-NEXUS）。网页仍由 Smart 选。升级：双击新的 routemind-helper.exe。

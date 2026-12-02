@@ -219,3 +219,30 @@ func activityDelta(a, b map[string]int64) int64 {
 	}
 	return d
 }
+
+// ConnInfo：GET /connections 里一条连接（只取用得到的字段）。
+type ConnInfo struct {
+	ID       string   `json:"id"`
+	Download int64    `json:"download"`
+	Chains   []string `json:"chains"`
+	Metadata struct {
+		Host        string `json:"host"`
+		SniffHost   string `json:"sniffHost"`
+		Process     string `json:"process"`
+		InboundName string `json:"inboundName"`
+	} `json:"metadata"`
+}
+
+// Connections：当前所有连接。
+func (c *Ctl) Connections() ([]ConnInfo, error) {
+	var v struct {
+		Connections []ConnInfo `json:"connections"`
+	}
+	err := c.do("GET", "/connections", nil, &v)
+	return v.Connections, err
+}
+
+// RefreshRuleProvider：让内核马上重新读取某个规则集（PUT /providers/rules/<name>）。
+func (c *Ctl) RefreshRuleProvider(name string) error {
+	return c.do("PUT", "/providers/rules/"+url.PathEscape(name), nil, nil)
+}

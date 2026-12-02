@@ -2,6 +2,7 @@
 // 用法：fakenet -file :18080 -nodes 21001=2,21002=8/300,21003=40,21004=15
 // 「/300」表示这个节点每条新连接额外延迟 300 ms（模拟远的节点）。
 // 每个节点的速度单位是 Mbps，同一节点的所有连接共享这个带宽（模拟真实节点的瓶颈）。
+// 目标域名以 .e2e.test 结尾时连到本机（测试「大流量网站」用）。
 package main
 
 import (
@@ -63,7 +64,11 @@ func serveNode(addr string, mbps float64, lat time.Duration) {
 				return
 			}
 			time.Sleep(lat)
-			up, err := net.DialTimeout("tcp", req.Host, 3*time.Second)
+			target := req.Host
+			if h, port, err := net.SplitHostPort(target); err == nil && strings.HasSuffix(h, ".e2e.test") {
+				target = "127.0.0.1:" + port // 测试用域名：*.e2e.test 都指向本机
+			}
+			up, err := net.DialTimeout("tcp", target, 3*time.Second)
 			if err != nil {
 				io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 				return
