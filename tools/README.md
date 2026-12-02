@@ -91,3 +91,7 @@ v13 + YouTube 视频数据（只限 googlevideo.com）→ 视频优选 = fallbac
 ## 测速助手 v5 + 覆写 v15（2026-12-02）
 助手新增「大流量网站自动学习」（tools/helper/heavy.go）：某个网站 2 分钟内下载 ≥ 20 MB → 加进规则集 rm-heavy（本机 127.0.0.1:47891 提供）
 → 覆写 v15 的「大流量优选」（测速前三 → SMART-NEXUS）。网页仍由 Smart 选。升级：双击新的 routemind-helper.exe。
+
+## 测速助手 v6 + 覆写 v16（2026-12-02）
+按「预计等多久 = 新连接延迟 + 典型大小 ÷ 下载速度」挑节点（tools/helper/tiers.go）：
+均衡优选（1 MB，图片类网站，2 分钟内 ≥ 3 MB 自动归入 rm-medium）、大流量优选（16 MB，视频/大文件，≥ 20 MB 归入 rm-heavy）。普通网页仍走 Smart，IDM 仍看吞吐量。

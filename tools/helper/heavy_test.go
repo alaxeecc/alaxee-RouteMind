@@ -91,3 +91,45 @@ func TestHeavyPersist(t *testing.T) {
 		t.Fatalf("reloaded list = %v", l)
 	}
 }
+
+func TestHeavyMediumClass(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), nil, t.Logf)
+	h.now = func() time.Time { return now }
+	MB := int64(1 << 20)
+	node := []string{"[Alaxee] JP", "SMART-NEXUS", "PROXY"}
+	// 普通网页：1 MB → 不归档
+	if h.Observe([]ConnInfo{conn("w", "news.example.com", 1*MB, node...)}) {
+		t.Fatal("1 MB page must stay with Smart")
+	}
+	// 图片网站：一分钟内 6 MB → 均衡
+	now = now.Add(30 * time.Second)
+	if h.Observe([]ConnInfo{conn("i1", "i.pximg.net", 2*MB, node...)}) {
+		t.Fatal("2 MB is not enough yet")
+	}
+	now = now.Add(30 * time.Second)
+	if !h.Observe([]ConnInfo{conn("i1", "i.pximg.net", 4*MB, node...), conn("i2", "i.pximg.net", 2*MB, node...)}) {
+		t.Fatal("6 MB of images in a minute must be medium")
+	}
+	if l := h.List(ClassMedium); len(l) != 1 || l[0] != "i.pximg.net" {
+		t.Fatalf("medium = %v", l)
+	}
+	if len(h.List(ClassHeavy)) != 0 {
+		t.Fatal("must not be heavy")
+	}
+	if !h.pending[RuleSetMedium] || h.pending[RuleSetHeavy] {
+		t.Fatalf("pending = %v", h.pending)
+	}
+	// 同一个网站后来大量下载（比如看了视频）→ 升为大流量，两个列表都要更新
+	h.pending = map[string]bool{}
+	now = now.Add(30 * time.Second)
+	if !h.Observe([]ConnInfo{conn("i1", "i.pximg.net", 4*MB, node...), conn("i2", "i.pximg.net", 2*MB, node...), conn("i3", "i.pximg.net", 25*MB, node...)}) {
+		t.Fatal("25 MB must promote to heavy")
+	}
+	if l := h.List(ClassHeavy); len(l) != 1 || len(h.List(ClassMedium)) != 0 {
+		t.Fatalf("heavy=%v medium=%v", l, h.List(ClassMedium))
+	}
+	if !h.pending[RuleSetMedium] || !h.pending[RuleSetHeavy] {
+		t.Fatalf("both rule sets must refresh, pending = %v", h.pending)
+	}
+}

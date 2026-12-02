@@ -123,6 +123,7 @@ type State struct {
 	Top       []string             `json:"top"`
 	Browse    []string             `json:"browse"`
 	BrowseOn  bool                 `json:"browse_on"` // 已经把 PROXY 之类的分组切到「浏览优选」
+	Tiers     map[string][]string  `json:"tiers"`     // 均衡优选 / 大流量优选 的位置（见 tiers.go）
 }
 
 type Engine struct {
@@ -219,7 +220,8 @@ func (e *Engine) record(name string, r ProbeResult) {
 type groupsView struct {
 	nodes     []string // RM-测速 里的全部节点
 	alive     map[string]bool
-	fallback  string // 测速第1名 的第一个成员（SMART-NEXUS），助手不工作时的默认值
+	delay     map[string]int // 内核最近一次测出的延迟（毫秒，0 = 没有）
+	fallback  string         // 测速第1名 的第一个成员（SMART-NEXUS），助手不工作时的默认值
 	topAll    map[string]map[string]bool
 	topNow    map[string]string
 	provider  map[string]string  // 节点 → 订阅源
@@ -246,7 +248,7 @@ func (e *Engine) view() (*groupsView, error) {
 	if !ok || len(t1.All) == 0 {
 		return nil, ErrNoGroups
 	}
-	v := &groupsView{alive: map[string]bool{}, fallback: t1.All[0], topAll: map[string]map[string]bool{}, topNow: map[string]string{},
+	v := &groupsView{alive: map[string]bool{}, delay: map[string]int{}, fallback: t1.All[0], topAll: map[string]map[string]bool{}, topNow: map[string]string{},
 		provider: map[string]string{}, selectors: map[string]selInfo{}}
 	ours := map[string]bool{GroupProbe: true}
 	for _, n := range pg.All {
@@ -256,9 +258,10 @@ func (e *Engine) view() (*groupsView, error) {
 		}
 		v.nodes = append(v.nodes, n)
 		v.alive[n] = info.IsAlive()
+		v.delay[n] = info.LastDelay()
 		v.provider[n] = info.Provider
 	}
-	for _, g := range append(append([]string{}, TopGroups...), BrowseSlots...) {
+	for _, g := range append(append(append([]string{}, TopGroups...), BrowseSlots...), allTierSlots()...) {
 		ours[g] = true
 		info, ok := px[g]
 		if !ok {
@@ -576,6 +579,9 @@ func (e *Engine) Steer(v *groupsView) error {
 	if err := e.steerBrowse(v); err != nil {
 		return err
 	}
+	if err := e.steerTiers(v); err != nil {
+		return err
+	}
 	e.saveState()
 	e.writeStatus(v, rank)
 	return nil
@@ -593,6 +599,7 @@ func (e *Engine) Reset() {
 		}
 	}
 	e.resetBrowse(v)
+	e.resetTiers(v)
 	if e.cfg.DataDir != "" && e.st != nil {
 		e.saveState()
 	}
@@ -619,6 +626,19 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 				continue
 			}
 			fmt.Fprintf(&b, "  %d. %-30s 延迟 %4.0f ms   下载 %6.1f Mbps\r\n", i+1, n, e.latOf(n), e.Score(n))
+		}
+	}
+	for _, t := range Tiers {
+		want := e.st.Tiers[t.Group]
+		if len(want) == 0 || want[0] == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "\r\n%s（按「延迟 + %s ÷ 下载速度」最短来挑）：\r\n", t.Group, sizeLabel(t.Bytes))
+		for i, n := range want {
+			if n == "" {
+				continue
+			}
+			fmt.Fprintf(&b, "  %d. %-30s 延迟 %4.0f ms   下载 %6.1f Mbps   预计 %.1f 秒\r\n", i+1, n, e.latFor(v, n), e.Score(n), e.cost(v, n, t.Bytes))
 		}
 	}
 	_ = os.WriteFile(filepath.Join(e.cfg.DataDir, "status.txt"), []byte(b.String()), 0o644)
@@ -704,6 +724,9 @@ func (e *Engine) Run(ctx context.Context) {
 					_ = e.Steer(v)
 					break
 				}
+			}
+			if e.tiersDrifted(v) {
+				_ = e.Steer(v)
 			}
 			for i, g := range e.browseSlots(v) {
 				if i < len(e.st.Browse) && e.st.Browse[i] != "" && v.topNow[g] != e.st.Browse[i] {

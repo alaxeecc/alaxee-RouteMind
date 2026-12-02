@@ -1,11 +1,11 @@
-// RouteMind 优化覆写 v15 —— 网页交给 Smart（看完整建连延迟）；下载和「大流量网站」走实测最快的节点
+// RouteMind 优化覆写 v16 —— 每类网站按「预计等多久」选节点：普通网页 Smart，图片类「均衡优选」，视频/大文件「大流量优选」
 //
 // 前提：
 //   - 关掉 Clash Party「内核设置 → 使用自动 Smart 规则覆写」，覆写页只开本项。
 //   - 同一页面关掉「使用 1-RTT 延迟测试」（覆写改不了，Clash Party 会在覆写之后写回）。
 //     开着时延迟只量「连好之后的第二个请求」，Cloudflare 节点全在 33–55 ms，相差都在 tolerance 50 以内，
 //     Smart 给新网站挑节点基本按列表顺序。关掉后量的是完整新连接（几百到两千多 ms），Smart 才分得出快慢。
-//   - 配合 tools/helper（测速助手 v5：测每个节点的真实下载速度 + 自动发现大流量网站）。
+//   - 配合 tools/helper（测速助手 v6：测每个节点的真实下载速度 + 自动给网站分档 + 按预计时间挑节点）。
 // 撤销：覆写页关掉本项的「全局启用」（并双击测速助手卸载）。
 //
 // 做了什么：
@@ -13,12 +13,13 @@
 //   2. 测速助手用的分组：
 //        RM-测速（隐藏）+ 测速入口 listener 127.0.0.1:47890：助手经过这里量每个节点的真实下载速度。
 //        测速第1名 / RM-第2名 / RM-第3名 → RM-下载池（轮流）→ 下载优选 = fallback [RM-下载池, SMART-NEXUS]：给 IDM。
-//   2b. 大流量优选 = fallback [测速第1名, RM-第2名, RM-第3名, SMART-NEXUS]（按顺序，坏了换下一个）。
-//        接：规则集 rm-heavy（测速助手自动学到的大流量网站：某个网站 2 分钟内下载 ≥ 20 MB，看视频、下载才会到）
-//        + googlevideo.com（YouTube 视频数据，已有实测：Smart 选的节点只有 3.2 Mbps）。
-//        规则集由助手在本机 http://127.0.0.1:47891/heavy.txt 提供；助手没在运行时，内核用上次缓存的列表，
-//        测速第1名 等分组默认是 SMART-NEXUS，跟原来一样。只用一个节点（不轮流），视频地址可能和出口 IP 绑定。
-//        原因：Smart 给每个网站选「连得快、不出错」的节点后一直用，只学用过的节点的速度，不会去试更快的。
+//   2b. 两个按「预计等多久」挑节点的档（预计时间 = 新连接延迟 + 典型大小 ÷ 下载速度，助手计算并填位置）：
+//        均衡优选   = fallback [RM-均衡1..3, SMART-NEXUS]，典型大小 1 MB：延迟为主、兼顾速度（图片多的网站、大网页）。
+//        大流量优选 = fallback [RM-大流量1..3, SMART-NEXUS]，典型大小 16 MB：速度为主、兼顾延迟（视频、大文件）。
+//        哪个网站进哪一档由助手按实际下载量自动判断（2 分钟内 ≥ 3 MB → 均衡，≥ 20 MB → 大流量），
+//        列表经本机 http://127.0.0.1:47891/medium.txt、/heavy.txt 提供给规则集 rm-medium、rm-heavy。
+//        普通网页不归档，仍交给 Smart（按网站积累经验，出错、卡死、丢包时换节点）。
+//        助手没在运行时：内核用上次缓存的列表，各位置默认是 SMART-NEXUS，跟原来一样。
 //   3. 浏览器：v12 的「浏览优选」和 RM-浏览1…6 去掉（新建的 smart 分组没经验；助手挑的低延迟节点按真实建连算并不快）。
 //      SMART-NEXUS 移到兜底分组（PROXY）最前面：原来选着「浏览优选」的，重载后自动回到 SMART-NEXUS。
 //   4. 测速网址：http://…generate_204 改成 https://（同一网址），延迟里包含打开 https 网页必有的那次加密握手；
@@ -29,7 +30,8 @@
 // 版本记录：v10 视频固定走测速第1名 → 浏览器不稳；v11 浏览器全回 Smart；v12 浏览优选（助手筛节点）→ 浏览器变差；
 //          v13 去掉浏览优选，改为让 Smart 看到真实建连延迟（配合关掉 1-RTT）；
 //          v14 YouTube 视频数据（只限 googlevideo.com）走测速前三（fallback），网页不动；
-//          v15 不再一个个网站手动加：测速助手自动发现大流量网站（规则集 rm-heavy）。
+//          v15 不再一个个网站手动加：测速助手自动发现大流量网站（规则集 rm-heavy）；
+//          v16 不再只看速度或只看延迟：按预计等多久选，新增「均衡」档（图片类网站）。
 
 function main(config) {
   const log = (s) => console.log('[RM] ' + s)
@@ -84,24 +86,25 @@ function main(config) {
   const TOP = ['测速第1名', 'RM-第2名', 'RM-第3名']
   const POOL = 'RM-下载池'
   const DL = '下载优选'
-  const HEAVY = '大流量优选'
-  const HEAVY_SET = 'rm-heavy'
-  const HEAVY_URL = 'http://127.0.0.1:47891/heavy.txt'
+  const TIERS = [
+    { group: '均衡优选', slots: ['RM-均衡1', 'RM-均衡2', 'RM-均衡3'], set: 'rm-medium', url: 'http://127.0.0.1:47891/medium.txt' },
+    { group: '大流量优选', slots: ['RM-大流量1', 'RM-大流量2', 'RM-大流量3'], set: 'rm-heavy', url: 'http://127.0.0.1:47891/heavy.txt' }
+  ]
   const PROBE_PORT = 47890
   const nexus = groups.find((g) => g && g.name === 'SMART-NEXUS') || groups.find(isSmart)
+  const members = (extra) => {
+    const o = {}
+    const ps = (Array.isArray(nexus.proxies) ? nexus.proxies : []).filter((n) => n !== nexus.name)
+    if (extra.length || ps.length) o.proxies = extra.concat(ps)
+    if (Array.isArray(nexus.use) && nexus.use.length) o.use = nexus.use.slice()
+    for (const k of ['include-all', 'include-all-proxies', 'include-all-providers', 'filter', 'exclude-filter', 'exclude-type']) {
+      if (nexus[k]) o[k] = nexus[k]
+    }
+    return o
+  }
+  const add = (g) => { if (!hasGroup(g.name)) groups.push(g) }
   let helperReady = hasGroup(PROBE) && hasGroup(DL)
   if (nexus && !helperReady) {
-    const members = (extra) => {
-      const o = {}
-      const ps = (Array.isArray(nexus.proxies) ? nexus.proxies : []).filter((n) => n !== nexus.name)
-      if (extra.length || ps.length) o.proxies = extra.concat(ps)
-      if (Array.isArray(nexus.use) && nexus.use.length) o.use = nexus.use.slice()
-      for (const k of ['include-all', 'include-all-proxies', 'include-all-providers', 'filter', 'exclude-filter', 'exclude-type']) {
-        if (nexus[k]) o[k] = nexus[k]
-      }
-      return o
-    }
-    const add = (g) => { if (!hasGroup(g.name)) groups.push(g) }
     add(Object.assign({ name: PROBE, type: 'select', hidden: true }, members([])))
     TOP.forEach((n, i) => add(Object.assign({ name: n, type: 'select', hidden: i > 0 }, members([nexus.name]))))
     add({ name: POOL, type: 'load-balance', strategy: 'round-robin', proxies: TOP.slice(), hidden: true, lazy: true, interval: 300 })
@@ -116,19 +119,18 @@ function main(config) {
     log('测速助手分组已就绪（测速入口 127.0.0.1:' + PROBE_PORT + '）')
   }
 
-  // ---- 大流量网站：测速前三（按顺序，坏了换下一个），最后退回 Smart ----
-  let heavyReady = hasGroup(HEAVY)
-  if (nexus && helperReady && !heavyReady && TOP.every(hasGroup)) {
-    groups.push({ name: HEAVY, type: 'fallback', proxies: TOP.concat([nexus.name]), url: 'https://www.gstatic.com/generate_204', lazy: true, interval: 300 })
-    heavyReady = true
-  }
-  if (heavyReady) {
+  // ---- 均衡优选 / 大流量优选：助手按「预计等多久」填位置，最后退回 Smart ----
+  const readyTiers = []
+  if (nexus && helperReady) {
     const rp = config['rule-providers'] && typeof config['rule-providers'] === 'object' ? config['rule-providers'] : {}
     config['rule-providers'] = rp
-    if (!rp[HEAVY_SET]) {
-      rp[HEAVY_SET] = { type: 'http', behavior: 'domain', format: 'text', url: HEAVY_URL, path: './ruleset/rm-heavy.txt', interval: 600, proxy: 'DIRECT' }
+    for (const t of TIERS) {
+      t.slots.forEach((n) => add(Object.assign({ name: n, type: 'select', hidden: true }, members([nexus.name]))))
+      add({ name: t.group, type: 'fallback', proxies: t.slots.concat([nexus.name]), url: 'https://www.gstatic.com/generate_204', lazy: true, interval: 300 })
+      if (!rp[t.set]) rp[t.set] = { type: 'http', behavior: 'domain', format: 'text', url: t.url, path: './ruleset/' + t.set + '.txt', interval: 600, proxy: 'DIRECT' }
+      readyTiers.push(t)
     }
-    log('大流量优选已就绪（测速助手自动学到的大流量网站 + YouTube 视频）')
+    log('均衡优选、大流量优选已就绪（网站分档和挑节点由测速助手自动完成）')
   }
 
   // ---- 浏览器：交给 SMART-NEXUS ----
@@ -172,8 +174,11 @@ function main(config) {
     head.push('GEOSITE,cn,DIRECT')
   }
   if (helperReady && !has(/IDMan\.exe/i)) head.push('AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN)))),' + DL)
-  if (heavyReady && !has(/^RULE-SET,rm-heavy,/i)) head.push('RULE-SET,' + HEAVY_SET + ',' + HEAVY)
-  if (heavyReady && !has(/^DOMAIN-SUFFIX,googlevideo\.com,/i)) head.push('DOMAIN-SUFFIX,googlevideo.com,' + HEAVY)
+  const heavyT = readyTiers.find((t) => t.set === 'rm-heavy')
+  const mediumT = readyTiers.find((t) => t.set === 'rm-medium')
+  if (heavyT && !has(/^RULE-SET,rm-heavy,/i)) head.push('RULE-SET,rm-heavy,' + heavyT.group)
+  if (heavyT && !has(/^DOMAIN-SUFFIX,googlevideo\.com,/i)) head.push('DOMAIN-SUFFIX,googlevideo.com,' + heavyT.group)
+  if (mediumT && !has(/^RULE-SET,rm-medium,/i)) head.push('RULE-SET,rm-medium,' + mediumT.group)
   if (fallback && fallback !== 'DIRECT' && !has(/^GEOSITE,geolocation-!cn,/i)) head.push('GEOSITE,geolocation-!cn,' + fallback)
   if (!has(/^GEOIP,CN,/i)) head.push('GEOIP,CN,DIRECT')
   config.rules = head.concat(rules)
@@ -189,6 +194,6 @@ function main(config) {
   }
   if (slowed) log('订阅源测速间隔改为 900 秒：' + slowed + ' 个')
 
-  log('完成（v15）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
+  log('完成（v16）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
   return config
 }

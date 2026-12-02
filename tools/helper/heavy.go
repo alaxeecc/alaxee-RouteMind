@@ -1,19 +1,17 @@
 package main
 
-// 自动学习「大流量网站」（第 5 版起）。
+// 自动给网站分档（第 5 版起；第 6 版加了「均衡」档）。
 //
-// 为什么：Smart 给每个网站选节点，看的是「连得快、不出错」，选定后一直用，只学用过的节点的速度。
-// 网页这样选没问题；但看视频、下大文件时要的是持续速度，Smart 不会去试别的节点会不会更快。
-// 测速助手知道每个节点的真实下载速度，所以：哪个网站真的在大量下载，就让它走测出来最快的节点。
-//
-// 怎么判断：每 5 秒看一次内核里的所有连接，按网站（域名归并，见 heavyKey）累计下载量。
-// 某个网站在 2 分钟内下载 ≥ 20 MB（约 1.3 Mbps 持续 2 分钟，看视频、下载才会到），就记为大流量网站。
+// 每 5 秒看一次内核里的所有连接，按网站（域名归并，见 heavyKey）累计下载量，看 2 分钟内下了多少：
+//   - ≥ 20 MB（看视频、下大文件才会到）→ 大流量网站 → 规则集 rm-heavy → 大流量优选
+//   - ≥ 3 MB（图片多的网站、大网页）   → 均衡网站   → 规则集 rm-medium → 均衡优选
+//   - 更少的（普通网页、接口）不归档，继续交给 Smart。
+// 两个档各自按「新连接延迟 + 典型大小 ÷ 下载速度」最短来挑节点（见 tiers.go），所以不是只看速度或只看延迟。
 // 不算：测速助手自己的连接、直连（国内网站）、IDM（已经有单独的规则）。
 //
-// 怎么生效：覆写（v15）里有规则集 rm-heavy（http://127.0.0.1:47891/heavy.txt，就是这里提供的列表）
-// 和规则 RULE-SET,rm-heavy,大流量优选；大流量优选 = 测速前三（按顺序，坏了换下一个）→ 最后退回 Smart。
-// 列表变化时调用 PUT /providers/rules/rm-heavy，内核马上重读；之后这个网站新开的连接就走新路线。
-// 14 天没再出现大流量的网站自动移除。助手没在运行时，内核用上次缓存的列表，测速第1名 等分组默认是 SMART-NEXUS。
+// 列表在本机 http://127.0.0.1:47891/heavy.txt 和 /medium.txt 提供给内核；列表变化时调用
+// PUT /providers/rules/<名字>，内核马上重读，之后这个网站新开的连接就走新路线。
+// 14 天没再出现的网站自动移除。助手没在运行时，内核用上次缓存的列表，各位置默认是 SMART-NEXUS。
 
 import (
 	"context"
@@ -30,22 +28,36 @@ import (
 	"time"
 )
 
-const RuleSetHeavy = "rm-heavy"
+const (
+	RuleSetHeavy  = "rm-heavy"
+	RuleSetMedium = "rm-medium"
+	ClassHeavy    = "heavy"
+	ClassMedium   = "medium"
+)
+
+func ruleSetOf(class string) string {
+	if class == ClassMedium {
+		return RuleSetMedium
+	}
+	return RuleSetHeavy
+}
 
 type HeavyConfig struct {
 	Port   int           // 本机提供列表的端口
 	Window time.Duration // 统计窗口
 	Bytes  int64         // 窗口内下载超过这么多算大流量
+	Medium int64         // 窗口内下载超过这么多算「均衡」档
 	Poll   time.Duration // 多久看一次连接
 	TTL    time.Duration // 多久没再出现大流量就移除
 	Max    int           // 列表最多多少个网站
 }
 
 func DefaultHeavyConfig() HeavyConfig {
-	return HeavyConfig{Port: 47891, Window: 2 * time.Minute, Bytes: 20 << 20, Poll: 5 * time.Second, TTL: 14 * 24 * time.Hour, Max: 300}
+	return HeavyConfig{Port: 47891, Window: 2 * time.Minute, Bytes: 20 << 20, Medium: 3 << 20, Poll: 5 * time.Second, TTL: 14 * 24 * time.Hour, Max: 300}
 }
 
 type heavySite struct {
+	Class string    `json:"class,omitempty"` // 空 = heavy（第 5 版的文件）
 	First time.Time `json:"first"`
 	Last  time.Time `json:"last"`
 	Hits  int       `json:"hits"`
@@ -67,14 +79,22 @@ type Heavy struct {
 	sites   map[string]*heavySite
 	prev    map[string]int64 // 连接 id → 上次看到的下载字节数
 	samples map[string][]heavySample
-	dirty   bool // 需要存盘
-	pending bool // 列表变了，还没成功通知内核
-	warned  bool // 「覆写里没有规则集」只提示一次
+	dirty   bool            // 需要存盘
+	pending map[string]bool // 规则集 → 列表变了，还没成功通知内核
+	warned  map[string]bool // 「覆写里没有这个规则集」只提示一次
+}
+
+func (s *heavySite) class() string {
+	if s.Class == "" {
+		return ClassHeavy
+	}
+	return s.Class
 }
 
 func NewHeavy(cfg HeavyConfig, dir string, ctl *Ctl, logf func(string, ...any)) *Heavy {
 	h := &Heavy{cfg: cfg, dir: dir, ctl: ctl, logf: logf, now: time.Now,
-		sites: map[string]*heavySite{}, prev: map[string]int64{}, samples: map[string][]heavySample{}}
+		sites: map[string]*heavySite{}, prev: map[string]int64{}, samples: map[string][]heavySample{},
+		pending: map[string]bool{}, warned: map[string]bool{}}
 	if b, err := os.ReadFile(h.path()); err == nil {
 		_ = json.Unmarshal(b, &h.sites)
 		if h.sites == nil {
@@ -101,13 +121,16 @@ func (h *Heavy) save() {
 	}
 }
 
-// List：规则集内容（一行一个，mihomo domain 格式：「+.example.com」= 它和所有子域名）。
-func (h *Heavy) List() []string {
+// List：某一档的规则集内容（一行一个，mihomo domain 格式：「+.example.com」= 它和所有子域名）。
+// class 为空时返回全部。
+func (h *Heavy) List(class ...string) []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	out := make([]string, 0, len(h.sites))
-	for k := range h.sites {
-		out = append(out, k)
+	for k, s := range h.sites {
+		if len(class) == 0 || s.class() == class[0] {
+			out = append(out, k)
+		}
 	}
 	sort.Strings(out)
 	return out
@@ -174,23 +197,46 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 			continue
 		}
 		h.samples[key] = kept
-		if sum < h.cfg.Bytes {
-			continue
+		mb := float64(sum) / (1 << 20)
+		switch {
+		case sum >= h.cfg.Bytes:
+			delete(h.samples, key) // 重新计一个窗口
+			if s, ok := h.sites[key]; ok {
+				if s.class() != ClassHeavy {
+					h.logf("%s 升为大流量网站（2 分钟内下载了 %.0f MB）→ 大流量优选", key, mb)
+					h.markChanged(s.class())
+					h.markChanged(ClassHeavy)
+					s.Class = ClassHeavy
+					changed = true
+				}
+				s.Last, s.Hits = now, s.Hits+1
+			} else {
+				h.sites[key] = &heavySite{Class: ClassHeavy, First: now, Last: now, Hits: 1}
+				h.logf("发现大流量网站：%s（2 分钟内下载了 %.0f MB）→ 大流量优选（速度为主，兼顾延迟）", key, mb)
+				h.markChanged(ClassHeavy)
+				changed = true
+			}
+			h.dirty = true
+		case h.cfg.Medium > 0 && sum >= h.cfg.Medium:
+			if s, ok := h.sites[key]; ok {
+				if now.Sub(s.Last) >= time.Minute { // 已经在列表里（任一档）：只刷新时间
+					s.Last, s.Hits = now, s.Hits+1
+					h.dirty = true
+				}
+			} else {
+				h.sites[key] = &heavySite{Class: ClassMedium, First: now, Last: now, Hits: 1}
+				h.logf("发现图片/大网页类网站：%s（2 分钟内下载了 %.1f MB）→ 均衡优选（延迟为主，兼顾速度）", key, mb)
+				h.markChanged(ClassMedium)
+				h.dirty = true
+				changed = true
+			}
 		}
-		delete(h.samples, key) // 重新计一个窗口
-		if s, ok := h.sites[key]; ok {
-			s.Last, s.Hits = now, s.Hits+1
-		} else {
-			h.sites[key] = &heavySite{First: now, Last: now, Hits: 1}
-			h.logf("发现大流量网站：%s（2 分钟内下载了 %.0f MB）→ 以后走测速最快的节点", key, float64(sum)/(1<<20))
-			changed = true
-		}
-		h.dirty = true
 	}
 	for key, s := range h.sites {
 		if now.Sub(s.Last) > h.cfg.TTL {
 			delete(h.sites, key)
-			h.logf("大流量网站 %s 已经 %d 天没大量下载了，移出列表", key, int(h.cfg.TTL.Hours()/24))
+			h.logf("%s 已经 %d 天没大量下载了，移出列表", key, int(h.cfg.TTL.Hours()/24))
+			h.markChanged(s.class())
 			changed = true
 		}
 	}
@@ -201,36 +247,43 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 				oldest, ot = k, s.Last
 			}
 		}
+		h.markChanged(h.sites[oldest].class())
 		delete(h.sites, oldest)
 		changed = true
 	}
 	if changed {
-		h.dirty, h.pending = true, true
+		h.dirty = true
 	}
 	return changed
 }
 
-// notify：让内核马上重读规则集。
+func (h *Heavy) markChanged(class string) { h.pending[ruleSetOf(class)] = true }
+
+// notify：让内核马上重读变了的规则集。
 func (h *Heavy) notify() {
 	h.mu.Lock()
-	if !h.pending {
-		h.mu.Unlock()
-		return
+	var names []string
+	for n, p := range h.pending {
+		if p {
+			names = append(names, n)
+		}
 	}
 	h.mu.Unlock()
-	err := h.ctl.RefreshRuleProvider(RuleSetHeavy)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if err == nil {
-		h.pending = false
-		return
-	}
-	if strings.Contains(err.Error(), "404") {
-		if !h.warned {
-			h.warned = true
-			h.logf("内核里没有规则集 %s：覆写还不是 v15，大流量网站列表暂时不生效（学到的网站会保留）", RuleSetHeavy)
+	sort.Strings(names)
+	for _, name := range names {
+		err := h.ctl.RefreshRuleProvider(name)
+		h.mu.Lock()
+		switch {
+		case err == nil:
+			h.pending[name] = false
+		case strings.Contains(err.Error(), "404"):
+			if !h.warned[name] {
+				h.warned[name] = true
+				h.logf("内核里没有规则集 %s：覆写还不是最新版，这一档暂时不生效（学到的网站会保留）", name)
+			}
+			h.pending[name] = false // 覆写换新后，内核启动时会自己来取
 		}
-		h.pending = false // 覆写换新后，内核启动时会自己来取
+		h.mu.Unlock()
 	}
 }
 
@@ -241,13 +294,15 @@ func (h *Heavy) serve(ctx context.Context) {
 		return
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/heavy.txt", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		list := h.List()
-		if len(list) > 0 {
-			_, _ = w.Write([]byte(strings.Join(list, "\n") + "\n"))
-		}
-	})
+	for path, class := range map[string]string{"/heavy.txt": ClassHeavy, "/medium.txt": ClassMedium} {
+		class := class
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			if list := h.List(class); len(list) > 0 {
+				_, _ = w.Write([]byte(strings.Join(list, "\n") + "\n"))
+			}
+		})
+	}
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
@@ -261,10 +316,10 @@ func (h *Heavy) serve(ctx context.Context) {
 func (h *Heavy) Run(ctx context.Context) {
 	go h.serve(ctx)
 	h.mu.Lock()
-	h.pending = true // 启动时通知一次：内核可能比助手先启动，取列表失败过
+	h.pending[RuleSetHeavy], h.pending[RuleSetMedium] = true, true // 启动时通知一次：内核可能比助手先启动，取列表失败过
 	h.mu.Unlock()
 	if n := len(h.List()); n > 0 {
-		h.logf("大流量网站：已记住 %d 个", n)
+		h.logf("已记住的网站：大流量 %d 个，均衡 %d 个", len(h.List(ClassHeavy)), len(h.List(ClassMedium)))
 	}
 	fails := 0
 	lastSave := h.now()
@@ -283,7 +338,8 @@ func (h *Heavy) Run(ctx context.Context) {
 				if c, err2 := Discover(); err2 == nil {
 					h.ctl = c
 					h.mu.Lock()
-					h.pending, h.prev = true, map[string]int64{} // 可能是内核重启了
+					h.pending[RuleSetHeavy], h.pending[RuleSetMedium] = true, true // 可能是内核重启了
+					h.prev = map[string]int64{}
 					h.mu.Unlock()
 				}
 				fails = 0
