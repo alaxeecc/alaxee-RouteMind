@@ -377,6 +377,13 @@ IPv6：2400:cb00::/32, 2606:4700::/32, 2803:f800::/32, 2405:b500::/32, 2405:8100
   - PROXY 仍选着「浏览优选」。它里面的 RM-浏览1…6 按真实建连算是 411–2922 ms（RM-浏览2 最慢），说明助手 latProbe 挑出来的「低延迟」节点按真实建连算并不快。
   - **覆写 v13**：去掉 浏览优选 和 RM-浏览1…6（助手 v4 找不到这些位置会直接跳过，不用换助手）；SMART-NEXUS 放到 PROXY 最前面，selector 原来选的「浏览优选」不在列表里了，按 selector.go selectedProxy 的逻辑会自动选第一个，不用用户手动点；测速网址 http://…/generate_204 → https://（同一网址，延迟里包含 https 网页必有的那次加密握手，请求次数不变）；订阅源测速间隔保持 ≥900 秒（Cloudflare 免费额度）。node 模拟测试和 mihomo 1.19.34 -t 都通过，重复执行不会重复添加。
 - 用户截图确认 v13 已生效：代理组 10 个，没有浏览优选，PROXY = SMART-NEXUS，下载优选 = Fallback RM-下载池。GLOBAL 原来选的浏览优选没了，按顺序落到第一个（DIRECT）；只影响「全局」模式，「规则」模式不受影响，已告诉用户。
+- 用户：YouTube 还是卡，不管是不是高峰期，整体都一般。查了源码，找到一个专门影响 YouTube 的问题：
+  - target.go GetEffectiveTarget：`rr4---sn-xxx.googlevideo.com` 归到 `*.googlevideo.com`，所以 Smart 是按整个视频域名积累经验的（这一点没问题）。
+  - smart.go selectProxies / smartDialBatchBounds：某个目标有了「固定的赢家」（unwrap pin）后，每条连接只拨这一个节点，失败才换下一个。weight.go 里流媒体场景确实会算吞吐量，但只算**用过的节点**。所以 Smart 给视频选的是「连得快、不出错」的节点，选定之后就一直用，不会去试别的节点会不会更快。
+  - 助手知道每个节点的真实下载速度，但现在只用在 IDM 上。
+  - v10 当年失败的条件和现在不一样：v10 把整个 GEOSITE youtube（网页、缩略图、接口都在内）绑到 测速第1名，而且当时助手 v1/v2 会在用户上网时测速、占满带宽（v4 已修）。
+  - 候选 v14：只把 googlevideo.com（纯视频数据）交给 fallback [测速第1名, SMART-NEXUS]，网页和缩略图仍走 Smart。
+  - 改之前先要数据：YouTube「详细统计信息」（连接速度、缓冲区状况、丢帧数）+ Clash Party「连接」页搜 googlevideo（看走的是哪个节点、速度多少）。卡顿也可能是本机丢帧，或者线路本身慢，这两种情况换节点都没用。
 
 ## 9. 下一步
 
