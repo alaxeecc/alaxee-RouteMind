@@ -223,14 +223,23 @@ func activityDelta(a, b map[string]int64) int64 {
 // ConnInfo：GET /connections 里一条连接（只取用得到的字段）。
 type ConnInfo struct {
 	ID       string   `json:"id"`
+	Upload   int64    `json:"upload"`
 	Download int64    `json:"download"`
+	StartRaw string   `json:"start"`
 	Chains   []string `json:"chains"`
 	Metadata struct {
+		Network     string `json:"network"`
 		Host        string `json:"host"`
 		SniffHost   string `json:"sniffHost"`
 		Process     string `json:"process"`
 		InboundName string `json:"inboundName"`
 	} `json:"metadata"`
+}
+
+// Start：连接开始的时间（解析不了时为零）。
+func (c ConnInfo) Start() time.Time {
+	t, _ := time.Parse(time.RFC3339Nano, c.StartRaw)
+	return t
 }
 
 // Connections：当前所有连接。
@@ -240,6 +249,11 @@ func (c *Ctl) Connections() ([]ConnInfo, error) {
 	}
 	err := c.do("GET", "/connections", nil, &v)
 	return v.Connections, err
+}
+
+// CloseConnection：关掉一条连接（DELETE /connections/<id>）。
+func (c *Ctl) CloseConnection(id string) error {
+	return c.do("DELETE", "/connections/"+url.PathEscape(id), nil, nil)
 }
 
 // RefreshRuleProvider：让内核马上重新读取某个规则集（PUT /providers/rules/<name>）。

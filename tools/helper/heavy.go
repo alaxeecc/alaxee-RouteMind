@@ -50,10 +50,11 @@ type HeavyConfig struct {
 	Poll   time.Duration // 多久看一次连接
 	TTL    time.Duration // 多久没再出现大流量就移除
 	Max    int           // 列表最多多少个网站
+	Guard  GuardConfig   // 「能连上」检查（guard.go）
 }
 
 func DefaultHeavyConfig() HeavyConfig {
-	return HeavyConfig{Port: 47891, Window: 2 * time.Minute, Bytes: 20 << 20, Medium: 3 << 20, Poll: 5 * time.Second, TTL: 14 * 24 * time.Hour, Max: 300}
+	return HeavyConfig{Port: 47891, Window: 2 * time.Minute, Bytes: 20 << 20, Medium: 3 << 20, Poll: 2 * time.Second, TTL: 14 * 24 * time.Hour, Max: 300, Guard: DefaultGuardConfig()}
 }
 
 type heavySite struct {
@@ -82,6 +83,18 @@ type Heavy struct {
 	dirty   bool            // 需要存盘
 	pending map[string]bool // 规则集 → 列表变了，还没成功通知内核
 	warned  map[string]bool // 「覆写里没有这个规则集」只提示一次
+
+	// guard.go
+	gcfg       GuardConfig
+	tracks     map[string]*connTrack
+	gevents    map[string][]gEvent
+	nfails     map[string][]gEvent
+	banned     map[string]time.Time
+	avoid      map[string]*avoidRec
+	guardDirty bool
+	toKill     []string
+	toBan      []string
+	OnBadNode  func(node string, until time.Time) // 节点经常卡住时通知测速助手换节点
 }
 
 func (s *heavySite) class() string {
@@ -94,7 +107,12 @@ func (s *heavySite) class() string {
 func NewHeavy(cfg HeavyConfig, dir string, ctl *Ctl, logf func(string, ...any)) *Heavy {
 	h := &Heavy{cfg: cfg, dir: dir, ctl: ctl, logf: logf, now: time.Now,
 		sites: map[string]*heavySite{}, prev: map[string]int64{}, samples: map[string][]heavySample{},
-		pending: map[string]bool{}, warned: map[string]bool{}}
+		pending: map[string]bool{}, warned: map[string]bool{},
+		gcfg: cfg.Guard, tracks: map[string]*connTrack{}, gevents: map[string][]gEvent{}, nfails: map[string][]gEvent{}, banned: map[string]time.Time{}}
+	if h.gcfg.StallAfter == 0 {
+		h.gcfg = DefaultGuardConfig()
+	}
+	h.loadGuard()
 	if b, err := os.ReadFile(h.path()); err == nil {
 		_ = json.Unmarshal(b, &h.sites)
 		if h.sites == nil {
@@ -108,6 +126,13 @@ func (h *Heavy) path() string { return filepath.Join(h.dir, "heavy.json") }
 
 func (h *Heavy) save() {
 	h.mu.Lock()
+	if h.guardDirty {
+		gb := h.saveGuardLocked()
+		h.guardDirty = false
+		if os.WriteFile(h.guardPath()+".tmp", gb, 0o644) == nil {
+			_ = os.Rename(h.guardPath()+".tmp", h.guardPath())
+		}
+	}
 	if !h.dirty {
 		h.mu.Unlock()
 		return
@@ -160,6 +185,9 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 	now := h.now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	gChanged, bans, kill := h.guardObserve(conns, now)
+	h.toBan = append(h.toBan, bans...)
+	h.toKill = append(h.toKill, kill...)
 	next := make(map[string]int64, len(conns))
 	for _, c := range conns {
 		next[c.ID] = c.Download
@@ -175,14 +203,14 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 			host = c.Metadata.SniffHost
 		}
 		key := heavyKey(host)
-		if key == "" {
+		if key == "" || h.avoided(key, now) {
 			continue
 		}
 		h.samples[key] = append(h.samples[key], heavySample{now, d})
 	}
 	h.prev = next
 
-	changed := false
+	changed := gChanged
 	for key, ss := range h.samples {
 		var sum int64
 		kept := ss[:0]
@@ -255,6 +283,26 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 		h.dirty = true
 	}
 	return changed
+}
+
+// act：关掉卡住的连接、通知测速助手换掉经常卡住的节点。
+func (h *Heavy) act() {
+	h.mu.Lock()
+	kill, bans := h.toKill, h.toBan
+	h.toKill, h.toBan = nil, nil
+	until := map[string]time.Time{}
+	for _, n := range bans {
+		until[n] = h.banned[n]
+	}
+	h.mu.Unlock()
+	for _, n := range bans {
+		if h.OnBadNode != nil {
+			h.OnBadNode(n, until[n])
+		}
+	}
+	for _, id := range kill {
+		_ = h.ctl.CloseConnection(id)
+	}
 }
 
 func (h *Heavy) markChanged(class string) { h.pending[ruleSetOf(class)] = true }
@@ -351,7 +399,8 @@ func (h *Heavy) Run(ctx context.Context) {
 			h.save()
 			lastSave = h.now()
 		}
-		h.notify()
+		h.notify() // 先让内核换掉列表，再关卡住的连接（浏览器重试时就走 Smart 了）
+		h.act()
 		if h.now().Sub(lastSave) > 10*time.Minute {
 			h.save()
 			lastSave = h.now()

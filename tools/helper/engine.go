@@ -60,6 +60,7 @@ type Config struct {
 	Explore      int
 
 	LatencyURL        string  // 量延迟用的小网址
+	CFCheckURL        string  // 托管在 Cloudflare 上的小网址：连不上的节点不放进分档（见 tiers.go）
 	BrowseFloorMin    float64 // 浏览器节点的下载速度门槛（Mbps）：至少这么多
 	BrowseFloorFrac   float64 // ……并且不低于最快节点的这个比例
 	BrowseFloorMax    float64 // ……但门槛最高到这里
@@ -96,6 +97,7 @@ func DefaultConfig() Config {
 		Explore:      2,
 
 		LatencyURL:        "https://www.gstatic.com/generate_204",
+		CFCheckURL:        "https://cp.cloudflare.com/generate_204",
 		BrowseFloorMin:    8,
 		BrowseFloorFrac:   0.2,
 		BrowseFloorMax:    20,
@@ -112,6 +114,7 @@ type NodeStat struct {
 	LatMs      float64   `json:"lat_ms"`    // 实测延迟（毫秒，滑动平均）
 	LatFails   int       `json:"lat_fails"` // 连续几次量不出延迟
 	TTFBMs     float64   `json:"ttfb_ms"`   // 测速时的首字节时间（毫秒，滑动平均）；量不出延迟时拿它代替
+	CFBad      bool      `json:"cf_bad"`    // 上次检查连不上托管在 Cloudflare 上的网站
 }
 
 type State struct {
@@ -139,6 +142,10 @@ type Engine struct {
 	prevTotal  int64 // 上一次检查时的下载总量（判断上一分钟用户有没有在用网）
 	prevAt     time.Time
 	quietSince time.Time // 从什么时候开始一直没在用网
+
+	banMu  sync.Mutex
+	banned map[string]time.Time // 经常卡住的节点（guard.go 报告）：到这个时间之前不放进分档
+	wake   chan struct{}
 }
 
 // ErrYield：测到一半发现用户在用网，主动让路。
@@ -483,6 +490,7 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 		if measureLat {
 			e.latProbe(ctx, n)
 		}
+		e.cfProbe(ctx, n)
 		r, yielded := e.guardedProbe(ctx, e.spec(u, maxBytes, dur, e.cfg.Streams))
 		if yielded { // 测到一半用户开始用网：这次结果作废（不算失败），先让路
 			e.st.LastRound = e.now()
@@ -707,6 +715,7 @@ func (e *Engine) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(backoff):
+		case <-e.wakeCh():
 		}
 		backoff = e.cfg.Tick
 		if _, err := e.ctl.Version(); err != nil {
@@ -725,7 +734,7 @@ func (e *Engine) Run(ctx context.Context) {
 					break
 				}
 			}
-			if e.tiersDrifted(v) {
+			if e.tiersDrifted(v) || e.tiersHaveBanned(v) {
 				_ = e.Steer(v)
 			}
 			for i, g := range e.browseSlots(v) {

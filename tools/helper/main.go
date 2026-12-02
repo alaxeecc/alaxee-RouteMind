@@ -4,6 +4,8 @@
 //   - 下载（IDM）：「测速第1名 / RM-第2名 / RM-第3名」设成下载最快的三个节点；
 //   - 网站分档（第 5 版起，见 heavy.go / tiers.go）：按实际下载量自动把网站分成「均衡」（图片类）和「大流量」（视频、大文件），
 //     各档按「新连接延迟 + 典型大小 ÷ 下载速度」最短挑节点（覆写 v16 的「均衡优选」「大流量优选」）；普通网页仍由 Smart 选。
+//   - 能连上优先（第 7 版起，见 guard.go）：走这两档的网站一卡住就马上交还给 Smart；经常卡住的节点、
+//     连不上 Cloudflare 上的网站的节点，都不放进这两档。
 // 助手没在运行时，这些分组默认就是 SMART-NEXUS。
 //
 // 用法（Windows）：
@@ -34,7 +36,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "6"
+const Version = "7"
 
 func main() {
 	var (
@@ -45,6 +47,7 @@ func main() {
 		probePort = flag.Int("probe-port", 0, "测速入口端口（默认 47890）")
 		fast      = flag.Bool("fast", false, "测试用：缩短所有间隔")
 		latURL    = flag.String("latency-url", "", "量延迟用的网址（默认 https://www.gstatic.com/generate_204）")
+		cfURL     = flag.String("cf-url", "", "托管在 Cloudflare 上的小网址（默认 https://cp.cloudflare.com/generate_204；none = 不检查）")
 	)
 	flagHeavyPort = flag.Int("heavy-port", 0, "大流量网站列表的本机端口（默认 47891）")
 	flag.StringVar(&flagController, "controller", "", "HTTP 控制地址，例如 http://127.0.0.1:9090")
@@ -58,6 +61,11 @@ func main() {
 	}
 	if *latURL != "" {
 		cfg.LatencyURL = *latURL
+	}
+	if *cfURL == "none" {
+		cfg.CFCheckURL = ""
+	} else if *cfURL != "" {
+		cfg.CFCheckURL = *cfURL
 	}
 	if *probePort > 0 {
 		cfg.ProbePort = *probePort
@@ -136,6 +144,7 @@ func runBackground(cfg Config, once bool) {
 			hc.Port = *flagHeavyPort
 		}
 		h := NewHeavy(hc, cfg.DataDir, ctl, logger.Printf)
+		h.OnBadNode = e.BanNode
 		go h.Run(ctx)
 	}
 	if once {
@@ -161,7 +170,7 @@ func interactive(cfg Config, self string) {
 			return
 		}
 		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
-			"这一版：自动给网站分档——图片类网站走「均衡优选」（延迟为主、兼顾速度），视频和大文件走「大流量优选」（速度为主、兼顾延迟），普通网页仍由 Smart 选。\n测速只在你连续 5 分钟没用网时进行；你一打开网页，半秒内就停。", false)
+			"这一版修了「有些网页一直加载」：图片站、视频站走「均衡优选 / 大流量优选」时，只要一卡住（8 秒没回应），马上交还给 Smart 并让浏览器重试；经常卡住的节点、连不上 Cloudflare 上网站的节点，不再放进这两档。\n覆写不用换，还是 v16。", false)
 		return
 	}
 	if instanceRunning() {

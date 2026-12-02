@@ -18,9 +18,14 @@ package main
 // 网站属于哪一档，由 heavy.go 按实际下载量自动判断；普通网页不归档，继续交给 Smart（它按网站积累经验，出错、卡死、丢包时会换节点）。
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
+	"net/url"
 	"sort"
+	"time"
 )
 
 type Tier struct {
@@ -53,8 +58,11 @@ func (e *Engine) latFor(v *groupsView, n string) float64 {
 
 // cost：预计等多久（秒）。不知道或节点不可用时返回 +Inf。
 func (e *Engine) cost(v *groupsView, n string, bytes float64) float64 {
-	if !v.alive[n] {
+	if !v.alive[n] || e.isBanned(n) {
 		return math.Inf(1)
+	}
+	if ns := e.st.Nodes[n]; ns != nil && ns.CFBad {
+		return math.Inf(1) // 连不上 Cloudflare 上的网站：放进分档会让很多网站一直转圈
 	}
 	l, mbps := e.latFor(v, n), e.Score(n)
 	if l <= 0 || mbps <= 0 {
@@ -161,4 +169,89 @@ func sizeLabel(b float64) string {
 		return fmt.Sprintf("%.0f MB", b/(1<<20))
 	}
 	return fmt.Sprintf("%.0f KB", b/(1<<10))
+}
+
+// BanNode：guard.go 发现这个节点经常让网站卡住：到 until 之前不放进分档，并尽快重新挑。
+func (e *Engine) BanNode(n string, until time.Time) {
+	e.banMu.Lock()
+	if e.banned == nil {
+		e.banned = map[string]time.Time{}
+	}
+	e.banned[n] = until
+	e.banMu.Unlock()
+	select {
+	case e.wakeCh() <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) isBanned(n string) bool {
+	e.banMu.Lock()
+	defer e.banMu.Unlock()
+	until, ok := e.banned[n]
+	return ok && e.now().Before(until)
+}
+
+func (e *Engine) wakeCh() chan struct{} {
+	e.banMu.Lock()
+	defer e.banMu.Unlock()
+	if e.wake == nil {
+		e.wake = make(chan struct{}, 1)
+	}
+	return e.wake
+}
+
+// tiersHaveBanned：分档里现在有没有被拉黑的节点（有就马上重新挑）。
+func (e *Engine) tiersHaveBanned(v *groupsView) bool {
+	for _, g := range allTierSlots() {
+		if n := v.topNow[g]; n != "" && n != v.fallback && e.isBanned(n) {
+			return true
+		}
+	}
+	return false
+}
+
+// cfProbe：经过测速入口（RM-测速 已切到这个节点）访问一个托管在 Cloudflare 上的小网址。
+// 很多节点是 Cloudflare Workers 搭的，它们常常连不上本身就在 Cloudflare 上的网站（大量网站都是）；
+// 这种节点 Smart 会按网站避开，但分档是固定节点，放进去就会让这些网站一直转圈，所以不用。
+func (e *Engine) cfProbe(ctx context.Context, name string) {
+	if e.cfg.CFCheckURL == "" {
+		return
+	}
+	pu, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", e.cfg.ProbePort))
+	tr := &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	cl := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+	ok := false
+	for k := 0; k < 2 && !ok && ctx.Err() == nil; k++ {
+		req, err := http.NewRequestWithContext(ctx, "GET", e.cfg.CFCheckURL, nil)
+		if err != nil {
+			return
+		}
+		resp, err := cl.Do(req)
+		if err != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		ok = resp.StatusCode < 500
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ns := e.st.Nodes[name]
+	if ns == nil {
+		ns = &NodeStat{}
+		e.st.Nodes[name] = ns
+	}
+	if ns.CFBad != !ok {
+		if ok {
+			e.logf("  %-28s 又能连上 Cloudflare 上的网站了", name)
+		} else {
+			e.logf("  %-28s 连不上 Cloudflare 上的网站 → 不放进均衡/大流量优选", name)
+		}
+	}
+	ns.CFBad = !ok
 }

@@ -95,3 +95,8 @@ v13 + YouTube 视频数据（只限 googlevideo.com）→ 视频优选 = fallbac
 ## 测速助手 v6 + 覆写 v16（2026-12-02）
 按「预计等多久 = 新连接延迟 + 典型大小 ÷ 下载速度」挑节点（tools/helper/tiers.go）：
 均衡优选（1 MB，图片类网站，2 分钟内 ≥ 3 MB 自动归入 rm-medium）、大流量优选（16 MB，视频/大文件，≥ 20 MB 归入 rm-heavy）。普通网页仍走 Smart，IDM 仍看吞吐量。
+
+## 测速助手 v7（覆写仍是 v16）
+「能连上」优先（tools/helper/guard.go）：走均衡优选 / 大流量优选的网站一卡住（8 秒没回应或没回应就断）就交还 Smart、关掉卡住的连接；
+经常卡住的节点 6 小时内不进分档；测速时顺便检查能不能连上托管在 Cloudflare 上的网站，连不上的节点不进分档。
+测试参数：`--cf-url URL|none`；fakenet `-blackhole 端口=域名后缀`。

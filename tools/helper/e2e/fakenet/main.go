@@ -45,6 +45,8 @@ func (b *bucket) take(n int) {
 	}
 }
 
+var blackholes = map[string][]string{}
+
 func serveNode(addr string, mbps float64, lat time.Duration) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -65,6 +67,14 @@ func serveNode(addr string, mbps float64, lat time.Duration) {
 			}
 			time.Sleep(lat)
 			target := req.Host
+			_, myPort, _ := net.SplitHostPort(addr)
+			for _, suf := range blackholes[myPort] {
+				if h, _, _ := net.SplitHostPort(target); strings.HasSuffix(h, suf) {
+					io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n")
+					io.Copy(io.Discard, br) // 收下请求，永远不回应
+					return
+				}
+			}
 			if h, port, err := net.SplitHostPort(target); err == nil && strings.HasSuffix(h, ".e2e.test") {
 				target = "127.0.0.1:" + port // 测试用域名：*.e2e.test 都指向本机
 			}
@@ -96,6 +106,7 @@ func serveNode(addr string, mbps float64, lat time.Duration) {
 func main() {
 	file := flag.String("file", ":18080", "")
 	nodes := flag.String("nodes", "", "")
+	black := flag.String("blackhole", "", "port=域名后缀：这个节点连这些网站时接受连接但永远不回应（模拟 Workers 连不上 Cloudflare 上的网站）")
 	flag.Parse()
 	zero := make([]byte, 64<<10)
 	http.HandleFunc("/big", func(w http.ResponseWriter, r *http.Request) {
@@ -107,6 +118,11 @@ func main() {
 		}
 	})
 	http.HandleFunc("/204", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	for _, kv := range strings.Split(*black, ",") {
+		if p, suf, ok := strings.Cut(kv, "="); ok {
+			blackholes[p] = append(blackholes[p], suf)
+		}
+	}
 	for _, kv := range strings.Split(*nodes, ",") {
 		p, r, _ := strings.Cut(kv, "=")
 		r, l, _ := strings.Cut(r, "/")
