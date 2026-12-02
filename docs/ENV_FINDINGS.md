@@ -384,6 +384,13 @@ IPv6：2400:cb00::/32, 2606:4700::/32, 2803:f800::/32, 2405:b500::/32, 2405:8100
   - v10 当年失败的条件和现在不一样：v10 把整个 GEOSITE youtube（网页、缩略图、接口都在内）绑到 测速第1名，而且当时助手 v1/v2 会在用户上网时测速、占满带宽（v4 已修）。
   - 候选 v14：只把 googlevideo.com（纯视频数据）交给 fallback [测速第1名, SMART-NEXUS]，网页和缩略图仍走 Smart。
   - 改之前先要数据：YouTube「详细统计信息」（连接速度、缓冲区状况、丢帧数）+ Clash Party「连接」页搜 googlevideo（看走的是哪个节点、速度多少）。卡顿也可能是本机丢帧，或者线路本身慢，这两种情况换节点都没用。
+- 用户截的数据（2026-12-02 22:14，1080p60 AV1）：
+  - YouTube 连接速度 3230 Kbps，丢帧 4/842（电脑没问题），截图时缓冲 28 秒。
+  - Clash Party 连接页：googlevideo 分在两个节点上（JP 电信优选 op.chinwa…、天诚优选1 KR），正在传数据的那条 338 KB/s（约 2.7 Mbps）。两个都不是 测速第1名。
+  - 结论：卡的原因是视频数据走的节点太慢，1080p60 需要约 3–5 Mbps，现在正好卡在边上。
+  - **覆写 v14** = v13 + `视频优选` fallback [测速第1名, RM-第2名, RM-第3名, SMART-NEXUS] + 规则 `DOMAIN-SUFFIX,googlevideo.com,视频优选`（放在 IDM 规则之后、geolocation-!cn 之前）。
+    - 助手的测速文件第一个就是 dl.google.com（谷歌 CDN），跟 googlevideo 同属谷歌，测出来的速度有参考价值。
+    - 测试：node 模拟 + 重复执行结果不变；mihomo 1.19.34 -t 通过；实际运行时 googlevideo 走「视频优选 (match DomainSuffix/googlevideo.com)」，www.youtube.com 仍走 PROXY。
 
 ## 9. 下一步
 

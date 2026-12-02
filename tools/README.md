@@ -84,3 +84,6 @@ go build -o /tmp/rmh . && RM_DATA_DIR=/tmp/rmhdata /tmp/rmh --once --controller 
 ## 覆写 v13（2026-11-22）
 浏览器全交给 SMART-NEXUS：去掉 v12 的「浏览优选」/RM-浏览1…6，SMART-NEXUS 放到 PROXY 最前面，测速网址 http→https。
 需要在 Clash Party「内核设置」里关掉「使用 1-RTT 延迟测试」（覆写改不了这一项）。下载部分（下载优选 + 测速助手 v4）不变。
+
+## 覆写 v14（2026-12-02）
+v13 + YouTube 视频数据（只限 googlevideo.com）→ 视频优选 = fallback [测速第1名, RM-第2名, RM-第3名, SMART-NEXUS]。网页、缩略图仍走 Smart。测速助手不用换（仍是 v4）。

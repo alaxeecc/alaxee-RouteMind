@@ -1,4 +1,4 @@
-// RouteMind 优化覆写 v13 —— 浏览器全交给 Smart（看完整建连延迟），下载走实测最快的节点
+// RouteMind 优化覆写 v14 —— 浏览器交给 Smart（看完整建连延迟）；下载和 YouTube 视频数据走实测最快的节点
 //
 // 前提：
 //   - 关掉 Clash Party「内核设置 → 使用自动 Smart 规则覆写」，覆写页只开本项。
@@ -13,6 +13,10 @@
 //   2. 测速助手用的分组：
 //        RM-测速（隐藏）+ 测速入口 listener 127.0.0.1:47890：助手经过这里量每个节点的真实下载速度。
 //        测速第1名 / RM-第2名 / RM-第3名 → RM-下载池（轮流）→ 下载优选 = fallback [RM-下载池, SMART-NEXUS]：给 IDM。
+//   2b. 视频优选 = fallback [测速第1名, RM-第2名, RM-第3名, SMART-NEXUS]：只接 googlevideo.com（YouTube 的视频数据本身）。
+//        YouTube 网页、缩略图、评论仍走 Smart。原因：Smart 给 *.googlevideo.com 定一个「连得快、不出错」的节点后
+//        就一直用它，只学用过的节点的速度；用户实测 1080p60 只有 3.2 Mbps（丢帧 4/842，电脑没问题）。
+//        只用一个节点（不轮流），因为视频地址可能和出口 IP 绑定。助手不在时 测速第1名 = SMART-NEXUS，跟原来一样。
 //   3. 浏览器：v12 的「浏览优选」和 RM-浏览1…6 去掉（新建的 smart 分组没经验；助手挑的低延迟节点按真实建连算并不快）。
 //      SMART-NEXUS 移到兜底分组（PROXY）最前面：原来选着「浏览优选」的，重载后自动回到 SMART-NEXUS。
 //   4. 测速网址：http://…generate_204 改成 https://（同一网址），延迟里包含打开 https 网页必有的那次加密握手；
@@ -21,7 +25,8 @@
 //   6. 订阅源测速间隔 ≥ 900 秒（Cloudflare 免费额度）；VPS-A 经 Cloudflare Tunnel 接入（占位符没替换时跳过）。
 //
 // 版本记录：v10 视频固定走测速第1名 → 浏览器不稳；v11 浏览器全回 Smart；v12 浏览优选（助手筛节点）→ 浏览器变差；
-//          v13 去掉浏览优选，改为让 Smart 看到真实建连延迟（配合关掉 1-RTT）。
+//          v13 去掉浏览优选，改为让 Smart 看到真实建连延迟（配合关掉 1-RTT）；
+//          v14 YouTube 视频数据（只限 googlevideo.com）走测速前三（fallback），网页不动。
 
 function main(config) {
   const log = (s) => console.log('[RM] ' + s)
@@ -76,6 +81,7 @@ function main(config) {
   const TOP = ['测速第1名', 'RM-第2名', 'RM-第3名']
   const POOL = 'RM-下载池'
   const DL = '下载优选'
+  const VIDEO = '视频优选'
   const PROBE_PORT = 47890
   const nexus = groups.find((g) => g && g.name === 'SMART-NEXUS') || groups.find(isSmart)
   let helperReady = hasGroup(PROBE) && hasGroup(DL)
@@ -103,6 +109,14 @@ function main(config) {
     if (config['find-process-mode'] === 'off') config['find-process-mode'] = 'strict'
     helperReady = true
     log('测速助手分组已就绪（测速入口 127.0.0.1:' + PROBE_PORT + '）')
+  }
+
+  // ---- YouTube 视频数据：测速前三（按顺序，坏了换下一个），最后退回 Smart ----
+  let videoReady = hasGroup(VIDEO)
+  if (nexus && helperReady && !videoReady && TOP.every(hasGroup)) {
+    groups.push({ name: VIDEO, type: 'fallback', proxies: TOP.concat([nexus.name]), url: 'https://www.gstatic.com/generate_204', lazy: true, interval: 300 })
+    videoReady = true
+    log('视频优选已就绪（只接 googlevideo.com）')
   }
 
   // ---- 浏览器：交给 SMART-NEXUS ----
@@ -146,6 +160,7 @@ function main(config) {
     head.push('GEOSITE,cn,DIRECT')
   }
   if (helperReady && !has(/IDMan\.exe/i)) head.push('AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN)))),' + DL)
+  if (videoReady && !has(/^DOMAIN-SUFFIX,googlevideo\.com,/i)) head.push('DOMAIN-SUFFIX,googlevideo.com,' + VIDEO)
   if (fallback && fallback !== 'DIRECT' && !has(/^GEOSITE,geolocation-!cn,/i)) head.push('GEOSITE,geolocation-!cn,' + fallback)
   if (!has(/^GEOIP,CN,/i)) head.push('GEOIP,CN,DIRECT')
   config.rules = head.concat(rules)
@@ -161,6 +176,6 @@ function main(config) {
   }
   if (slowed) log('订阅源测速间隔改为 900 秒：' + slowed + ' 个')
 
-  log('完成（v13）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
+  log('完成（v14）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
   return config
 }
