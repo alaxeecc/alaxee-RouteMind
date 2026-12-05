@@ -71,6 +71,40 @@ func (e *Engine) cost(v *groupsView, n string, bytes float64) float64 {
 	return l/1000 + bytes*8/(mbps*1e6)
 }
 
+// costFor：这一档用的预计时间。均衡档（1 MB，延迟占大头）里还没测过下载速度的节点，
+// 先按「已测节点的中位速度」（一个都没测过时 10 Mbps）估——这样刚装好、还没等到空闲测速时，
+// 均衡优选和网页竞速的替补也能先按延迟挑出来，不用一直交给 Smart（第 9 版）。大流量档必须有实测速度。
+func (e *Engine) costFor(v *groupsView, n string, t Tier) float64 {
+	if t.Class != ClassMedium || e.Score(n) > 0 {
+		return e.cost(v, n, t.Bytes)
+	}
+	if !v.alive[n] || e.isBanned(n) {
+		return math.Inf(1)
+	}
+	if ns := e.st.Nodes[n]; ns != nil && (ns.CFBad || ns.Fails >= 2) {
+		return math.Inf(1)
+	}
+	l := e.latFor(v, n)
+	if l <= 0 {
+		return math.Inf(1)
+	}
+	return l/1000 + t.Bytes*8/(e.guessMbps(v)*1e6)
+}
+
+func (e *Engine) guessMbps(v *groupsView) float64 {
+	var xs []float64
+	for _, n := range v.nodes {
+		if s := e.Score(n); s > 0 {
+			xs = append(xs, s)
+		}
+	}
+	if len(xs) < 3 { // 测出来的太少，中位数不可靠
+		return 10
+	}
+	sort.Float64s(xs)
+	return xs[len(xs)/2]
+}
+
 // chooseTier：这一档的位置各放哪个节点（""= 交还给 Smart）。
 // 第 1 位有防抖：现任比新的最佳慢不到 15%，就不换（避免数据小幅波动就换来换去）。
 func (e *Engine) chooseTier(v *groupsView, t Tier, cur []string) []string {
@@ -80,7 +114,7 @@ func (e *Engine) chooseTier(v *groupsView, t Tier, cur []string) []string {
 	}
 	var cs []cand
 	for _, n := range v.nodes {
-		if c := e.cost(v, n, t.Bytes); !math.IsInf(c, 1) {
+		if c := e.costFor(v, n, t); !math.IsInf(c, 1) {
 			cs = append(cs, cand{n, c})
 		}
 	}
@@ -91,7 +125,7 @@ func (e *Engine) chooseTier(v *groupsView, t Tier, cur []string) []string {
 	}
 	want[0] = cs[0].name
 	if len(cur) > 0 && cur[0] != "" && cur[0] != cs[0].name {
-		if c := e.cost(v, cur[0], t.Bytes); !math.IsInf(c, 1) && c <= cs[0].c*1.15 {
+		if c := e.costFor(v, cur[0], t); !math.IsInf(c, 1) && c <= cs[0].c*1.15 {
 			want[0] = cur[0]
 		}
 	}
@@ -131,9 +165,11 @@ func (e *Engine) steerTiers(v *groupsView) error {
 				return err
 			}
 			v.topNow[g] = target
-			if target != v.fallback {
+			if target != v.fallback && e.Score(target) <= 0 {
+				e.logf("%s → %s（延迟 %.0f ms，下载速度还没测，%s 预计约 %.1f 秒）", g, target, e.latFor(v, target), sizeLabel(t.Bytes), e.costFor(v, target, t))
+			} else if target != v.fallback {
 				e.logf("%s → %s（延迟 %.0f ms，下载 %.1f Mbps，%s 预计 %.1f 秒）", g, target, e.latFor(v, target), e.Score(target),
-					sizeLabel(t.Bytes), e.cost(v, target, t.Bytes))
+					sizeLabel(t.Bytes), e.costFor(v, target, t))
 			}
 		}
 		e.st.Tiers[t.Group] = want

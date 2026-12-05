@@ -205,7 +205,7 @@ func (r *Racer) WakeEntrances(ctx context.Context, ctl func() *Ctl) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(time.Minute):
+			case <-time.After(20 * time.Second):
 			}
 		} else {
 			time.Sleep(time.Second)
@@ -429,7 +429,7 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 	}
 	hello, isTLS := readHello(c, cbr, r.cfg.PeekWait)
 	paths := r.paths(medium)
-	if !isTLS || len(paths) == 1 {
+	if !isTLS { // 不是加密网页：直接走 Smart。只有一路（还没有替补）时也照样计时，体检报告才有数据
 		pc, err := dialPath(ctx, paths[0].port, target)
 		if err != nil {
 			return
@@ -633,8 +633,12 @@ func (r *Racer) Report() string {
 	r.mu.Unlock()
 	var b strings.Builder
 	hours := r.cfg.Keep.Hours()
+	noBackup := len(r.pathsSmartFirst()) == 1
 	if len(recs) < 30 {
 		fmt.Fprintf(&b, "网页体检：过去 %.0f 小时网页连接还太少（%d 条），用一会儿再看。\r\n", hours, len(recs))
+		if noBackup {
+			b.WriteString("  替补节点还没就绪，网页暂时只走 Smart（原因见下面的测速部分）。\r\n")
+		}
 		return b.String()
 	}
 	slow := ms(r.cfg.SlowMark)
@@ -698,6 +702,9 @@ func (r *Racer) Report() string {
 			parts = append(parts, fmt.Sprintf("%s %d 次", x.k, x.v))
 		}
 		fmt.Fprintf(&b, "（%s）", strings.Join(parts, "、"))
+	}
+	if noBackup {
+		b.WriteString("\r\n  替补节点现在没有就绪，这段时间网页只走 Smart（原因见下面的测速部分）。")
 	}
 	b.WriteString("\r\n  慢在哪里：\r\n")
 	p50 := percentile(actual, 0.5)

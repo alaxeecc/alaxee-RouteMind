@@ -259,3 +259,27 @@ func TestRaceReport(t *testing.T) {
 		}
 	}
 }
+
+// 第 9 版：还没有替补（助手没测出成绩）时，加密网页照样只走 Smart，但要计时、进体检报告
+func TestRaceNoBackupStillRecords(t *testing.T) {
+	smart := startEntrance(t, "smart", "ok", 20*time.Millisecond)
+	r := startRacer(t, []string{"", ""}, smart, smart, smart)
+	got, _ := browse(t, r, "news.example.com:443", fakeHello)
+	if got != "hello-from-smart" {
+		t.Fatalf("got %q", got)
+	}
+	waitRecs(r, 1)
+	r.mu.Lock()
+	n := len(r.recs)
+	var rec raceRec
+	if n > 0 {
+		rec = r.recs[0]
+	}
+	r.mu.Unlock()
+	if n != 1 || rec.Smart <= 0 || rec.Raced || rec.Winner != "" {
+		t.Fatalf("recs=%d rec=%+v", n, rec)
+	}
+	if rep := r.Report(); !strings.Contains(rep, "替补节点还没就绪") {
+		t.Fatalf("report should say backups are missing:\n%s", rep)
+	}
+}

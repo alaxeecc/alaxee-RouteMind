@@ -38,7 +38,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "8"
+const Version = "9"
 
 func main() {
 	var (
@@ -176,7 +176,7 @@ func interactive(cfg Config, self string) {
 			return
 		}
 		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
-			"这一版新增「网页竞速」：每条网页连接先走 Smart，迟迟没回应就马上叫替补节点，谁先回应用谁；它还会自己记录网页打开有多快（status.txt 最上面的「网页体检」）。\n\n请确认覆写已经换成 v17（没换的话，助手照常工作，只是还没有网页竞速）。", false)
+			"这一版修好了：以前要等你连续 5 分钟不用网才测速，一直没测成，网页竞速也就没有替补。现在只要你此刻没在下载就一个一个地测（你一用网就停），没测出来之前先按延迟挑替补。\n\n请确认覆写是 v18（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
 		return
 	}
 	if instanceRunning() {
@@ -193,7 +193,7 @@ func interactive(cfg Config, self string) {
 	px, err := ctl.Proxies()
 	if err == nil {
 		if _, ok := px[GroupProbe]; !ok {
-			messageBox(title, "Clash Party 里还没有测速用的分组。\n\n请先把覆写换成新版（v17），确认执行日志里有「测速助手分组已就绪」，然后再双击一次这个程序。", false)
+			messageBox(title, "Clash Party 里还没有测速用的分组。\n\n请先把覆写换成新版（v18），确认执行日志里有「测速助手分组已就绪」，然后再双击一次这个程序。", false)
 			return
 		}
 	}

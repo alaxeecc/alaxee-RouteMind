@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -70,3 +71,36 @@ func TestLatFallsBackToHelper(t *testing.T) {
 }
 
 func isInf(f float64) bool { return f > 1e300 }
+
+// 第 9 版：一个节点都还没测出下载速度时，均衡档先按延迟挑（大流量档仍交给 Smart）
+func TestMediumTierWithoutThroughput(t *testing.T) {
+	e, v := tierEngine(t)
+	e.st.Nodes = map[string]*NodeStat{}
+	if !e.hungry() {
+		t.Fatal("no scores must count as hungry")
+	}
+	medium := e.chooseTier(v, Tiers[0], nil)
+	if medium[0] != "near-slow" || medium[1] != "near-ok" || medium[2] != "mid-fast" {
+		t.Fatalf("medium by latency = %v", medium)
+	}
+	if heavy := e.chooseTier(v, Tiers[1], nil); heavy[0] != "" {
+		t.Fatalf("heavy must stay on Smart without measurements, got %v", heavy)
+	}
+	// 测过、但连不上 Cloudflare 的节点不能因为「估算」混进来
+	e.st.Nodes["near-slow"] = &NodeStat{CFBad: true}
+	if m := e.chooseTier(v, Tiers[0], nil); m[0] == "near-slow" {
+		t.Fatalf("CF-bad node chosen: %v", m)
+	}
+}
+
+// 第 9 版：完整测速从没测过时，内核延迟低的先测
+func TestFullRoundOrderByDelay(t *testing.T) {
+	e, v := tierEngine(t)
+	e.st.Nodes = map[string]*NodeStat{}
+	v.delay["mid-fast"] = 0
+	got := e.chooseTargets(v, true)
+	want := []string{"near-slow", "near-ok", "far-fast", "mid-fast"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("order = %v, want %v", got, want)
+	}
+}

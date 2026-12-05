@@ -53,6 +53,7 @@ type Config struct {
 	Gap          time.Duration
 	QuietRate    float64       // 每分钟平均低于这个（字节/秒）才算「安静」
 	QuietFor     time.Duration // 要连续安静这么久才开始测（读网页时停几秒不算空闲）
+	HungryMin    int           // 有成绩的节点少于这个数 = 「还没测出来」：不再等连续安静，只要此刻没在下载就一个一个地测（第 9 版）
 	YieldBytes   int64         // 测速进行中，用户连接 0.4 秒内下载超过这么多就立刻停（新开连接也算）
 	StartupDelay time.Duration
 	Tick         time.Duration
@@ -90,6 +91,7 @@ func DefaultConfig() Config {
 		Gap:          1500 * time.Millisecond,
 		QuietRate:    50 << 10,
 		QuietFor:     5 * time.Minute,
+		HungryMin:    5,
 		YieldBytes:   16 << 10,
 		StartupDelay: 3 * time.Minute,
 		Tick:         time.Minute,
@@ -147,6 +149,11 @@ type Engine struct {
 	statusExtra func() string // 体检报告（race.go），写在 status.txt 最前面
 	statusBody  string        // 上次写的测速部分
 	statusAt    time.Time
+	lastSteer   time.Time
+	lastErr     string // 最近一次测速出的问题（写进 status.txt）
+	lastErrAt   time.Time
+	urlOK       string // 上次能下载的测试文件（6 小时内直接用，不用每次开测都先试下载）
+	urlAt       time.Time
 
 	banMu  sync.Mutex
 	banned map[string]time.Time // 经常卡住的节点（guard.go 报告）：到这个时间之前不放进分档
@@ -303,6 +310,17 @@ func (e *Engine) view() (*groupsView, error) {
 
 // pickURL：每一轮固定用同一个测试文件，保证节点之间可比。
 func (e *Engine) pickURL(ctx context.Context, tryNodes []string) (string, error) {
+	if e.urlOK != "" && e.now().Sub(e.urlAt) < 6*time.Hour {
+		return e.urlOK, nil
+	}
+	u, err := e.pickURLNow(ctx, tryNodes)
+	if err == nil {
+		e.urlOK, e.urlAt = u, e.now()
+	}
+	return u, err
+}
+
+func (e *Engine) pickURLNow(ctx context.Context, tryNodes []string) (string, error) {
 	for _, u := range e.cfg.TestURLs {
 		for _, n := range tryNodes {
 			if err := e.ctl.Select(GroupProbe, n); err != nil {
@@ -340,7 +358,18 @@ func (e *Engine) chooseTargets(v *groupsView, full bool) []string {
 				todo = append(todo, n)
 			}
 		}
-		sort.SliceStable(todo, func(i, j int) bool { return e.lastTested(todo[i]).Before(e.lastTested(todo[j])) })
+		// 最久没测的排前面；一样（比如都没测过）时，内核测出延迟低的先测——先测出来的先用上
+		sort.SliceStable(todo, func(i, j int) bool {
+			a, b := e.lastTested(todo[i]), e.lastTested(todo[j])
+			if !a.Equal(b) {
+				return a.Before(b)
+			}
+			da, db := v.delay[todo[i]], v.delay[todo[j]]
+			if (da > 0) != (db > 0) {
+				return da > 0
+			}
+			return da < db
+		})
 		return todo
 	}
 	ranked := append([]string(nil), alive...)
@@ -524,6 +553,9 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 		e.st.LastFull, e.st.FullStart = e.st.LastRound, time.Time{}
 	}
 	e.logf("%s结束：成功 %d / %d", kind, okCount, len(targets))
+	if okCount == 0 {
+		e.urlOK = "" // 一个都没测成：下次重新挑测试文件
+	}
 	return e.Steer(v)
 }
 
@@ -541,6 +573,7 @@ func (e *Engine) Ranking(nodes []string) []string {
 
 // Steer：把 测速第1名/第2名/第3名 设成当前最快的节点。
 func (e *Engine) Steer(v *groupsView) error {
+	e.lastSteer = e.now()
 	if v == nil {
 		var err error
 		if v, err = e.view(); err != nil {
@@ -622,7 +655,14 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "RouteMind 测速助手 —— 更新于 %s\r\n\r\n", e.now().Format("2006-01-02 15:04"))
 	fmt.Fprintf(&b, "节点总数 %d，有测速成绩的 %d 个。\r\n", len(v.nodes), len(rank))
-	fmt.Fprintf(&b, "上次完整测速：%s；上次测速：%s\r\n\r\n", fmtTime(e.st.LastFull), fmtTime(e.st.LastRound))
+	fmt.Fprintf(&b, "上次完整测速：%s；上次测速：%s\r\n", fmtTime(e.st.LastFull), fmtTime(e.st.LastRound))
+	if e.hungry() {
+		b.WriteString("还没测出足够的下载成绩：只要你此刻没在下载，就会一个节点一个节点地测（你一用网就停）。在这之前，均衡优选和网页竞速的替补先按内核测出的延迟挑。\r\n")
+	}
+	if e.lastErr != "" {
+		fmt.Fprintf(&b, "最近一次测速的问题（%s）：%s\r\n", fmtTime(e.lastErrAt), e.lastErr)
+	}
+	b.WriteString("\r\n")
 	b.WriteString("当前下载最快的节点（数字越大越快）：\r\n")
 	for i, n := range rank {
 		if i >= 15 {
@@ -651,7 +691,11 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 			if n == "" {
 				continue
 			}
-			fmt.Fprintf(&b, "  %d. %-30s 延迟 %4.0f ms   下载 %6.1f Mbps   预计 %.1f 秒\r\n", i+1, n, e.latFor(v, n), e.Score(n), e.cost(v, n, t.Bytes))
+			speed := fmt.Sprintf("下载 %6.1f Mbps", e.Score(n))
+			if e.Score(n) <= 0 {
+				speed = fmt.Sprintf("下载未测（按 %.0f Mbps 估）", e.guessMbps(v))
+			}
+			fmt.Fprintf(&b, "  %d. %-30s 延迟 %4.0f ms   %s   预计 %.1f 秒\r\n", i+1, n, e.latFor(v, n), speed, e.costFor(v, n, t))
 		}
 	}
 	e.statusBody = b.String()
@@ -761,8 +805,8 @@ func (e *Engine) Run(ctx context.Context) {
 					break
 				}
 			}
-			if e.tiersDrifted(v) || e.tiersHaveBanned(v) {
-				_ = e.Steer(v)
+			if e.tiersDrifted(v) || e.tiersHaveBanned(v) || e.now().Sub(e.lastSteer) > 10*time.Minute {
+				_ = e.Steer(v) // 每 10 分钟也重新挑一次（还没有下载成绩时按内核延迟挑，延迟会变）
 			}
 			for i, g := range e.browseSlots(v) {
 				if i < len(e.st.Browse) && e.st.Browse[i] != "" && v.topNow[g] != e.st.Browse[i] {
@@ -794,8 +838,8 @@ func (e *Engine) Run(ctx context.Context) {
 		if !run {
 			continue
 		}
-		if e.now().Sub(e.quietSince) < e.cfg.QuietFor {
-			continue // 要连续安静几分钟才测；读网页时停几秒不算
+		if e.now().Sub(e.quietSince) < e.cfg.QuietFor && !e.needMeasure() {
+			continue // 要连续安静几分钟才测；读网页时停几秒不算。还没测出成绩时不等（每个节点测之前、测的途中都会看你在不在用网）
 		}
 		rate, _, err := e.trafficRate(ctx)
 		if err != nil || rate > e.cfg.IdleRate {
@@ -803,6 +847,9 @@ func (e *Engine) Run(ctx context.Context) {
 		}
 		if err := e.Round(ctx, full); err != nil && !errors.Is(err, ErrYield) {
 			e.logf("测速中断：%v", err)
+			e.lastErr, e.lastErrAt = err.Error(), e.now()
+		} else if err == nil {
+			e.lastErr = ""
 		}
 		if d, err := e.ctl.DownloadTotal(); err == nil {
 			e.st.DownMark = d // 测速自己用掉的流量不算「用户在用网」
@@ -811,4 +858,21 @@ func (e *Engine) Run(ctx context.Context) {
 		e.quietSince = time.Time{} // 测速自己的流量不算用户在用网；下一分钟重新开始计
 		e.saveState()
 	}
+}
+
+// hungry：有下载成绩的节点太少（比如装好以后一直没等到连续 5 分钟不用网）。
+func (e *Engine) hungry() bool {
+	n := 0
+	for name := range e.st.Nodes {
+		if e.Score(name) > 0 {
+			n++
+		}
+	}
+	return n < e.cfg.HungryMin
+}
+
+// needMeasure：不用等「连续 5 分钟不用网」也该测的时候：还没测出成绩，或者最近 12 小时一次都没测成
+// （有人一直在用网，从不空闲；只要此刻没在下载就测一个节点，你一用网就停）。
+func (e *Engine) needMeasure() bool {
+	return e.hungry() || e.now().Sub(e.st.LastRound) > e.cfg.FullEvery
 }
