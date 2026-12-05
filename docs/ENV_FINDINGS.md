@@ -455,7 +455,7 @@ IPv6：2400:cb00::/32, 2606:4700::/32, 2803:f800::/32, 2405:b500::/32, 2405:8100
   - exe：sha256 bb95065f…bd477aa，8,096,256 字节。
 
 - 用户问：「收集本机数据」收集的数据有没有用？源码核实（vernesong/mihomo Alpha，component/smart/lightgbm/collector.go，adapter/outboundgroup/smart.go collectConnectionData）：
-  - 写到内核工作目录的 `smart_weight_data.csv`（Clash Party：`%APPDATA%\mihomo-party\work\`，分配置工作目录时在其子目录）；表头不匹配时旧文件改名为 `.bak.<时间>`。超过 smart-collector-size（覆写设 100 MB）就停止收集。
+  - 写到内核工作目录的 `smart_weight_data.csv`（Clash Party 的 mihomoWorkDir() = 应用数据目录\work，分配置工作目录时在其子目录。用户电脑上 `%APPDATA%\mihomo-party` 不存在——打包后应用名可能是 productName「Clash Party」，或是便携版 data 目录；最可靠的打开方式：托盘图标右键 → 打开目录 → 工作目录）；表头不匹配时旧文件改名为 `.bak.<时间>`。超过 smart-collector-size（覆写设 100 MB）就停止收集。
   - 每行一条连接：success/failure、connect_time、latency、上传/下载量和最高速率、时长、loss_rate、目标 ASN/国家/端口、group_name、node_name、host_raw、ip_raw、weight（Smart 自己算的分数）、weight_source（LightGBM/Traditional）、timestamp。
   - 内核从不读这个文件，只是给用户训练自己的 Model.bin 用；标签是 Smart 自己的分数，训练出来只会模仿现有打分，意义不大。
   - 对诊断有用：历史上每条连接用的节点、建连耗时、失败、丢包、时间 → 可以做「v17 之前」的基线。含浏览记录（域名、IP），只在临时目录分析，不进 Git。
