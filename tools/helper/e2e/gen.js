@@ -20,7 +20,8 @@ c = main(c) // 重复执行一次，确认结果不变
 for (const g of c['proxy-groups']) {
   if (g.type === 'smart') { g.type = 'url-test'; for (const k of ['uselightgbm', 'collectdata', 'policy-priority']) delete g[k] }
 }
-c.rules = c.rules.filter((r) => !/GEOSITE|GEOIP|PROCESS-NAME/.test(r))
+c.rules = c.rules.filter((r) => !/GEOSITE|GEOIP|PROCESS-NAME/.test(r)).map((r) => r.replace('(DST-PORT,443)', '(DST-PORT,18443)')) // 测试网站的 https 在 18443
+for (const g of c['proxy-groups']) if (g.url) g.url = 'http://127.0.0.1:18080/204' // 沙箱连不上 gstatic
 delete c.profile
 fs.mkdirSync(outDir, { recursive: true })
 fs.writeFileSync(outDir + '/config.yaml', JSON.stringify(c, null, 1))

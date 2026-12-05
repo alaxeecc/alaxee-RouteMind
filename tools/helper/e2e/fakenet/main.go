@@ -7,9 +7,16 @@ package main
 
 import (
 	"bufio"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"flag"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"strconv"
@@ -43,6 +50,14 @@ func (b *bucket) take(n int) {
 		b.mu.Unlock()
 		time.Sleep(time.Duration(need * float64(time.Second)))
 	}
+}
+
+func selfSigned() tls.Certificate {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "e2e.test"}, DNSNames: []string{"*.e2e.test", "*.cf.e2e.test"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour)}
+	der, _ := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
 var blackholes = map[string][]string{}
@@ -106,6 +121,7 @@ func serveNode(addr string, mbps float64, lat time.Duration) {
 func main() {
 	file := flag.String("file", ":18080", "")
 	nodes := flag.String("nodes", "", "")
+	tlsAddr := flag.String("tls", "", "同样的 /big、/204，但用 https（自签证书），例如 :18443")
 	black := flag.String("blackhole", "", "port=域名后缀：这个节点连这些网站时接受连接但永远不回应（模拟 Workers 连不上 Cloudflare 上的网站）")
 	flag.Parse()
 	zero := make([]byte, 64<<10)
@@ -129,6 +145,12 @@ func main() {
 		f, _ := strconv.ParseFloat(r, 64)
 		ms, _ := strconv.Atoi(l)
 		go serveNode("127.0.0.1:"+p, f, time.Duration(ms)*time.Millisecond)
+	}
+	if *tlsAddr != "" {
+		go func() {
+			srv := &http.Server{Addr: *tlsAddr, TLSConfig: &tls.Config{Certificates: []tls.Certificate{selfSigned()}}}
+			log.Fatal(srv.ListenAndServeTLS("", ""))
+		}()
 	}
 	log.Fatal(http.ListenAndServe(*file, nil))
 }

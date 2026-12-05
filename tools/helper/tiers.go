@@ -137,6 +137,15 @@ func (e *Engine) steerTiers(v *groupsView) error {
 			}
 		}
 		e.st.Tiers[t.Group] = want
+		if t.Class == ClassMedium {
+			b := make([]string, 2)
+			for i := range b {
+				if i < len(want) && want[i] != "" && v.topNow[t.Slots[i]] == want[i] {
+					b[i] = want[i]
+				}
+			}
+			e.raceBackups.Store(b)
+		}
 	}
 	return nil
 }

@@ -6,6 +6,8 @@
 //     各档按「新连接延迟 + 典型大小 ÷ 下载速度」最短挑节点（覆写 v16 的「均衡优选」「大流量优选」）；普通网页仍由 Smart 选。
 //   - 能连上优先（第 7 版起，见 guard.go）：走这两档的网站一卡住就马上交还给 Smart；经常卡住的节点、
 //     连不上 Cloudflare 上的网站的节点，都不放进这两档。
+//   - 网页竞速（第 8 版起，见 race.go，配合覆写 v17）：每条加密网页连接先走 Smart，迟迟没回应就马上经过替补节点再发一次，
+//     谁先回应用谁；并量出每条连接的等待时间，写进 status.txt 的「网页体检」。
 // 助手没在运行时，这些分组默认就是 SMART-NEXUS。
 //
 // 用法（Windows）：
@@ -36,7 +38,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "7"
+const Version = "8"
 
 func main() {
 	var (
@@ -146,6 +148,10 @@ func runBackground(cfg Config, once bool) {
 		h := NewHeavy(hc, cfg.DataDir, ctl, logger.Printf)
 		h.OnBadNode = e.BanNode
 		go h.Run(ctx)
+		rc := NewRacer(DefaultRaceConfig(), cfg.DataDir, logger.Printf, e.RaceBackups)
+		e.statusExtra = rc.Report
+		go rc.Run(ctx)
+		go rc.WakeEntrances(ctx, func() *Ctl { return e.ctl })
 	}
 	if once {
 		e.yield = false
@@ -170,7 +176,7 @@ func interactive(cfg Config, self string) {
 			return
 		}
 		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
-			"这一版修了「有些网页一直加载」：图片站、视频站走「均衡优选 / 大流量优选」时，只要一卡住（8 秒没回应），马上交还给 Smart 并让浏览器重试；经常卡住的节点、连不上 Cloudflare 上网站的节点，不再放进这两档。\n覆写不用换，还是 v16。", false)
+			"这一版新增「网页竞速」：每条网页连接先走 Smart，迟迟没回应就马上叫替补节点，谁先回应用谁；它还会自己记录网页打开有多快（status.txt 最上面的「网页体检」）。\n\n请确认覆写已经换成 v17（没换的话，助手照常工作，只是还没有网页竞速）。", false)
 		return
 	}
 	if instanceRunning() {
@@ -187,7 +193,7 @@ func interactive(cfg Config, self string) {
 	px, err := ctl.Proxies()
 	if err == nil {
 		if _, ok := px[GroupProbe]; !ok {
-			messageBox(title, "Clash Party 里还没有测速用的分组。\n\n请先把覆写换成新版（v16），确认执行日志里有「测速助手分组已就绪」，然后再双击一次这个程序。", false)
+			messageBox(title, "Clash Party 里还没有测速用的分组。\n\n请先把覆写换成新版（v17），确认执行日志里有「测速助手分组已就绪」，然后再双击一次这个程序。", false)
 			return
 		}
 	}

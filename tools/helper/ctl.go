@@ -33,6 +33,7 @@ type ProxyInfo struct {
 	Now      string   `json:"now"`
 	Alive    *bool    `json:"alive"`
 	Hidden   bool     `json:"hidden"`
+	TestURL  string   `json:"testUrl"`
 	Provider string   `json:"-"` // 来自哪个订阅源（直接写在配置里的节点为空）
 	History  []struct {
 		Delay int `json:"delay"`
@@ -254,6 +255,13 @@ func (c *Ctl) Connections() ([]ConnInfo, error) {
 // CloseConnection：关掉一条连接（DELETE /connections/<id>）。
 func (c *Ctl) CloseConnection(id string) error {
 	return c.do("DELETE", "/connections/"+url.PathEscape(id), nil, nil)
+}
+
+// CheckProxy：让内核马上测一次这个代理（GET /proxies/<name>/delay），成功后它会被标成可用。
+// 只用在助手自己的入口上（入口没开时失败只会让分组暂时改走原路线，正是想要的）。
+func (c *Ctl) CheckProxy(name, testURL string) error {
+	q := url.Values{"url": {testURL}, "timeout": {"5000"}}
+	return c.do("GET", "/proxies/"+url.PathEscape(name)+"/delay?"+q.Encode(), nil, nil)
 }
 
 // RefreshRuleProvider：让内核马上重新读取某个规则集（PUT /providers/rules/<name>）。

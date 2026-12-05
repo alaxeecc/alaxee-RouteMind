@@ -143,6 +143,11 @@ type Engine struct {
 	prevAt     time.Time
 	quietSince time.Time // 从什么时候开始一直没在用网
 
+	raceBackups atomic.Value  // []string：网页竞速的替补（= 均衡优选的前两名），见 race.go
+	statusExtra func() string // 体检报告（race.go），写在 status.txt 最前面
+	statusBody  string        // 上次写的测速部分
+	statusAt    time.Time
+
 	banMu  sync.Mutex
 	banned map[string]time.Time // 经常卡住的节点（guard.go 报告）：到这个时间之前不放进分档
 	wake   chan struct{}
@@ -649,7 +654,26 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 			fmt.Fprintf(&b, "  %d. %-30s 延迟 %4.0f ms   下载 %6.1f Mbps   预计 %.1f 秒\r\n", i+1, n, e.latFor(v, n), e.Score(n), e.cost(v, n, t.Bytes))
 		}
 	}
-	_ = os.WriteFile(filepath.Join(e.cfg.DataDir, "status.txt"), []byte(b.String()), 0o644)
+	e.statusBody = b.String()
+	e.flushStatus()
+}
+
+// flushStatus：status.txt = 体检报告 + 测速结果。
+func (e *Engine) flushStatus() {
+	out := e.statusBody
+	if e.statusExtra != nil {
+		out = e.statusExtra() + "\r\n" + out
+	}
+	e.statusAt = e.now()
+	_ = os.WriteFile(filepath.Join(e.cfg.DataDir, "status.txt"), []byte(out), 0o644)
+}
+
+// RaceBackups：网页竞速现在的替补节点。
+func (e *Engine) RaceBackups() []string {
+	if v, ok := e.raceBackups.Load().([]string); ok {
+		return v
+	}
+	return nil
 }
 
 func fmtTime(t time.Time) string {
@@ -718,6 +742,9 @@ func (e *Engine) Run(ctx context.Context) {
 		case <-e.wakeCh():
 		}
 		backoff = e.cfg.Tick
+		if e.statusExtra != nil && e.now().Sub(e.statusAt) > 10*time.Minute {
+			e.flushStatus()
+		}
 		if _, err := e.ctl.Version(); err != nil {
 			e.logf("连不上内核：%v（%s 后重试）", err, e.cfg.Tick)
 			if c, err2 := Discover(); err2 == nil {

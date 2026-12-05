@@ -163,7 +163,7 @@ func (h *Heavy) List(class ...string) []string {
 
 // skipConn：不参与统计的连接。
 func skipConn(c ConnInfo) bool {
-	if c.Metadata.InboundName == "rm-probe" {
+	if c.Metadata.InboundName == "rm-probe" || strings.HasPrefix(c.Metadata.InboundName, "rm-race") { // 测速、网页竞速自己出去的连接（浏览器那条另算）
 		return true
 	}
 	for _, ch := range c.Chains {

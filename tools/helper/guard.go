@@ -174,7 +174,7 @@ func (h *Heavy) guardObserve(conns []ConnInfo, now time.Time) (changed bool, ban
 		if ev.key != "" {
 			h.gevents[ev.key] = append(h.gevents[ev.key], ev)
 		}
-		if !ev.ok && ev.node != "" {
+		if !ev.ok && ev.node != "" && !strings.HasPrefix(ev.node, "RM-竞速") { // 经过竞速入口的，卡住时具体是哪个节点不知道
 			h.nfails[ev.node] = append(h.nfails[ev.node], ev)
 		}
 	}

@@ -1,11 +1,11 @@
-// RouteMind 优化覆写 v16 —— 每类网站按「预计等多久」选节点：普通网页 Smart，图片类「均衡优选」，视频/大文件「大流量优选」
+// RouteMind 优化覆写 v17 —— 网页竞速：每条网页连接先走 Smart，迟迟没回应就马上叫替补节点，谁先回应用谁
 //
 // 前提：
 //   - 关掉 Clash Party「内核设置 → 使用自动 Smart 规则覆写」，覆写页只开本项。
 //   - 同一页面关掉「使用 1-RTT 延迟测试」（覆写改不了，Clash Party 会在覆写之后写回）。
 //     开着时延迟只量「连好之后的第二个请求」，Cloudflare 节点全在 33–55 ms，相差都在 tolerance 50 以内，
 //     Smart 给新网站挑节点基本按列表顺序。关掉后量的是完整新连接（几百到两千多 ms），Smart 才分得出快慢。
-//   - 配合 tools/helper（测速助手 v6：测每个节点的真实下载速度 + 自动给网站分档 + 按预计时间挑节点）。
+//   - 配合 tools/helper（测速助手 v8：测每个节点的真实下载速度 + 自动给网站分档 + 按预计时间挑节点 + 网页竞速）。
 // 撤销：覆写页关掉本项的「全局启用」（并双击测速助手卸载）。
 //
 // 做了什么：
@@ -20,6 +20,12 @@
 //        列表经本机 http://127.0.0.1:47891/medium.txt、/heavy.txt 提供给规则集 rm-medium、rm-heavy。
 //        普通网页不归档，仍交给 Smart（按网站积累经验，出错、卡死、丢包时换节点）。
 //        助手没在运行时：内核用上次缓存的列表，各位置默认是 SMART-NEXUS，跟原来一样。
+//   2c. 网页竞速（v17）：Smart 只在「连接失败」时换节点；连上了但对面迟迟不回应时不会重试，网页就一顿一顿的。
+//        加密网页（TCP 443）交给助手（RM-竞速入口 = 127.0.0.1:47892）：先经过原兜底分组（Smart）走，
+//        超过「正常应该回应的时间」还没回应，再经过「均衡优选」前两名各发一次，谁先回应用谁（对冲请求）。
+//        助手经过 listener rm-race0/1/2（127.0.0.1:47893–47895，分别绑原兜底分组、RM-均衡1、RM-均衡2）出去。
+//        图片类网站（均衡优选）用 RM-竞速入口-均衡（47896）：先走均衡第 1 名，没回应再叫 Smart。
+//        网页竞速 = fallback [RM-竞速入口, 原兜底分组]：助手没运行时，失败 2 次就自动改走原兜底分组。
 //   3. 浏览器：v12 的「浏览优选」和 RM-浏览1…6 去掉（新建的 smart 分组没经验；助手挑的低延迟节点按真实建连算并不快）。
 //      SMART-NEXUS 移到兜底分组（PROXY）最前面：原来选着「浏览优选」的，重载后自动回到 SMART-NEXUS。
 //   4. 测速网址：http://…generate_204 改成 https://（同一网址），延迟里包含打开 https 网页必有的那次加密握手；
@@ -31,7 +37,8 @@
 //          v13 去掉浏览优选，改为让 Smart 看到真实建连延迟（配合关掉 1-RTT）；
 //          v14 YouTube 视频数据（只限 googlevideo.com）走测速前三（fallback），网页不动；
 //          v15 不再一个个网站手动加：测速助手自动发现大流量网站（规则集 rm-heavy）；
-//          v16 不再只看速度或只看延迟：按预计等多久选，新增「均衡」档（图片类网站）。
+//          v16 不再只看速度或只看延迟：按预计等多久选，新增「均衡」档（图片类网站）；
+//          v17 网页竞速：卡住不再干等，替补节点顶上。
 
 function main(config) {
   const log = (s) => console.log('[RM] ' + s)
@@ -91,6 +98,7 @@ function main(config) {
     { group: '大流量优选', slots: ['RM-大流量1', 'RM-大流量2', 'RM-大流量3'], set: 'rm-heavy', url: 'http://127.0.0.1:47891/heavy.txt' }
   ]
   const PROBE_PORT = 47890
+  const RACE = { entry: 'RM-竞速入口', entryMedium: 'RM-竞速入口-均衡', group: '网页竞速', port: 47892, mediumPort: 47896, paths: [47893, 47894, 47895] }
   const nexus = groups.find((g) => g && g.name === 'SMART-NEXUS') || groups.find(isSmart)
   const members = (extra) => {
     const o = {}
@@ -119,6 +127,26 @@ function main(config) {
     log('测速助手分组已就绪（测速入口 127.0.0.1:' + PROBE_PORT + '）')
   }
 
+  // ---- 网页竞速的前提：原兜底分组；没有任何分组用 include-all（否则入口会被自动塞进 Smart，绕成圈）----
+  const matchRule0 = rules.find((r) => typeof r === 'string' && /^MATCH,/i.test(r))
+  const base = matchRule0 ? matchRule0.split(',')[1].trim() : (hasGroup('PROXY') ? 'PROXY' : '')
+  const includeAll = groups.some((g) => g && (g['include-all'] || g['include-all-proxies'] || g['include-all-providers']))
+  const raceOK = !!(nexus && helperReady && base && base !== 'DIRECT' && hasGroup(base) && !includeAll)
+  if (nexus && helperReady && !raceOK) log('网页竞速没有启用：' + (includeAll ? '有分组用了 include-all' : '找不到原兜底分组'))
+  if (raceOK) {
+    config.proxies = Array.isArray(config.proxies) ? config.proxies : []
+    for (const [name, port] of [[RACE.entry, RACE.port], [RACE.entryMedium, RACE.mediumPort]]) {
+      if (!config.proxies.some((p) => p && p.name === name)) config.proxies.push({ name, type: 'http', server: '127.0.0.1', port, udp: false })
+    }
+    config.listeners = Array.isArray(config.listeners) ? config.listeners : []
+    const targets = [base, 'RM-均衡1', 'RM-均衡2']
+    RACE.paths.forEach((port, i) => {
+      const name = 'rm-race' + i
+      if (!config.listeners.some((l) => l && l.name === name)) config.listeners.push({ name, type: 'mixed', listen: '127.0.0.1', port, proxy: targets[i], udp: false })
+    })
+    add({ name: RACE.group, type: 'fallback', proxies: [RACE.entry, base], url: 'https://www.gstatic.com/generate_204', interval: 120, timeout: 5000, 'max-failed-times': 2 })
+  }
+
   // ---- 均衡优选 / 大流量优选：助手按「预计等多久」填位置，最后退回 Smart ----
   const readyTiers = []
   if (nexus && helperReady) {
@@ -126,7 +154,10 @@ function main(config) {
     config['rule-providers'] = rp
     for (const t of TIERS) {
       t.slots.forEach((n) => add(Object.assign({ name: n, type: 'select', hidden: true }, members([nexus.name]))))
-      add({ name: t.group, type: 'fallback', proxies: t.slots.concat([nexus.name]), url: 'https://www.gstatic.com/generate_204', lazy: true, interval: 300 })
+      const first = raceOK && t.set === 'rm-medium' ? [RACE.entryMedium] : []
+      const g = { name: t.group, type: 'fallback', proxies: first.concat(t.slots, [nexus.name]), url: 'https://www.gstatic.com/generate_204', lazy: true, interval: 300 }
+      if (first.length) Object.assign(g, { lazy: false, interval: 120, timeout: 5000, 'max-failed-times': 2 })
+      add(g)
       if (!rp[t.set]) rp[t.set] = { type: 'http', behavior: 'domain', format: 'text', url: t.url, path: './ruleset/' + t.set + '.txt', interval: 600, proxy: 'DIRECT' }
       readyTiers.push(t)
     }
@@ -179,9 +210,16 @@ function main(config) {
   if (heavyT && !has(/^RULE-SET,rm-heavy,/i)) head.push('RULE-SET,rm-heavy,' + heavyT.group)
   if (heavyT && !has(/^DOMAIN-SUFFIX,googlevideo\.com,/i)) head.push('DOMAIN-SUFFIX,googlevideo.com,' + heavyT.group)
   if (mediumT && !has(/^RULE-SET,rm-medium,/i)) head.push('RULE-SET,rm-medium,' + mediumT.group)
+  if (raceOK && !has(/,网页竞速$/)) head.push('AND,((NETWORK,TCP),(DST-PORT,443),(GEOSITE,geolocation-!cn)),' + RACE.group)
   if (fallback && fallback !== 'DIRECT' && !has(/^GEOSITE,geolocation-!cn,/i)) head.push('GEOSITE,geolocation-!cn,' + fallback)
   if (!has(/^GEOIP,CN,/i)) head.push('GEOIP,CN,DIRECT')
-  config.rules = head.concat(rules)
+  // 其余走原兜底分组的加密网页（MATCH 之前）也交给网页竞速；国内 IP 前面已经直连
+  const tail = rules.slice()
+  const mi = tail.findIndex((r) => typeof r === 'string' && /^MATCH,/i.test(r))
+  if (raceOK && mi >= 0 && fallback === base && !tail.some((r) => typeof r === 'string' && /^AND,\(\(NETWORK,TCP\),\(DST-PORT,443\)\),/.test(r))) {
+    tail.splice(mi, 0, 'AND,((NETWORK,TCP),(DST-PORT,443)),' + RACE.group)
+  }
+  config.rules = head.concat(tail)
   log('规则：原有 ' + rules.length + ' 条，新增 ' + head.length + ' 条')
 
   let slowed = 0
@@ -194,6 +232,6 @@ function main(config) {
   }
   if (slowed) log('订阅源测速间隔改为 900 秒：' + slowed + ' 个')
 
-  log('完成（v16）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
+  log('完成（v17）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
   return config
 }
