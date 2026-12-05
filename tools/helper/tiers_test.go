@@ -104,3 +104,28 @@ func TestFullRoundOrderByDelay(t *testing.T) {
 		t.Fatalf("order = %v, want %v", got, want)
 	}
 }
+
+// 第 10 版：内核延迟普遍偏大（一起测全部节点）。当过替补的节点用真实网页回应时间，
+// 其他节点的内核延迟按同一比例换算，好节点不会因为内核一次测得慢就被换掉。
+func TestLatUsesRealPageTimes(t *testing.T) {
+	e, v := tierEngine(t)
+	e.st.Nodes = map[string]*NodeStat{}
+	v.delay = map[string]int{"near-slow": 980, "near-ok": 1500, "mid-fast": 1000, "far-fast": 2500}
+	real := map[string][2]float64{"near-ok": {300, 20}, "mid-fast": {400, 8}}
+	e.raceLat = func(n string) (float64, int) { x := real[n]; return x[0], int(x[1]) }
+	if l := e.latFor(v, "near-ok"); l != 300 {
+		t.Fatalf("near-ok = %v, want its real 300 ms", l)
+	}
+	// 换算比例 = 中位数(300/1500, 400/1000) = 0.4 → near-slow 980 × 0.4 = 392
+	if l := e.latFor(v, "near-slow"); l < 391 || l > 393 {
+		t.Fatalf("near-slow = %v, want 392", l)
+	}
+	if m := e.chooseTier(v, Tiers[0], nil); m[0] != "near-ok" {
+		t.Fatalf("medium = %v, want proven near-ok first", m)
+	}
+	// 只有一个节点有真实数据：不换算
+	delete(real, "mid-fast")
+	if l := e.latFor(v, "near-slow"); l != 980 {
+		t.Fatalf("near-slow = %v, want raw 980 without enough data", l)
+	}
+}

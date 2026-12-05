@@ -145,9 +145,10 @@ type Engine struct {
 	prevAt     time.Time
 	quietSince time.Time // 从什么时候开始一直没在用网
 
-	raceBackups atomic.Value  // []string：网页竞速的替补（= 均衡优选的前两名），见 race.go
-	statusExtra func() string // 体检报告（race.go），写在 status.txt 最前面
-	statusBody  string        // 上次写的测速部分
+	raceBackups atomic.Value                // []string：网页竞速的替补（= 均衡优选的前两名），见 race.go
+	statusExtra func() string               // 体检报告（race.go），写在 status.txt 最前面
+	raceLat     func(string) (float64, int) // 节点在真实网页上的回应时间（race.go NodeLatency）
+	statusBody  string                      // 上次写的测速部分
 	statusAt    time.Time
 	lastSteer   time.Time
 	lastErr     string // 最近一次测速出的问题（写进 status.txt）
@@ -695,7 +696,13 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 			if e.Score(n) <= 0 {
 				speed = fmt.Sprintf("下载未测（按 %.0f Mbps 估）", e.guessMbps(v))
 			}
-			fmt.Fprintf(&b, "  %d. %-30s 延迟 %4.0f ms   %s   预计 %.1f 秒\r\n", i+1, n, e.latFor(v, n), speed, e.costFor(v, n, t))
+			lat := fmt.Sprintf("延迟约 %4.0f ms", e.latFor(v, n))
+			if e.raceLat != nil {
+				if _, cnt := e.raceLat(n); cnt >= raceTrustN {
+					lat = fmt.Sprintf("网页实测 %4.0f ms", e.latFor(v, n))
+				}
+			}
+			fmt.Fprintf(&b, "  %d. %-30s %s   %s   预计 %.1f 秒\r\n", i+1, n, lat, speed, e.costFor(v, n, t))
 		}
 	}
 	e.statusBody = b.String()

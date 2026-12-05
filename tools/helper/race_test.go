@@ -283,3 +283,26 @@ func TestRaceNoBackupStillRecords(t *testing.T) {
 		t.Fatalf("report should say backups are missing:\n%s", rep)
 	}
 }
+
+// 第 10 版：替补节点按「自己出发到回应」计时（不含等待叫替补的那段），失败按 5 秒算
+func TestRaceNodeLatency(t *testing.T) {
+	smart := startEntrance(t, "smart", "hang", 0)
+	b1 := startEntrance(t, "b1", "ok", 100*time.Millisecond)
+	b2 := startEntrance(t, "b2", "fail", 0)
+	r := startRacer(t, []string{"B1", "B2"}, smart, b1, b2)
+	if got, _ := browse(t, r, "x.example.com:443", fakeHello); got != "hello-from-b1" {
+		t.Fatalf("got %q", got)
+	}
+	waitRecs(r, 1)
+	ms1, n1 := r.NodeLatency("B1")
+	if n1 != 1 || ms1 < 90 || ms1 > 400 {
+		t.Fatalf("B1 = %.0f ms (%d), want about 100 ms without the hedge delay", ms1, n1)
+	}
+	// B2 只有在 B1 之后到时间才会叫；叫了就失败 → 5 秒；没叫就没有记录
+	if ms2, n2 := r.NodeLatency("B2"); n2 > 0 && ms2 != 5000 {
+		t.Fatalf("B2 = %.0f ms (%d)", ms2, n2)
+	}
+	if ms, n := r.NodeLatency(""); n != 0 || ms != 0 {
+		t.Fatal("Smart path must not be scored as a node")
+	}
+}

@@ -38,7 +38,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "9"
+const Version = "10"
 
 func main() {
 	var (
@@ -150,6 +150,7 @@ func runBackground(cfg Config, once bool) {
 		go h.Run(ctx)
 		rc := NewRacer(DefaultRaceConfig(), cfg.DataDir, logger.Printf, e.RaceBackups)
 		e.statusExtra = rc.Report
+		e.raceLat = rc.NodeLatency
 		go rc.Run(ctx)
 		go rc.WakeEntrances(ctx, func() *Ctl { return e.ctl })
 	}
@@ -176,7 +177,7 @@ func interactive(cfg Config, self string) {
 			return
 		}
 		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
-			"这一版修好了：以前要等你连续 5 分钟不用网才测速，一直没测成，网页竞速也就没有替补。现在只要你此刻没在下载就一个一个地测（你一用网就停），没测出来之前先按延迟挑替补。\n\n请确认覆写是 v18（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
+			"这一版：网页竞速的替补节点改按「它实际帮你打开网页有多快」来挑（以前看内核测的延迟，普遍偏大、不稳定，好节点可能被换掉）。测速成绩和网页体检都保留。\n\n请确认覆写是 v18（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
 		return
 	}
 	if instanceRunning() {

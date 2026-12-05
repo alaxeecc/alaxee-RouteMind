@@ -50,10 +50,38 @@ func allTierSlots() []string {
 
 // latFor：新连接延迟（毫秒）。优先用内核的测速结果，其次用助手自己量的。0 = 不知道。
 func (e *Engine) latFor(v *groupsView, n string) float64 {
+	// 第 10 版：当过替补的节点，用它在真实网页上的回应时间（最准）；
+	// 其他节点用内核延迟 × 换算比例（同一批节点「真实回应 ÷ 内核延迟」的中位数），两种数字才能放在一起比。
+	if e.raceLat != nil {
+		if ms, cnt := e.raceLat(n); cnt >= raceTrustN {
+			return ms
+		}
+	}
 	if d := v.delay[n]; d > 0 {
-		return float64(d)
+		return float64(d) * e.raceScale(v)
 	}
 	return e.latOf(n)
+}
+
+const raceTrustN = 5
+
+// raceScale：真实网页回应时间 ÷ 内核延迟 的中位数（至少 2 个节点两种数据都有才算，否则 1）。
+func (e *Engine) raceScale(v *groupsView) float64 {
+	if e.raceLat == nil {
+		return 1
+	}
+	var xs []float64
+	for _, n := range v.nodes {
+		if ms, cnt := e.raceLat(n); cnt >= raceTrustN && v.delay[n] > 0 {
+			xs = append(xs, ms/float64(v.delay[n]))
+		}
+	}
+	if len(xs) < 2 {
+		return 1
+	}
+	sort.Float64s(xs)
+	k := xs[len(xs)/2]
+	return math.Max(0.1, math.Min(1.5, k))
 }
 
 // cost：预计等多久（秒）。不知道或节点不可用时返回 +Inf。

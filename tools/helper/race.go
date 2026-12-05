@@ -28,6 +28,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -94,6 +95,7 @@ type Racer struct {
 
 	mu     sync.Mutex
 	ring   []float64 // 最近 Smart 一路的回应时间（毫秒），用来定叫替补的时机
+	nodes  map[string]*raceNode
 	sites  map[string]*raceSite
 	recs   []raceRec
 	dirty  bool
@@ -101,16 +103,20 @@ type Racer struct {
 }
 
 func NewRacer(cfg RaceConfig, dir string, logf func(string, ...any), backups func() []string) *Racer {
-	r := &Racer{cfg: cfg, dir: dir, logf: logf, now: time.Now, backups: backups, sites: map[string]*raceSite{}}
+	r := &Racer{cfg: cfg, dir: dir, logf: logf, now: time.Now, backups: backups, sites: map[string]*raceSite{}, nodes: map[string]*raceNode{}}
 	var st struct {
 		Sites map[string]*raceSite `json:"sites"`
 		Recs  []raceRec            `json:"recs"`
+		Nodes map[string]*raceNode `json:"nodes"`
 	}
 	if b, err := os.ReadFile(r.path()); err == nil && json.Unmarshal(b, &st) == nil {
 		if st.Sites != nil {
 			r.sites = st.Sites
 		}
 		r.recs = st.Recs
+		if st.Nodes != nil {
+			r.nodes = st.Nodes
+		}
 	}
 	return r
 }
@@ -124,7 +130,7 @@ func (r *Racer) save() {
 		return
 	}
 	r.prune()
-	b, _ := json.Marshal(map[string]any{"sites": r.sites, "recs": r.recs})
+	b, _ := json.Marshal(map[string]any{"sites": r.sites, "recs": r.recs, "nodes": r.nodes})
 	r.dirty = false
 	r.mu.Unlock()
 	if os.WriteFile(r.path()+".tmp", b, 0o644) == nil {
@@ -143,6 +149,11 @@ func (r *Racer) prune() {
 		i = len(r.recs) - 30000
 	}
 	r.recs = append([]raceRec(nil), r.recs[i:]...)
+	for k, n := range r.nodes { // 节点名常换（订阅刷新 IP）：一周没用过的忘掉
+		if r.now().Sub(n.Last) > 7*24*time.Hour {
+			delete(r.nodes, k)
+		}
+	}
 	if len(r.sites) > 3000 {
 		type kv struct {
 			k string
@@ -365,8 +376,16 @@ type raceResult struct {
 	i     int
 	pc    *pathConn
 	first []byte
-	ttfb  time.Duration
+	ttfb  time.Duration // 从这条网页连接开始算
+	own   time.Duration // 从这一路自己出发算（替补节点的真实回应时间）
 	err   error
+}
+
+// raceNode：某个替补节点在真实网页上的回应时间（毫秒，滑动平均；失败按 5 秒算）。
+type raceNode struct {
+	Ms   float64   `json:"ms"`
+	N    int       `json:"n"`
+	Last time.Time `json:"last"`
 }
 
 type racePath struct {
@@ -460,16 +479,18 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 	launch := func(i int) {
 		go func() {
 			res := raceResult{i: i}
+			t0 := time.Now()
+			send := func() { res.own = time.Since(t0); results <- res }
 			pc, err := dialPath(rctx, paths[i].port, target)
 			if err != nil {
 				res.err = err
-				results <- res
+				send()
 				return
 			}
 			res.pc = pc
 			if _, err := pc.Write(hello); err != nil {
 				res.err = err
-				results <- res
+				send()
 				return
 			}
 			_ = pc.SetReadDeadline(start.Add(r.cfg.Cap))
@@ -484,7 +505,7 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 				}
 				res.err = err
 			}
-			results <- res
+			send()
 		}()
 	}
 	next, pending := 1, 1
@@ -498,6 +519,17 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 	timer := time.NewTimer(hedge)
 	defer timer.Stop()
 	ttfb := make([]time.Duration, len(paths)) // 0 = 没回应 / 失败 / 没叫
+	// 每一路自己的结果（给替补节点打分用）：>0 = 从出发到回应多久；<0 = 失败或卡住；0 = 没叫 / 被取消（不算）
+	own := make([]time.Duration, len(paths))
+	outcome := func(res raceResult) {
+		switch {
+		case res.err == nil:
+			own[res.i] = res.own
+		case errors.Is(res.err, context.Canceled):
+		default:
+			own[res.i] = -1
+		}
+	}
 	var win *raceResult
 	for win == nil && pending > 0 {
 		select {
@@ -510,6 +542,7 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 			}
 		case res := <-results:
 			pending--
+			outcome(res)
 			if res.err == nil {
 				ttfb[res.i] = res.ttfb
 				res := res
@@ -531,6 +564,7 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 		r.logf("竞速调试：%s 叫替补等 %v，%d 路，赢家 %q %v", site, hedge, next, paths[win.i].key, win.ttfb)
 	}
 	finish := func() {
+		r.nodeOutcomes(paths, own)
 		if medium { // 体检报告只算普通网页（Smart 先走，才知道「只用 Smart」会怎样）
 			return
 		}
@@ -555,6 +589,7 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 	go func(pending int) {
 		for ; pending > 0; pending-- {
 			res := <-results
+			outcome(res)
 			if res.err == nil {
 				ttfb[res.i] = res.ttfb
 			}
@@ -737,4 +772,44 @@ func pct(a, n int) float64 {
 		return 0
 	}
 	return 100 * float64(a) / float64(n)
+}
+
+// nodeOutcomes：替补节点在真实网页上的表现（第 10 版）。内核每 15 分钟一起测全部节点的延迟，
+// 数字普遍偏大、也不稳定；这里记的是这个节点实际帮你打开网页时，从出发到网站第一次回应用了多久。
+func (r *Racer) nodeOutcomes(paths []racePath, own []time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, p := range paths {
+		if p.key == "" || own[i] == 0 {
+			continue
+		}
+		v := ms(own[i])
+		if own[i] < 0 {
+			v = 5000 // 失败或卡住
+		}
+		n := r.nodes[p.key]
+		if n == nil {
+			n = &raceNode{}
+			r.nodes[p.key] = n
+		}
+		if n.N == 0 {
+			n.Ms = v
+		} else {
+			n.Ms = 0.8*n.Ms + 0.2*v
+		}
+		n.N++
+		n.Last = r.now()
+		r.dirty = true
+	}
+}
+
+// NodeLatency：这个节点最近 6 小时在真实网页上的平均回应时间（毫秒）和次数；没有就返回 0, 0。
+func (r *Racer) NodeLatency(name string) (float64, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := r.nodes[name]
+	if n == nil || r.now().Sub(n.Last) > 6*time.Hour {
+		return 0, 0
+	}
+	return n.Ms, n.N
 }
