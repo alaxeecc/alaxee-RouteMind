@@ -1,4 +1,4 @@
-// RouteMind 优化覆写 v17 —— 网页竞速：每条网页连接先走 Smart，迟迟没回应就马上叫替补节点，谁先回应用谁
+// RouteMind 优化覆写 v18 —— v17 网页竞速 + 按本机两周实测给「电信优选」类节点降权（不是禁用）
 //
 // 前提：
 //   - 关掉 Clash Party「内核设置 → 使用自动 Smart 规则覆写」，覆写页只开本项。
@@ -9,7 +9,12 @@
 // 撤销：覆写页关掉本项的「全局启用」（并双击测速助手卸载）。
 //
 // 做了什么：
-//   1. 删掉 smart 分组上的 policy-priority，不偏袒任何节点；接管 Smart 学习设置。
+//   1. 删掉 smart 分组上原有的 policy-priority，接管 Smart 学习设置。
+//   1b. v18：Smart 分组只设一条降权 policy-priority = 「电信优选:0.6」（依据是数据，不是偏好）。
+//        本机「收集数据」两周 12 万条连接：同一网站、同一 3 小时内，名字含「电信优选」的节点
+//        首包等待中位数 1175 ms，按 IP 优选的节点 597 ms；988 组对比里后者 75% 更快，晚上 88%，每天都如此。
+//        这类节点却拿到了约 31% 的连接。0.6 只是把 Smart 给它们的分数打六折：
+//        别的节点都不行时照样会用，不会断网。名字里没有这几个字时这一条不起作用。
 //   2. 测速助手用的分组：
 //        RM-测速（隐藏）+ 测速入口 listener 127.0.0.1:47890：助手经过这里量每个节点的真实下载速度。
 //        测速第1名 / RM-第2名 / RM-第3名 → RM-下载池（轮流）→ 下载优选 = fallback [RM-下载池, SMART-NEXUS]：给 IDM。
@@ -38,7 +43,8 @@
 //          v14 YouTube 视频数据（只限 googlevideo.com）走测速前三（fallback），网页不动；
 //          v15 不再一个个网站手动加：测速助手自动发现大流量网站（规则集 rm-heavy）；
 //          v16 不再只看速度或只看延迟：按预计等多久选，新增「均衡」档（图片类网站）；
-//          v17 网页竞速：卡住不再干等，替补节点顶上。
+//          v17 网页竞速：卡住不再干等，替补节点顶上；
+//          v18 按本机收集数据：同网站同时段明显偏慢的「电信优选」类节点降权（六折，不禁用）。
 
 function main(config) {
   const log = (s) => console.log('[RM] ' + s)
@@ -77,7 +83,12 @@ function main(config) {
       cleared++
     }
   }
-  log('节点偏好：已全部取消（清除 ' + cleared + ' 处）')
+  log('原有节点偏好：已清除 ' + cleared + ' 处')
+  const DEMOTE = '电信优选:0.6'
+  for (const g of groups) {
+    if (isSmart(g)) g['policy-priority'] = DEMOTE
+  }
+  log('实测偏慢的一类节点降权：' + DEMOTE)
 
   config.profile = config.profile || {}
   if (!config.profile['smart-collector-size']) config.profile['smart-collector-size'] = 100
@@ -232,6 +243,6 @@ function main(config) {
   }
   if (slowed) log('订阅源测速间隔改为 900 秒：' + slowed + ' 个')
 
-  log('完成（v17）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
+  log('完成（v18）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
   return config
 }
