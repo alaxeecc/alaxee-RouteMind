@@ -89,7 +89,7 @@ func (e *Engine) cost(v *groupsView, n string, bytes float64) float64 {
 	if !v.alive[n] || e.isBanned(n) {
 		return math.Inf(1)
 	}
-	if ns := e.st.Nodes[n]; ns != nil && ns.CFBad {
+	if cfSuspect(e.st.Nodes[n]) {
 		return math.Inf(1) // 连不上 Cloudflare 上的网站：放进分档会让很多网站一直转圈
 	}
 	l, mbps := e.latFor(v, n), e.Score(n)
@@ -109,7 +109,7 @@ func (e *Engine) costFor(v *groupsView, n string, t Tier) float64 {
 	if !v.alive[n] || e.isBanned(n) {
 		return math.Inf(1)
 	}
-	if ns := e.st.Nodes[n]; ns != nil && (ns.CFBad || ns.Fails >= 2) {
+	if ns := e.st.Nodes[n]; cfSuspect(ns) || (ns != nil && ns.Fails >= 2) {
 		return math.Inf(1)
 	}
 	l := e.latFor(v, n)
@@ -294,7 +294,9 @@ func (e *Engine) cfProbe(ctx context.Context, name string) {
 	pu, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", e.cfg.ProbePort))
 	tr := &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true}
 	defer tr.CloseIdleConnections()
-	cl := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+	// 8 秒：关掉 1-RTT 后很多节点光建连就要 1～2 秒，Cloudflare 上的网站还要多绕一段，3 秒常常不够（会把好节点误判成连不上）；
+	// 真正连不上的是「一直不回应」，8 秒照样查得出来。
+	cl := &http.Client{Transport: tr, Timeout: 8 * time.Second}
 	ok := false
 	for k := 0; k < 2 && !ok && ctx.Err() == nil; k++ {
 		req, err := http.NewRequestWithContext(ctx, "GET", e.cfg.CFCheckURL, nil)
@@ -312,6 +314,11 @@ func (e *Engine) cfProbe(ctx context.Context, name string) {
 	if ctx.Err() != nil {
 		return
 	}
+	e.noteCF(name, ok)
+}
+
+// noteCF：记下一次 Cloudflare 检查结果；连续 2 次失败才标记成连不上。
+func (e *Engine) noteCF(name string, ok bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	ns := e.st.Nodes[name]
@@ -319,12 +326,106 @@ func (e *Engine) cfProbe(ctx context.Context, name string) {
 		ns = &NodeStat{}
 		e.st.Nodes[name] = ns
 	}
-	if ns.CFBad != !ok {
-		if ok {
-			e.logf("  %-28s 又能连上 Cloudflare 上的网站了", name)
+	ns.CFAt = e.now()
+	if ok {
+		ns.CFFails = 0
+	} else {
+		ns.CFFails++
+	}
+	bad := ns.CFFails >= 2 // 连续 2 次才算（偶尔一次超时不算）
+	if ns.CFBad != bad {
+		if bad {
+			e.logf("  %-28s 连续 2 次连不上 Cloudflare 上的网站 → 不放进均衡/大流量优选", name)
 		} else {
-			e.logf("  %-28s 连不上 Cloudflare 上的网站 → 不放进均衡/大流量优选", name)
+			e.logf("  %-28s 又能连上 Cloudflare 上的网站了", name)
 		}
 	}
-	ns.CFBad = !ok
+	ns.CFBad = bad
+}
+
+// cfRecheck：查一个节点；changed =「能不能用」有没有变（变了要重新挑），did = 有没有查。
+//  1. 只失败过 1 次的节点：复查，确认是真连不上还是偶尔超时；
+//  2. 已经放进均衡/大流量优选、但从没查过（或超过 12 小时没查）的节点：补查。
+//     以前只有测过下载的节点才查，没测过的节点反而「默认没问题」，不公平（第 11 版）。
+func (e *Engine) cfRecheck(ctx context.Context, v *groupsView) (changed, did bool) {
+	if e.cfg.CFCheckURL == "" {
+		return false, false
+	}
+	pick := e.cfRecheckPick(v)
+	if pick == "" || e.ctl.Select(GroupProbe, pick) != nil {
+		return false, false
+	}
+	was := false
+	if ns := e.st.Nodes[pick]; ns != nil {
+		was = ns.CFBad
+	}
+	e.cfProbe(ctx, pick)
+	e.mu.Lock()
+	now := e.st.Nodes[pick] != nil && e.st.Nodes[pick].CFBad
+	e.mu.Unlock()
+	return now != was, true
+}
+
+// cfSuspect：确认连不上，或者刚失败过 1 次、还没复查——这两种都先不放进分档
+// （放进去真连不上的话，那些网站会一直转圈）。复查很快：每分钟最多 3 个，下载快的先查。
+func cfSuspect(ns *NodeStat) bool { return ns != nil && (ns.CFBad || ns.CFFails >= 1) }
+
+func (e *Engine) cfRecheckPick(v *groupsView) string {
+	pick := ""
+	for _, n := range v.nodes {
+		if ns := e.st.Nodes[n]; ns != nil && ns.CFFails == 1 && v.alive[n] && (pick == "" || e.Score(n) > e.Score(pick)) {
+			pick = n
+		}
+	}
+	if pick == "" {
+		for _, slots := range e.st.Tiers {
+			for _, n := range slots {
+				if n == "" || !v.alive[n] {
+					continue
+				}
+				if ns := e.st.Nodes[n]; ns == nil || e.now().Sub(ns.CFAt) > 12*time.Hour {
+					pick = n
+					break
+				}
+			}
+			if pick != "" {
+				break
+			}
+		}
+	}
+	return pick
+}
+
+// excludedReasons：下载最快的几个节点为什么没进均衡优选（写进 status.txt，方便查原因）。
+func (e *Engine) excludedReasons(v *groupsView, rank []string, picked []string) string {
+	in := map[string]bool{}
+	for _, n := range picked {
+		in[n] = true
+	}
+	cf, ban, dead, nolat, slower := 0, 0, 0, 0, 0
+	for i, n := range rank {
+		if i >= 10 {
+			break
+		}
+		if in[n] {
+			continue
+		}
+		ns := e.st.Nodes[n]
+		switch {
+		case !v.alive[n]:
+			dead++
+		case e.isBanned(n):
+			ban++
+		case cfSuspect(ns):
+			cf++
+		case e.latFor(v, n) <= 0:
+			nolat++
+		default:
+			slower++
+		}
+	}
+	if cf+ban+dead+nolat+slower == 0 {
+		return ""
+	}
+	return fmt.Sprintf("下载前 10 名里没进均衡优选的：Cloudflare 网站连不上 %d 个、最近卡住暂停 %d 个、内核判定不可用 %d 个、不知道延迟 %d 个、预计时间不如入选的 %d 个", cf, ban, dead, nolat, slower)
 }

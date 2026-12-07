@@ -129,3 +129,53 @@ func TestLatUsesRealPageTimes(t *testing.T) {
 		t.Fatalf("near-slow = %v, want raw 980 without enough data", l)
 	}
 }
+
+// 第 11 版：Cloudflare 检查要连续 2 次失败才算连不上；放进分档但没查过的节点要补查；
+// status.txt 写出下载前 10 名为什么没进均衡优选。
+func TestCFNeedsTwoFailures(t *testing.T) {
+	e, v := tierEngine(t)
+	e.noteCF("mid-fast", false)
+	if e.st.Nodes["mid-fast"].CFBad {
+		t.Fatal("one failure should not mark bad")
+	}
+	if got := e.cfRecheckPick(v); got != "mid-fast" {
+		t.Fatalf("should recheck the node that failed once, got %q", got)
+	}
+	e.noteCF("mid-fast", false)
+	if !e.st.Nodes["mid-fast"].CFBad {
+		t.Fatal("two failures should mark bad")
+	}
+	e.noteCF("mid-fast", true)
+	if e.st.Nodes["mid-fast"].CFBad || e.st.Nodes["mid-fast"].CFFails != 0 {
+		t.Fatal("success should clear")
+	}
+	e.noteCF("near-slow", false)
+	e.noteCF("far-fast", false) // 两个都失败 1 次：先复查下载快的
+	if got := e.cfRecheckPick(v); got != "far-fast" {
+		t.Fatalf("faster suspect first, got %q", got)
+	}
+	if c := e.costFor(v, "near-slow", Tiers[0]); c < 1e9 {
+		t.Fatal("suspect must stay out of tiers until rechecked")
+	}
+	e.noteCF("near-slow", true)
+	e.noteCF("far-fast", true)
+	// 均衡优选里放了一个从没查过的节点 → 补查它
+	e.st.Tiers = map[string][]string{Tiers[0].Group: {"near-ok", ""}}
+	if got := e.cfRecheckPick(v); got != "near-ok" {
+		t.Fatalf("should check unchecked tier pick, got %q", got)
+	}
+	e.noteCF("near-ok", true)
+	if got := e.cfRecheckPick(v); got != "" {
+		t.Fatalf("nothing left to check, got %q", got)
+	}
+}
+
+func TestExcludedReasons(t *testing.T) {
+	e, v := tierEngine(t)
+	e.st.Nodes["far-fast"].CFBad = true
+	rank := []string{"dead", "far-fast", "mid-fast", "near-ok", "near-slow"}
+	s := e.excludedReasons(v, rank, []string{"near-ok", "near-slow"})
+	if !strings.Contains(s, "Cloudflare 网站连不上 1 个") || !strings.Contains(s, "内核判定不可用 1 个") || !strings.Contains(s, "预计时间不如入选的 1 个") {
+		t.Fatalf("got %q", s)
+	}
+}

@@ -116,7 +116,9 @@ type NodeStat struct {
 	LatMs      float64   `json:"lat_ms"`    // 实测延迟（毫秒，滑动平均）
 	LatFails   int       `json:"lat_fails"` // 连续几次量不出延迟
 	TTFBMs     float64   `json:"ttfb_ms"`   // 测速时的首字节时间（毫秒，滑动平均）；量不出延迟时拿它代替
-	CFBad      bool      `json:"cf_bad"`    // 上次检查连不上托管在 Cloudflare 上的网站
+	CFBad      bool      `json:"cf_bad"`    // 连续 2 次检查都连不上托管在 Cloudflare 上的网站（第 11 版起要 2 次）
+	CFFails    int       `json:"cf_fails"`  // 连续几次 Cloudflare 检查失败
+	CFAt       time.Time `json:"cf_at"`     // 上次做 Cloudflare 检查的时间
 }
 
 type State struct {
@@ -178,6 +180,11 @@ func (e *Engine) loadState() *State {
 		_ = json.Unmarshal(b, st)
 		if st.Nodes == nil {
 			st.Nodes = map[string]*NodeStat{}
+		}
+		for _, ns := range st.Nodes {
+			if ns != nil && ns.CFBad && ns.CFFails == 0 { // 第 10 版以前一次失败就标记（3 秒超时，常误判）：当作 1 次，再查一次确认
+				ns.CFBad, ns.CFFails = false, 1
+			}
 		}
 	}
 	return st
@@ -682,6 +689,11 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 			fmt.Fprintf(&b, "  %d. %-30s 延迟 %4.0f ms   下载 %6.1f Mbps\r\n", i+1, n, e.latOf(n), e.Score(n))
 		}
 	}
+	if mw := e.st.Tiers[Tiers[0].Group]; len(rank) > 0 {
+		if s := e.excludedReasons(v, rank, mw); s != "" {
+			b.WriteString("\r\n" + s + "\r\n")
+		}
+	}
 	for _, t := range Tiers {
 		want := e.st.Tiers[t.Group]
 		if len(want) == 0 || want[0] == "" {
@@ -825,6 +837,21 @@ func (e *Engine) Run(ctx context.Context) {
 			e.logf("%v", err)
 			backoff = 5 * time.Minute
 			continue
+		}
+		if v, err := e.view(); err == nil {
+			changed := false
+			for k := 0; k < 3 && ctx.Err() == nil; k++ { // 每分钟最多查 3 个节点（每个几 KB，不占带宽）
+				c, did := e.cfRecheck(ctx, v)
+				changed = changed || c
+				if !did {
+					break
+				}
+			}
+			if changed {
+				if v2, err := e.view(); err == nil {
+					_ = e.Steer(v2)
+				}
+			}
 		}
 		down, err := e.ctl.DownloadTotal()
 		if err != nil {
