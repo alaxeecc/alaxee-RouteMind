@@ -1,0 +1,94 @@
+"""Opt-in pseudonymous local summaries. Raw node names never enter SQL."""
+import hashlib
+import hmac
+import os
+import secrets
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+from routemind.probe.repeat import RepeatResult
+from routemind.store.migrations import migrate
+
+RETENTION_DAYS = 30
+TARGET_ID = 'gstatic-204-http-v1'
+METHOD_VERSION = 1
+
+
+class StoreError(Exception):
+    pass
+
+
+def default_path() -> Path:
+    if os.name != 'nt' or not os.environ.get('LOCALAPPDATA'):
+        raise StoreError('无法确定 Windows 本地应用数据目录。')
+    return Path(os.environ['LOCALAPPDATA']) / 'RouteMind' / 'observations.sqlite3'
+
+
+def save_run(path: Path, name: str, result: RepeatResult, *, now: int | None = None) -> None:
+    """Write one completed run atomically and prune summaries older than 30 days.
+
+    The database-specific key lives in this database: IDs are pseudonyms, not
+    anonymisation against an attacker who can read the database and guess names.
+    """
+    if not name:
+        raise StoreError('节点名不能为空。')
+    attempted = len(result.delays_ms) + result.failures
+    if not 1 <= attempted <= 10 or result.failures < 0:
+        raise StoreError('测量结果无效。')
+    if any(isinstance(value, bool) or not isinstance(value, int) or value < 0
+           for value in result.delays_ms):
+        raise StoreError('测量结果无效。')
+    timestamp = int(time.time()) if now is None else now
+    if not isinstance(timestamp, int) or isinstance(timestamp, bool) or timestamp < 0:
+        raise StoreError('时间戳无效。')
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path, timeout=5)) as conn:
+            # Verify identity before changing journal mode on a pre-existing database.
+            migrate(conn)
+            mode = conn.execute('PRAGMA journal_mode=WAL').fetchone()[0]
+            if str(mode).lower() != 'wal':
+                raise StoreError('无法启用 SQLite WAL 模式。')
+            with conn:
+                conn.execute('INSERT OR IGNORE INTO metadata(key, value) VALUES (?, ?)',
+                             ('node_id_key', secrets.token_bytes(32)))
+                row = conn.execute('SELECT value FROM metadata WHERE key = ?',
+                                   ('node_id_key',)).fetchone()
+                if row is None or not isinstance(row[0], bytes) or len(row[0]) != 32:
+                    raise StoreError('数据库节点标识密钥无效。')
+                node_id = hmac.new(row[0], name.encode('utf-8'), hashlib.sha256).hexdigest()
+                conn.execute('''INSERT INTO probe_runs
+                    (observed_at, node_id, target_id, method_version, attempted, successes,
+                     timeout_responses, median_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                    (timestamp, node_id, TARGET_ID, METHOD_VERSION, attempted,
+                     len(result.delays_ms), result.failures, result.median_ms))
+                conn.execute('DELETE FROM probe_runs WHERE observed_at < ?',
+                             (timestamp - RETENTION_DAYS * 86400,))
+    except (OSError, sqlite3.Error, RuntimeError, UnicodeError) as exc:
+        raise StoreError('本地样本保存失败，未输出数据库或节点详情。') from exc
+
+
+def recent_runs(path: Path, limit: int = 20) -> list[tuple[int, str, int, int, int, float | None]]:
+    """Read existing summaries without creating or migrating a database."""
+    from routemind.store.migrations import APPLICATION_ID, SCHEMA_VERSION
+
+    if not 1 <= limit <= 100:
+        raise StoreError('查询数量须在 1–100 之间。')
+    if not path.is_file():
+        raise StoreError('尚无本地样本数据库。')
+    try:
+        uri = path.resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+            version = conn.execute('PRAGMA user_version').fetchone()[0]
+            app_id = conn.execute('PRAGMA application_id').fetchone()[0]
+            if app_id != APPLICATION_ID or version != SCHEMA_VERSION:
+                raise StoreError('数据库不属于 RouteMind 或版本不受支持。')
+            rows = conn.execute('''SELECT observed_at, node_id, attempted, successes,
+                                          timeout_responses, median_ms
+                                   FROM probe_runs ORDER BY observed_at DESC, run_id DESC LIMIT ?''',
+                                (limit,)).fetchall()
+            return list(rows)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise StoreError('读取本地样本失败，未输出数据库详情。') from exc

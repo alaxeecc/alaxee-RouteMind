@@ -57,19 +57,6 @@ def test_proxy_response_requires_mapping():
         client.proxies()
 
 
-def test_migration_does_not_create_tables():
-    import sqlite3
-
-    from routemind.store.migrations import migrate
-
-    conn = sqlite3.connect(':memory:')
-    migrate(conn)
-    assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
-    conn.execute('PRAGMA user_version=1')
-    with pytest.raises(RuntimeError):
-        migrate(conn)
-
-
 def test_pipe_name_pattern():
     from routemind.adapter.pipe import PIPE_PATTERN
 
