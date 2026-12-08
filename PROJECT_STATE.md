@@ -6,7 +6,7 @@
 
 ## 已实现与用户环境验证
 
-- 当前版本支持手动单节点测量、同目标 A/B 对照、三个固定目标的交叉检查、可选本地伪名汇总及历史、一次性连接概况和环境检查。没有后台测速、自动调度、场景排名或代理组写入。
+- 当前版本支持手动单节点测量、同目标 A/B 对照、三个固定目标的交叉检查、可选本地伪名汇总、同目标两节点历史并列（不排名）、一次性连接概况和环境检查。没有后台测速、自动调度、场景排名或代理组写入。
 - 早期版本在用户 Windows 的真实内核上成功读取版本和 37 条代理条目；单次延迟 1506 ms；重复测量 3/3、中位数 1478 ms。另一次保存测量 3/3、中位数 1315 ms，`history` 和 `stats` 正确读取该批记录。
 - 以上不代表当前版本在用户环境全部验证：新流量预检、节点复核、其他目标、桌面交互、构建输出、故障处理及锁仍需集中实测；不能据此认定场景效果或长期排名。
 
@@ -27,3 +27,5 @@
 5. 保持其他 ALAXEE 仓库不变；对外发布或贡献前确认许可证。
 
 详细功能、隐私、当前局限与开发命令见 `docs/PHASE1-PLAN.md`。
+
+- GitHub Actions run [48179592637](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48179592637) at `c2809c7` passed Windows 3.12/3.13 tests and packaged startup; the same-target historical side-by-side uses independent saved batches, not paired experiments. The earlier temporary preview from `37ab307` does not contain this feature.
