@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from routemind.adapter.client import ApiError, MihomoClient
 from routemind.adapter.inventory import classify
 from routemind.adapter.pipe import PipeError
+from routemind.probe.compare import compare_nodes
 from routemind.probe.repeat import repeat_delay
 from routemind.store.local import StoreError, default_path, recent_runs, save_run, summarize_node
 
@@ -23,6 +24,12 @@ def main() -> int:
     delay = sub.add_parser('delay', help='手动发起一次节点延迟测试')
     delay.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
     delay.add_argument('--timeout', type=int, default=5000, help='超时毫秒，100–30000，默认 5000')
+    compare_parser = sub.add_parser('compare', help='手动比较两个候选节点，不保存、不切换')
+    compare_parser.add_argument('node_a', help='第一个节点名称')
+    compare_parser.add_argument('node_b', help='第二个节点名称')
+    compare_parser.add_argument('--rounds', type=int, default=2, help='每个节点次数，1–5，默认 2')
+    compare_parser.add_argument('--interval', type=float, default=5, help='测量间隔秒，5–60，默认 5')
+    compare_parser.add_argument('--timeout', type=int, default=5000, help='单次超时毫秒，默认 5000')
     sub.add_parser('history', help='读取本机最近的去标识化样本汇总')
     stats = sub.add_parser('stats', help='查看一个节点近期已保存的汇总')
     stats.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
@@ -66,6 +73,18 @@ def main() -> int:
                 median_text = f'{median_ms:g} ms' if median_ms is not None else '无'
                 print(f'{when}  节点ID前缀 {node_id[:12]}  {successes}/{attempted} 成功  '
                       f'HTTP 408/504: {timeouts}  中位数: {median_text}')
+        elif args.command == 'compare':
+            print('手动对照：最多 10 次，顺序请求，不切换线路，不保存；会产生少量代理流量。',
+                  flush=True)
+            comparison = compare_nodes(client, args.node_a, args.node_b, TARGET,
+                                       rounds=args.rounds, interval=args.interval,
+                                       timeout_ms=args.timeout)
+            for label, result in [('A', comparison.a), ('B', comparison.b)]:
+                median_text = (f'{result.median_ms:g} ms'
+                               if result.median_ms is not None else '无成功样本')
+                print(f'{label}: 成功 {len(result.delays_ms)}/{args.rounds}，'
+                      f'HTTP 408/504 {result.failures} 次，中位数 {median_text}')
+            print('只反映本次同目标的延迟；样本少、目标单一，不代表速度或长期排名。')
         elif args.command == 'stats':
             summary = summarize_node(default_path(), args.name, args.days)
             print('测试目标: gstatic generate_204；方法版本: 1')
