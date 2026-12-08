@@ -182,3 +182,89 @@ def test_native_tk_window_starts_and_closes_without_core(monkeypatch):
     monkeypatch.setattr(app, 'MihomoClient', lambda: core.append('unexpected connection'))
     assert app.launch() == 0
     assert core == []
+
+
+def test_windows_cli_sample_end_to_end_against_fake_pipe(monkeypatch, tmp_path, capsys):
+    import json
+    from urllib.parse import urlsplit
+
+    import pywintypes
+    import win32file
+    import win32pipe
+
+    from routemind import cli
+    from routemind.adapter import pipe
+    from routemind.store.local import summarize_node
+
+    path = rf'\\.\pipe\RouteMind-e2e-{uuid.uuid4().hex}'
+    requests = []
+    errors = []
+    handles = []
+    threads = []
+
+    def serve(handle):
+        try:
+            try:
+                win32pipe.ConnectNamedPipe(handle, None)
+            except pywintypes.error as exc:
+                if exc.winerror != 535:
+                    raise
+            _, raw = win32file.ReadFile(handle, 65536)
+            request = bytes(raw).decode('ascii')
+            line = request.split('\r\n', 1)[0]
+            requests.append(line)
+            method, target, version = line.split(' ')
+            assert method == 'GET' and version == 'HTTP/1.0'
+            endpoint = urlsplit(target).path
+            if endpoint == '/proxies':
+                payload = {'proxies': {'private-node': {'type': 'Vless'}}}
+            elif endpoint == '/connections':
+                payload = {'uploadTotal': 0, 'downloadTotal': 0, 'connections': [], 'memory': 0}
+            elif endpoint == '/proxies/private-node/delay':
+                assert 'timeout=5000' in target and 'gstatic.com' in target
+                payload = {'delay': 123}
+            else:
+                raise AssertionError('unexpected request')
+            body = json.dumps(payload).encode('utf-8')
+            response = b'HTTP/1.0 200 OK\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body
+            win32file.WriteFile(handle, response)
+            win32file.FlushFileBuffers(handle)
+        except Exception as exc:  # noqa: BLE001 - propagate thread failures after cleanup
+            errors.append(exc)
+        finally:
+            handle.Close()
+
+    try:
+        # Multiple instances are listening before the client starts, so there is
+        # no race between closing one instance and opening the next.
+        for _ in range(5):
+            handles.append(win32pipe.CreateNamedPipe(
+                path, win32pipe.PIPE_ACCESS_DUPLEX,
+                win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_READMODE_BYTE | win32pipe.PIPE_WAIT,
+                5, 65536, 65536, 0, None,
+            ))
+        for handle in handles:
+            thread = threading.Thread(target=serve, args=(handle,), daemon=True)
+            threads.append(thread)
+            thread.start()
+        monkeypatch.setattr(pipe, 'discover_pipe', lambda: path)
+        monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+        monkeypatch.setattr(sys, 'argv', ['routemind', 'sample', '--count', '1', '--save', 'private-node'])
+        assert cli.main() == 0
+        output = capsys.readouterr().out
+        assert '成功: 1 次' in output and '123 ms' in output and 'private-node' not in output
+        summary = summarize_node(tmp_path / 'RouteMind' / 'observations.sqlite3', 'private-node')
+        assert (summary.runs, summary.successes, summary.attempts, summary.latest_median_ms) == (1, 1, 1, 123)
+    finally:
+        for thread in threads:
+            thread.join(timeout=5)
+        # If the client aborted before reaching all instances, closing handles
+        # prevents orphan resources; no actual Clash Party pipe is involved.
+        for handle, thread in zip(handles, threads, strict=True):
+            if thread.is_alive():
+                handle.Close()
+    assert not any(thread.is_alive() for thread in threads)
+    assert not errors
+    assert [urlsplit(request.split(' ')[1]).path for request in requests] == [
+        '/proxies', '/connections', '/connections', '/proxies', '/proxies/private-node/delay',
+    ]
