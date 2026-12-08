@@ -7,6 +7,7 @@ from routemind.adapter.client import ApiError, MihomoClient
 from routemind.adapter.inventory import classify, require_candidate
 from routemind.adapter.overview import format_overview, get_overview
 from routemind.adapter.pipe import PipeError
+from routemind.probe.activity import ActivityError, ActivityGate
 from routemind.probe.compare import compare_nodes
 from routemind.probe.guard import ProbeGuardError, active_probe
 from routemind.probe.repeat import repeat_delay
@@ -94,12 +95,13 @@ def main() -> int:
                 print(f'{when}  目标 {target_name}  节点ID前缀 {node_id[:12]}  {successes}/{attempted} 成功  '
                       f'HTTP 408/504: {timeouts}  中位数: {median_text}')
         elif args.command == 'compare':
-            print(f'手动对照目标: {args.target}；最多 10 次，顺序请求，不切换、不保存；会产生少量代理流量。',
+            print(f'手动对照目标: {args.target}；每次测速前读取连接信息（仅使用流量汇总），最多 10 次，不切换、不保存。',
                   flush=True)
             with active_probe():
                 comparison = compare_nodes(client, args.node_a, args.node_b, TARGETS[args.target],
                                            rounds=args.rounds, interval=args.interval,
-                                           timeout_ms=args.timeout)
+                                           timeout_ms=args.timeout,
+                                           before_each=ActivityGate(client).check)
             for label, result in [('A', comparison.a), ('B', comparison.b)]:
                 median_text = (f'{result.median_ms:g} ms'
                                if result.median_ms is not None else '无成功样本')
@@ -128,19 +130,21 @@ def main() -> int:
             else:
                 print('没有符合条件的已保存测量。')
         elif args.command == 'delay':
-            print(f'测试目标: {args.target}（会产生少量代理流量）')
+            print(f'测试目标: {args.target}；测速前读取连接信息（仅使用流量汇总），会产生少量代理流量。')
             with active_probe():
                 require_candidate(client.proxies(), args.name)
+                ActivityGate(client).check()
                 delay_ms = client.delay(args.name, TARGETS[args.target], args.timeout)
             print(f'延迟: {delay_ms} ms')
         else:
             if args.save and args.timeout != 5000:
                 raise ValueError('保存测量时超时必须是 5000 毫秒；未发起测速。')
-            print(f'测试目标: {args.target}（会产生少量代理流量）', flush=True)
+            print(f'测试目标: {args.target}；测速前读取连接信息（仅使用流量汇总），会产生少量代理流量。', flush=True)
             with active_probe():
                 require_candidate(client.proxies(), args.name)
                 result = repeat_delay(client, args.name, TARGETS[args.target], count=args.count,
-                                      interval=args.interval, timeout_ms=args.timeout)
+                                      interval=args.interval, timeout_ms=args.timeout,
+                                      before_each=ActivityGate(client).check)
             print(f'完成: {len(result.delays_ms) + result.failures} 次，成功: '
                   f'{len(result.delays_ms)} 次，HTTP 408/504: {result.failures} 次')
             if args.save:
@@ -154,7 +158,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print('\n已取消；不保存结果。', file=sys.stderr)
         return 130
-    except (ApiError, PipeError, ProbeGuardError, StoreError, ValueError) as exc:
+    except (ActivityError, ApiError, PipeError, ProbeGuardError, StoreError, ValueError) as exc:
         print(f'失败: {exc}', file=sys.stderr)
         return 1
 

@@ -8,6 +8,7 @@ from routemind.adapter.client import ApiError, MihomoClient
 from routemind.adapter.overview import format_overview, get_overview
 from routemind.adapter.pipe import PipeError
 from routemind.desktop import tasks
+from routemind.probe.activity import ActivityError
 from routemind.probe.guard import ProbeGuardError, active_probe
 from routemind.probe.repeat import RepeatResult
 from routemind.store.local import StoreError, default_path, save_run, summarize_node
@@ -40,7 +41,7 @@ def launch() -> int:
         row=0, column=0, columnspan=2, sticky='w')
     ttk.Label(frame, text='所有测量均手动启动，不会切换代理组。保存必须另行点击。',
               wraplength=690).grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 6))
-    ttk.Label(frame, text='单节点 3 次；对照各 2 次；请求间隔 5 秒，会产生少量代理流量。',
+    ttk.Label(frame, text='单节点 3 次、对照各 2 次；测前在内存读取连接信息判断是否忙碌，会产生少量代理流量。',
               wraplength=690).grid(row=2, column=0, columnspan=2, sticky='w')
     a_var, b_var = tk.StringVar(), tk.StringVar()
     ttk.Label(frame, text='节点 A（单节点测量及历史使用）').grid(row=3, column=0, sticky='w', pady=(20, 4))
@@ -134,7 +135,7 @@ def launch() -> int:
                            else (kind, data))
             except tasks.Cancelled:
                 events.put(('cancelled', None))
-            except (ApiError, PipeError, ProbeGuardError, StoreError, ValueError) as exc:
+            except (ActivityError, ApiError, PipeError, ProbeGuardError, StoreError, ValueError) as exc:
                 events.put(('error', str(exc)))
             except Exception:  # noqa: BLE001 - keep UI responsive without leaking errors
                 events.put(('error', '操作失败，请确认 Clash Party 和本地数据状态。'))

@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 from routemind.adapter.client import MihomoClient
 from routemind.adapter.inventory import classify
+from routemind.probe.activity import ActivityGate
 from routemind.probe.compare import Comparison, compare_nodes
 from routemind.probe.repeat import RepeatResult, repeat_delay
 from routemind.probe.targets import DEFAULT_TARGET, TARGETS
@@ -31,7 +32,13 @@ def compare(client: MihomoClient, a: str, b: str, stop: threading.Event,
         raise Cancelled()
     if target not in TARGETS:
         raise ValueError('仅支持内置测试目标。')
-    result = compare_nodes(client, a, b, TARGETS[target], wait=lambda seconds: _wait(stop, seconds))
+    gate = ActivityGate(client, wait=lambda seconds: _wait(stop, seconds))
+    def before_each() -> None:
+        gate.check()
+        if stop.is_set():
+            raise Cancelled()
+    result = compare_nodes(client, a, b, TARGETS[target], wait=lambda seconds: _wait(stop, seconds),
+                           before_each=before_each)
     if stop.is_set():
         raise Cancelled()
     return result
@@ -47,7 +54,13 @@ def sample(client: MihomoClient, name: str, stop: threading.Event,
         raise ValueError('节点已不存在或不再属于可测候选，请重新读取。')
     if stop.is_set():
         raise Cancelled()
-    result = repeat_delay(client, name, TARGETS[target], wait=lambda seconds: _wait(stop, seconds))
+    gate = ActivityGate(client, wait=lambda seconds: _wait(stop, seconds))
+    def before_each() -> None:
+        gate.check()
+        if stop.is_set():
+            raise Cancelled()
+    result = repeat_delay(client, name, TARGETS[target], wait=lambda seconds: _wait(stop, seconds),
+                          before_each=before_each)
     if stop.is_set():
         raise Cancelled()
     return result

@@ -34,7 +34,7 @@ def test_single_sample_rejects_non_candidate_without_probing():
     client.delay.assert_not_called()
 
 
-def test_cancel_during_inflight_sample_discards_partial_result():
+def test_cancel_during_inflight_sample_discards_partial_result(monkeypatch):
     import threading
 
     import pytest
@@ -48,6 +48,7 @@ def test_cancel_during_inflight_sample_discards_partial_result():
         stop.set()
         return 12
     client.delay.side_effect = delayed
+    monkeypatch.setattr(tasks, 'ActivityGate', lambda *args, **kwargs: Mock(check=lambda: None))
     with pytest.raises(tasks.Cancelled):
         tasks.sample(client, 'node', stop)
     assert client.delay.call_count == 1

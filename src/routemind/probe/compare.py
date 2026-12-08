@@ -24,6 +24,7 @@ def compare_nodes(
     interval: float = 5,
     timeout_ms: int = 5000,
     wait: Callable[[float], None] = sleep,
+    before_each: Callable[[], None] | None = None,
 ) -> Comparison:
     """Measure two recognized nodes in AB, BA order with one request at a time.
 
@@ -51,6 +52,8 @@ def compare_nodes(
         for index in order:
             if count:
                 wait(interval)
+            if before_each is not None:
+                before_each()
             try:
                 delays[index].append(client.delay((name_a, name_b)[index], url, timeout_ms))
             except HTTPStatusError as exc:

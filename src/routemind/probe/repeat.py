@@ -29,6 +29,7 @@ def repeat_delay(
     interval: float = 5,
     timeout_ms: int = 5000,
     wait: Callable[[float], None] = sleep,
+    before_each: Callable[[], None] | None = None,
 ) -> RepeatResult:
     """Run at most ten measurements, sequentially, without background activity.
 
@@ -46,6 +47,8 @@ def repeat_delay(
     for index in range(count):
         if index:
             wait(interval)
+        if before_each is not None:
+            before_each()
         try:
             delays.append(client.delay(name, url, timeout_ms))
         except HTTPStatusError as exc:
