@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from routemind.probe.repeat import RepeatResult
+from routemind.probe.targets import DEFAULT_TARGET, TARGETS
 from routemind.store.migrations import migrate
 
 RETENTION_DAYS = 30
@@ -54,6 +55,8 @@ def save_run(path: Path, name: str, result: RepeatResult, *, now: int | None = N
     """
     if not name:
         raise StoreError('节点名不能为空。')
+    if result.target != TARGETS[DEFAULT_TARGET]:
+        raise StoreError('暂不支持保存此测试目标的结果。')
     attempted = len(result.delays_ms) + result.failures
     if not 1 <= attempted <= 10 or result.failures < 0:
         raise StoreError('测量结果无效。')

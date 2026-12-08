@@ -5,12 +5,14 @@ from statistics import median
 from time import sleep
 
 from routemind.adapter.client import HTTPStatusError, MihomoClient
+from routemind.probe.targets import DEFAULT_TARGET, TARGETS
 
 
 @dataclass(frozen=True)
 class RepeatResult:
     delays_ms: tuple[int, ...]
     failures: int
+    target: str = TARGETS[DEFAULT_TARGET]
 
     @property
     def median_ms(self) -> float | None:
@@ -49,4 +51,4 @@ def repeat_delay(
             if exc.status not in (408, 504):
                 raise
             failures += 1
-    return RepeatResult(tuple(delays), failures)
+    return RepeatResult(tuple(delays), failures, url)

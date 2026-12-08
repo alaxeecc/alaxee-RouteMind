@@ -154,3 +154,13 @@ def test_wal_switch_retries_busy_but_not_other_errors(monkeypatch):
     conn.execute.side_effect = other
     with pytest.raises(sqlite3.OperationalError):
         _enable_wal(conn)
+
+
+def test_reject_nondefault_target_before_creating_database(tmp_path):
+    from routemind.probe.targets import TARGETS
+
+    path = tmp_path / 'data.db'
+    result = RepeatResult((10,), 0, TARGETS['cloudflare-https'])
+    with pytest.raises(StoreError, match='暂不支持'):
+        save_run(path, 'node', result)
+    assert not path.exists()

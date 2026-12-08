@@ -9,9 +9,10 @@ from routemind.adapter.pipe import PipeError
 from routemind.probe.compare import compare_nodes
 from routemind.probe.guard import ProbeGuardError, active_probe
 from routemind.probe.repeat import repeat_delay
+from routemind.probe.targets import DEFAULT_TARGET, TARGETS
 from routemind.store.local import StoreError, default_path, recent_runs, save_run, summarize_node
 
-TARGET = 'http://www.gstatic.com/generate_204'
+TARGET = TARGETS[DEFAULT_TARGET]
 
 
 def main() -> int:
@@ -32,6 +33,8 @@ def main() -> int:
     compare_parser.add_argument('--rounds', type=int, default=2, help='每个节点次数，1–5，默认 2')
     compare_parser.add_argument('--interval', type=float, default=5, help='测量间隔秒，5–60，默认 5')
     compare_parser.add_argument('--timeout', type=int, default=5000, help='单次超时毫秒，默认 5000')
+    compare_parser.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET,
+                                help='固定测试目标，默认 gstatic-http')
     sub.add_parser('history', help='读取本机最近的去标识化样本汇总')
     stats = sub.add_parser('stats', help='查看一个节点近期已保存的汇总')
     stats.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
@@ -83,10 +86,10 @@ def main() -> int:
                 print(f'{when}  节点ID前缀 {node_id[:12]}  {successes}/{attempted} 成功  '
                       f'HTTP 408/504: {timeouts}  中位数: {median_text}')
         elif args.command == 'compare':
-            print('手动对照：最多 10 次，顺序请求，不切换线路，不保存；会产生少量代理流量。',
+            print(f'手动对照目标: {args.target}；最多 10 次，顺序请求，不切换、不保存；会产生少量代理流量。',
                   flush=True)
             with active_probe():
-                comparison = compare_nodes(client, args.node_a, args.node_b, TARGET,
+                comparison = compare_nodes(client, args.node_a, args.node_b, TARGETS[args.target],
                                            rounds=args.rounds, interval=args.interval,
                                            timeout_ms=args.timeout)
             for label, result in [('A', comparison.a), ('B', comparison.b)]:

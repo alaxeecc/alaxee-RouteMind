@@ -5,6 +5,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from routemind.adapter import pipe
+from routemind.probe.targets import TARGETS
 
 Transport = Callable[[str, float], tuple[int, bytes]]
 
@@ -47,9 +48,9 @@ class MihomoClient:
     def delay(self, name: str, url: str, timeout_ms: int = 5000) -> int:
         if not name or not 100 <= timeout_ms <= 30000:
             raise ValueError("节点名不能为空，超时须在 100–30000 毫秒之间。")
-        # Only fixed, user-visible targets are supported in this first milestone.
-        if url != 'http://www.gstatic.com/generate_204':
-            raise ValueError("当前版本仅支持默认测试地址。")
+        # Arbitrary target URLs are intentionally unsupported.
+        if url not in TARGETS.values():
+            raise ValueError("仅支持内置的固定测试地址。")
         query = urlencode({'timeout': timeout_ms, 'url': url})
         result = self._get(f'/proxies/{quote(name, safe="")}/delay?{query}', timeout_ms / 1000 + 5)
         delay = result.get('delay')

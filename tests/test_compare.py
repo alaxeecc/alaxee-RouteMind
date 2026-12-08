@@ -70,3 +70,21 @@ def test_cli_compare_does_not_print_node_names(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert 'A: 成功 2/2' in output and 'B: 成功 1/2' in output
     assert 'secret-a' not in output and 'secret-b' not in output
+
+
+def test_cli_compare_uses_selected_target(monkeypatch, capsys):
+    import sys
+    from contextlib import nullcontext
+
+    from routemind import cli
+    from routemind.probe.compare import Comparison
+    from routemind.probe.repeat import RepeatResult
+    from routemind.probe.targets import TARGETS
+
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'compare', '--target', 'cloudflare-https', 'A', 'B'])
+    monkeypatch.setattr(cli, 'active_probe', nullcontext)
+    compare_mock = Mock(return_value=Comparison(RepeatResult((1, 2), 0), RepeatResult((3, 4), 0)))
+    monkeypatch.setattr(cli, 'compare_nodes', compare_mock)
+    assert cli.main() == 0
+    assert compare_mock.call_args.args[3] == TARGETS['cloudflare-https']
+    assert 'cloudflare-https' in capsys.readouterr().out

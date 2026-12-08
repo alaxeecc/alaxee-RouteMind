@@ -27,8 +27,8 @@ def launch() -> int:
         raise GuiError('无法打开桌面界面，请确认图形桌面可用。') from exc
 
     root.title('RouteMind · 手动测量预览')
-    root.geometry('760x600')
-    root.minsize(660, 550)
+    root.geometry('760x660')
+    root.minsize(660, 610)
     root.columnconfigure(0, weight=1)
     root.rowconfigure(0, weight=1)
     frame = ttk.Frame(root, padding=24)
@@ -48,6 +48,17 @@ def launch() -> int:
     select_b = ttk.Combobox(frame, textvariable=b_var, state='disabled')
     select_a.grid(row=4, column=0, sticky='ew', padx=(0, 8))
     select_b.grid(row=4, column=1, sticky='ew', padx=(8, 0))
+    target_map = {
+        'Google 204（HTTP）': 'gstatic-http',
+        'Google 204（HTTPS）': 'gstatic-https',
+        'Cloudflare 204（HTTPS）': 'cloudflare-https',
+    }
+    target_var = tk.StringVar(value='Google 204（HTTP）')
+    ttk.Label(frame, text='对照目标（单节点测量始终使用 Google HTTP）').grid(
+        row=5, column=0, sticky='w', pady=(12, 4))
+    target_selector = ttk.Combobox(frame, textvariable=target_var, values=list(target_map),
+                                   state='readonly')
+    target_selector.grid(row=5, column=1, sticky='ew', padx=(8, 0), pady=(12, 4))
     status = tk.StringVar(value='请先读取候选节点。')
     result = tk.StringVar(value='这里会显示测量或历史统计。')
     events: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -58,7 +69,7 @@ def launch() -> int:
     active_kind = ''
 
     actions = ttk.Frame(frame)
-    actions.grid(row=5, column=0, columnspan=2, sticky='w', pady=(18, 4))
+    actions.grid(row=6, column=0, columnspan=2, sticky='w', pady=(18, 4))
     load_button = ttk.Button(actions, text='读取节点')
     sample_button = ttk.Button(actions, text='测量节点 A', state='disabled')
     compare_button = ttk.Button(actions, text='对照 A 和 B', state='disabled')
@@ -70,13 +81,13 @@ def launch() -> int:
     cancel_button = ttk.Button(actions, text='取消测量', state='disabled')
     cancel_button.grid(row=1, column=2, sticky='w')
     ttk.Label(frame, textvariable=status, wraplength=690).grid(
-        row=6, column=0, columnspan=2, sticky='w', pady=(12, 12))
-    ttk.Separator(frame).grid(row=7, column=0, columnspan=2, sticky='ew')
+        row=7, column=0, columnspan=2, sticky='w', pady=(12, 12))
+    ttk.Separator(frame).grid(row=8, column=0, columnspan=2, sticky='ew')
     ttk.Label(frame, textvariable=result, wraplength=690, justify='left').grid(
-        row=8, column=0, columnspan=2, sticky='nw', pady=(16, 0))
+        row=9, column=0, columnspan=2, sticky='nw', pady=(16, 0))
     ttk.Label(frame, text='保存时清理超过 30 天的记录；伪名数据库仍需保密。',
-              wraplength=690).grid(row=9, column=0, columnspan=2, sticky='sw', pady=(24, 0))
-    frame.rowconfigure(9, weight=1)
+              wraplength=690).grid(row=10, column=0, columnspan=2, sticky='sw', pady=(24, 0))
+    frame.rowconfigure(10, weight=1)
 
     def set_busy(value: bool) -> None:
         nonlocal busy
@@ -91,6 +102,7 @@ def launch() -> int:
         state = 'readonly' if not value and candidates else 'disabled'
         select_a.configure(state=state)
         select_b.configure(state=state)
+        target_selector.configure(state='disabled' if value else 'readonly')
 
     def start(kind: str, operation: Callable[[], Any]) -> None:
         nonlocal active_kind, pending
@@ -139,7 +151,11 @@ def launch() -> int:
         if a not in candidates or b not in candidates or a == b:
             status.set('请选择两个不同的候选节点。')
             return
-        start('compare', lambda: tasks.compare(MihomoClient(), a, b, stop))
+        label = target_var.get()
+        if label not in target_map:
+            status.set('请选择内置测试目标。')
+            return
+        start('compare', lambda: (label, tasks.compare(MihomoClient(), a, b, stop, target_map[label])))
 
     def history() -> None:
         name = a_var.get()
@@ -180,7 +196,7 @@ def launch() -> int:
                     result.set(tasks.format_sample(data[1]))
                     status.set('测量完成。可选择保存本次节点 A 的汇总。')
                 elif kind == 'compare':
-                    result.set(tasks.format_comparison(data))
+                    result.set(f'对照目标：{data[0]}\n' + tasks.format_comparison(data[1]))
                     status.set('对照完成；结果仅保留在本窗口。')
                 elif kind == 'history':
                     result.set(tasks.format_summary(data))
@@ -210,6 +226,7 @@ def launch() -> int:
 
     select_a.bind('<<ComboboxSelected>>', selection_changed)
     select_b.bind('<<ComboboxSelected>>', selection_changed)
+    target_selector.bind('<<ComboboxSelected>>', selection_changed)
     load_button.configure(command=load)
     sample_button.configure(command=sample)
     compare_button.configure(command=compare)

@@ -6,9 +6,10 @@ from routemind.adapter.client import MihomoClient
 from routemind.adapter.inventory import classify
 from routemind.probe.compare import Comparison, compare_nodes
 from routemind.probe.repeat import RepeatResult, repeat_delay
+from routemind.probe.targets import DEFAULT_TARGET, TARGETS
 from routemind.store.local import NodeSummary
 
-TARGET = 'http://www.gstatic.com/generate_204'
+TARGET = TARGETS[DEFAULT_TARGET]
 
 
 class Cancelled(Exception):
@@ -24,10 +25,13 @@ def _wait(stop: threading.Event, seconds: float) -> None:
         raise Cancelled()
 
 
-def compare(client: MihomoClient, a: str, b: str, stop: threading.Event) -> Comparison:
+def compare(client: MihomoClient, a: str, b: str, stop: threading.Event,
+            target: str = DEFAULT_TARGET) -> Comparison:
     if stop.is_set():
         raise Cancelled()
-    result = compare_nodes(client, a, b, TARGET, wait=lambda seconds: _wait(stop, seconds))
+    if target not in TARGETS:
+        raise ValueError('仅支持内置测试目标。')
+    result = compare_nodes(client, a, b, TARGETS[target], wait=lambda seconds: _wait(stop, seconds))
     if stop.is_set():
         raise Cancelled()
     return result

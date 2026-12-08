@@ -64,3 +64,18 @@ def test_pipe_name_pattern():
     assert PIPE_PATTERN.fullmatch(r'MihomoParty\mihomo-admin-user-name-345')
     assert not PIPE_PATTERN.fullmatch(r'MihomoParty\mihomo-other-Console-1234')
     assert not PIPE_PATTERN.fullmatch(r'MihomoParty\mihomo-user-Console-notpid')
+
+
+def test_only_fixed_targets_are_allowed():
+    from routemind.probe.targets import TARGETS
+
+    calls = []
+    client = MihomoClient(lambda path, timeout: (calls.append(path) or (200, b'{"delay": 42}')))
+    for target in TARGETS.values():
+        assert client.delay('node', target) == 42
+    assert len(calls) == 3
+    for bad in ['http://127.0.0.1:47890', 'https://www.gstatic.com/generate_204?x=1',
+                'http://www.gstatic.com.evil.invalid/generate_204']:
+        with pytest.raises(ValueError):
+            client.delay('node', bad)
+    assert len(calls) == 3

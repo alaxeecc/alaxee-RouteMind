@@ -76,3 +76,16 @@ def test_history_summary_discloses_sample_size_and_limitations():
     text = format_summary(NodeSummary(7, 1, 3, 2, 1, 1000, 15))
     assert '2/3' in text and '15 毫秒' in text and '不代表长期表现' in text
     assert '没有已保存' in format_summary(NodeSummary(7, 0, 0, 0, 0, None, None))
+
+
+def test_gui_compare_rejects_unknown_target_without_request():
+    import threading
+
+    import pytest
+
+    from routemind.desktop import tasks
+
+    client = Mock()
+    with pytest.raises(ValueError):
+        tasks.compare(client, 'a', 'b', threading.Event(), 'http://127.0.0.1')
+    client.proxies.assert_not_called()
