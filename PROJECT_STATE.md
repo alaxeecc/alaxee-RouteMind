@@ -2,7 +2,7 @@
 
 - Project: ALAXEE RouteMind
 - Updated: 2026-12-08
-- Stage: Proposal / planning — key design decisions recorded (ADR-001, ADR-002)
+- Stage: Phase 1 initial implementation (unvalidated on Windows)
 - Current goal: Complete the read-only Phase 0 environment diagnosis, then start Phase 1 (read-only adapter + L1 probes).
 - Current baseline target: Windows 11 + Clash Party 2.0.5 + Mihomo-compatible core.
 - Implementation stack: Python 3.12+ (`uv`), Windows local app; API transport under evaluation (ADR-002).
@@ -21,10 +21,12 @@
 
 - Phase 0: Windows named pipe GET /version and /proxies succeeded; one Vless delay probe succeeded. TCP controller setting did not persist; transport decision needs reassessment.
 
+- Phase 1 initial GET-only named-pipe client, manual L1 CLI, and SQLite migration skeleton implemented; Windows integration validation and uv lock pending. See `docs/PHASE1-PLAN.md`.
+
 ## Next
 
-1. Run the read-only environment diagnosis on the target machine using `docs/ENV_DIAGNOSIS_CHECKLIST.md`; record the report and fill in the ADR-001 §5 assumption verifications.
-2. Based on the diagnosis, write the Phase 1 implementation plan (scope-clear work unit) and scaffold the repository per ADR-002.
+1. Generate and commit uv.lock using Python 3.12/3.13; validate the Python pipe client on Windows against the target core.
+2. Evaluate pipe identity and security boundaries; continue remaining Phase 0 assumptions before any write-capable functionality.
 3. Decide the license before any external exposure or contribution.
 
 ## Safety constraints

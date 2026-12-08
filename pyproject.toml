@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "alaxee-routemind"
+version = "0.1.0"
+description = "Read-only Mihomo diagnostics and measurements"
+requires-python = ">=3.12,<3.14"
+dependencies = ["pywin32>=306; sys_platform == 'win32'"]
+
+[project.scripts]
+routemind = "routemind.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "ruff>=0.8", "mypy>=1.13"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = true
+ignore_missing_imports = true
