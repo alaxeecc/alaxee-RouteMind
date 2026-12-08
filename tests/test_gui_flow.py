@@ -55,6 +55,8 @@ class FakeRoot:
     def __init__(self, scenario):
         self.scheduled = []
         self.scenario = scenario
+        self.protocols = {}
+        self.destroyed = False
 
     def title(self, *args):
         pass
@@ -76,6 +78,12 @@ class FakeRoot:
 
     def tick(self):
         self.scheduled.pop(0)()
+
+    def protocol(self, name, callback):
+        self.protocols[name] = callback
+
+    def destroy(self):
+        self.destroyed = True
 
     def mainloop(self):
         self.scenario(self)
@@ -334,6 +342,103 @@ def test_gui_target_history_is_user_triggered_and_does_not_probe(monkeypatch):
         measured.assert_not_called()
         text = '\n'.join(w.config['textvariable'].get() for w in buttons['text_labels'])
         assert 'Google HTTP' in text and '未发起测速' in text
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+def test_gui_close_warns_about_unsaved_result(monkeypatch):
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a'])
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((10,), 0))
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        root.protocols['WM_DELETE_WINDOW']()
+        assert not root.destroyed
+        assert buttons['保存本次 A 的结果'].config['state'] == 'normal'
+        buttons['confirm'] = True
+        root.protocols['WM_DELETE_WINDOW']()
+        assert root.destroyed
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+def test_gui_close_during_measurement_requests_cancel_and_waits(monkeypatch):
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a'])
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((10,), 0))
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        root.protocols['WM_DELETE_WINDOW']()
+        assert not root.destroyed
+        assert buttons['取消测量'].config['state'] == 'disabled'
+        root.tick()
+        assert buttons['保存本次 A 的结果'].config['state'] == 'disabled'
+        root.protocols['WM_DELETE_WINDOW']()
+        assert root.destroyed
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+def test_gui_close_during_save_waits_and_does_not_discard(monkeypatch):
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a'])
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((10,), 0))
+    monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
+    save = Mock()
+    monkeypatch.setattr(app, 'save_run', save)
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        buttons['保存本次 A 的结果'].invoke()
+        root.protocols['WM_DELETE_WINDOW']()
+        assert not root.destroyed
+        assert '操作尚未完成' in buttons['text_labels'][0].config['textvariable'].get()
+        root.tick()
+        save.assert_called_once()
+        root.protocols['WM_DELETE_WINDOW']()
+        assert root.destroyed
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+def test_gui_close_after_declining_can_still_save(monkeypatch):
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a'])
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((10,), 0))
+    monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
+    saved = Mock()
+    monkeypatch.setattr(app, 'save_run', saved)
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        root.protocols['WM_DELETE_WINDOW']()
+        buttons['保存本次 A 的结果'].invoke()
+        root.tick()
+        saved.assert_called_once_with('local-db', 'a', RepeatResult((10,), 0))
+        root.protocols['WM_DELETE_WINDOW']()
+        assert root.destroyed
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+def test_gui_close_when_idle_without_pending_needs_no_confirmation(monkeypatch):
+    def scenario(root, buttons):
+        root.protocols['WM_DELETE_WINDOW']()
+        assert root.destroyed
 
     prepare(monkeypatch, scenario)
     assert app.launch() == 0

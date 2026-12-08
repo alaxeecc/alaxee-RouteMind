@@ -249,6 +249,19 @@ def launch() -> int:
             cancel_button.configure(state='disabled')
             status.set('已请求取消：正在等待当前请求结束，不会再开始下一次。')
 
+    def close_window() -> None:
+        if busy:
+            if active_kind in ('sample', 'compare', 'matrix'):
+                cancel()
+                status.set('已请求取消，请等待当前请求结束后再关闭窗口。')
+            else:
+                status.set('操作尚未完成，请稍候再关闭窗口。')
+            return
+        if pending is not None and not messagebox.askyesno(
+                '关闭窗口', '本次测量尚未保存，关闭后结果将丢失。确定关闭吗？', parent=root):
+            return
+        root.destroy()
+
     def poll() -> None:
         nonlocal candidates, pending
         try:
@@ -326,6 +339,7 @@ def launch() -> int:
     target_history_button.configure(command=target_history)
     save_button.configure(command=save)
     cancel_button.configure(command=cancel)
+    root.protocol('WM_DELETE_WINDOW', close_window)
     root.after(100, poll)
     root.mainloop()
     return 0
