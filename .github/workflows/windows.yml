@@ -33,7 +33,14 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked --python "${{ matrix.python }}"
       - name: Tests
-        run: uv run --locked pytest -q
+        shell: pwsh
+        run: |
+          uv run --locked pytest -q --junitxml=pytest-results.xml
+          $testExit = $LASTEXITCODE
+          if ($testExit -ne 0) {
+            python scripts/ci_failure_summary.py pytest-results.xml
+            exit $testExit
+          }
       - name: Lint
         run: uv run --locked ruff check src tests
       - name: Type check

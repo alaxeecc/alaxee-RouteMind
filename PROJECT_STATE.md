@@ -30,3 +30,5 @@
 
 - GitHub Actions run [48179592637](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48179592637) at `c2809c7` passed Windows 3.12/3.13 tests and packaged startup; the same-target historical side-by-side uses independent saved batches, not paired experiments. The earlier temporary preview from `37ab307` does not contain this feature.
 - Windows CI run [48180723134](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48180723134) at `347154b` passed after result wording changes; actual environment still needs validation.
+
+- CI run [48180961409](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48180961409) at `2601ac1` failed in the Windows Python 3.13 test step; the failure detail could not be retrieved in this environment, so its cause is unknown. The subsequent run [48182023234](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48182023234) at `5651a39` passed both versions, including high-scaling scroll checks. A later success does not explain the earlier failure; CI now emits bounded failed-test annotations for diagnosis if it recurs.
