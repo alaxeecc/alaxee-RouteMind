@@ -54,7 +54,7 @@
 - 用户尝试在本地配置模式下保存 `127.0.0.1:9090`,确认按钮无反应且切页后为空;重启应用仍如此。9090 无监听,连接 `/version` 失败。原因尚未确定,不再要求修改设置。
 - 通过动态发现的 Clash Party 命名管道,`GET /version` 返回 200,版本 `alpha-smart-6a80483`。
 - `GET /proxies` 返回 200:37 个条目,其中 26 个含 `all` 字段的组(Fallback 3、LoadBalance 1、Selector 21、Smart 1)。该统计口径不等同 UI 显示的 13 组。
-- 端口 `17891` 检查未发现 TCP 监听;不能保证未来端口可绑定。用户提供的自定义脚本声明了独立测速组与 `127.0.0.1:47890` 监听器,用户实测 `RM-测速` 和 `下载优选` 均存在且类型为 Selector,`127.0.0.1:47890` 有 TCP 监听。尚未验证监听进程归属、实际流量路径、写入副作用及是否由其他工具使用;不保存脚本中的节点凭据。
+- 端口 `17891` 检查未发现 TCP 监听;不能保证未来端口可绑定。用户提供的自定义脚本声明了独立测速组与 `127.0.0.1:47890` 监听器,用户实测 `RM-测速` 和 `下载优选` 均存在且类型为 Selector,`127.0.0.1:47890` 有 TCP 监听。用户进一步确认监听进程名为 `mihomo-smart`。尚未验证实际流量路径、写入副作用及是否由其他工具使用;不保存脚本中的节点凭据。
 - Smart 权重候选路径 `/smart/weights`、`/smart`、`/providers/smart` 均返回 404;不代表不存在其他接口。
 - `/configs` 返回 200,包含 mixed-port、mode、ipv6、sniffing、lgbm-auto-update、smart-collector-size 等字段;只记录字段名。
 - `/connections` 返回 200,顶层字段 `downloadTotal`, `uploadTotal`, `connections`, `memory`;20 条当前连接。条目字段包括 `id`, `metadata`, `upload`, `download`, `start`, `chains`, `providerChains`, `rule`, `rulePayload`, `maxUploadRate`, `maxDownloadRate`。metadata 包含 IP、端口、host、进程路径、用户名、Smart 目标等敏感字段,只采集字段名,未保存值。
