@@ -116,6 +116,15 @@ def recent_runs(path: Path, limit: int = 20) -> list[tuple[int, str, int, int, i
 
 
 @dataclass(frozen=True)
+class RunSummary:
+    observed_at: int
+    attempts: int
+    successes: int
+    timeout_responses: int
+    median_ms: float | None
+
+
+@dataclass(frozen=True)
 class NodeSummary:
     days: int
     runs: int
@@ -124,6 +133,7 @@ class NodeSummary:
     timeout_responses: int
     latest_at: int | None
     latest_median_ms: float | None
+    recent: tuple[RunSummary, ...] = ()
 
 
 def summarize_node(path: Path, name: str, days: int = 7, *, now: int | None = None) -> NodeSummary:
@@ -161,6 +171,15 @@ def summarize_node(path: Path, name: str, days: int = 7, *, now: int | None = No
                           AND observed_at >= ? AND observed_at <= ?
                 )
             ''', (node_id, TARGET_ID, METHOD_VERSION, timestamp - days * 86400, timestamp)).fetchone()
-            return NodeSummary(days, *row)
+            # Read the aggregate and displayed groups from one SQLite snapshot.
+            recent_rows = conn.execute('''
+                SELECT observed_at, attempted, successes, timeout_responses, median_ms
+                FROM probe_runs
+                WHERE node_id = ? AND target_id = ? AND method_version = ?
+                      AND observed_at >= ? AND observed_at <= ?
+                ORDER BY observed_at DESC, run_id DESC LIMIT 3
+            ''', (node_id, TARGET_ID, METHOD_VERSION, timestamp - days * 86400, timestamp)).fetchall()
+            return NodeSummary(days, row[0], row[1], row[2], row[3], row[4], row[5],
+                               tuple(RunSummary(*r) for r in recent_rows))
     except (OSError, sqlite3.Error, UnicodeError, ValueError) as exc:
         raise StoreError('读取本地统计失败，未输出数据库或节点详情。') from exc

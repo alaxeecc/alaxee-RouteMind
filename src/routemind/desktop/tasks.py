@@ -72,11 +72,12 @@ def format_comparison(comparison: Comparison) -> str:
 def format_summary(summary: NodeSummary) -> str:
     if not summary.attempts:
         return f'过去 {summary.days} 天没有已保存的测量。'
-    median = (f'{summary.latest_median_ms:g} 毫秒'
-              if summary.latest_median_ms is not None else '无成功样本')
-    when = (datetime.fromtimestamp(summary.latest_at, UTC).isoformat(timespec='seconds')
-            if summary.latest_at is not None else '未知')
-    return (f'过去 {summary.days} 天：{summary.runs} 组，成功 '
-            f'{summary.successes}/{summary.attempts}，HTTP 408/504 {summary.timeout_responses} 次\n'
-            f'最近一组：{when}；中位数 {median}\n'
-            '仅统计已保存的完成测量，不代表长期表现。')
+    lines = [(f'过去 {summary.days} 天：{summary.runs} 组，成功 '
+              f'{summary.successes}/{summary.attempts}，HTTP 408/504 {summary.timeout_responses} 次'),
+             '最近完成的测量组（UTC）：']
+    for run in summary.recent:
+        when = datetime.fromtimestamp(run.observed_at, UTC).strftime('%Y-%m-%d %H:%M')
+        median = f'{run.median_ms:g} 毫秒' if run.median_ms is not None else '无成功样本'
+        lines.append(f'{when}  成功 {run.successes}/{run.attempts}  中位数 {median}')
+    lines.append('每组为一次手动测量；仅含已保存的结果，不代表长期表现。')
+    return '\n'.join(lines)

@@ -71,9 +71,9 @@ def test_cancelled_compare_has_no_result(monkeypatch):
 
 def test_history_summary_discloses_sample_size_and_limitations():
     from routemind.desktop.tasks import format_summary
-    from routemind.store.local import NodeSummary
+    from routemind.store.local import NodeSummary, RunSummary
 
-    text = format_summary(NodeSummary(7, 1, 3, 2, 1, 1000, 15))
+    text = format_summary(NodeSummary(7, 1, 3, 2, 1, 1000, 15, (RunSummary(1000, 3, 2, 1, 15),)))
     assert '2/3' in text and '15 毫秒' in text and '不代表长期表现' in text
     assert '没有已保存' in format_summary(NodeSummary(7, 0, 0, 0, 0, None, None))
 

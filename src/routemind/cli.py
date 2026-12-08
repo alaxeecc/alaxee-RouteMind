@@ -111,6 +111,11 @@ def main() -> int:
                 when = (datetime.fromtimestamp(summary.latest_at, UTC).isoformat(timespec='seconds')
                         if summary.latest_at is not None else '未知')
                 print(f'最近一组完成时间: {when}；该组中位数: {median_text}')
+                print('最近的已保存测量组（UTC）：')
+                for run in summary.recent:
+                    completed = datetime.fromtimestamp(run.observed_at, UTC).isoformat(timespec='seconds')
+                    group_median = f'{run.median_ms:g} ms' if run.median_ms is not None else '无成功样本'
+                    print(f'  {completed}  成功 {run.successes}/{run.attempts}  中位数: {group_median}')
                 print('提示：仅统计已保存的完成测量；结果不能代表长期表现或节点排名。')
             else:
                 print('没有符合条件的已保存测量。')

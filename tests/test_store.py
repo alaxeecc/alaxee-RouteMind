@@ -164,3 +164,17 @@ def test_reject_nondefault_target_before_creating_database(tmp_path):
     with pytest.raises(StoreError, match='暂不支持'):
         save_run(path, 'node', result)
     assert not path.exists()
+
+
+def test_recent_groups_are_scoped_ordered_and_limited(tmp_path):
+    from routemind.store.local import summarize_node
+
+    path = tmp_path / 'recent.db'
+    now = 20_000_000
+    for i in range(5):
+        save_run(path, 'a', RepeatResult((10 + i,), 0), now=now - i * 60)
+    save_run(path, 'b', RepeatResult((999,), 0), now=now)
+    summary = summarize_node(path, 'a', now=now)
+    assert summary.runs == 5 and summary.attempts == 5
+    assert [r.observed_at for r in summary.recent] == [now, now - 60, now - 120]
+    assert [r.median_ms for r in summary.recent] == [10, 11, 12]
