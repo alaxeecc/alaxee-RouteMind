@@ -287,3 +287,65 @@ def test_windows_cli_sample_end_to_end_against_fake_pipe(monkeypatch, tmp_path, 
     expected = {'success': first_sample, 'busy': first_sample[:3], 'changed': first_sample[:4],
                 'busy_midrun': [*first_sample, '/connections', '/connections']}
     assert paths == expected[scenario]
+
+
+def test_native_tk_manual_save_and_history_with_fake_core(monkeypatch, tmp_path):
+    import time
+    import tkinter
+    from contextlib import nullcontext
+
+    from routemind.desktop import app
+    from routemind.probe.repeat import RepeatResult
+
+    root = tkinter.Tk()
+    root.withdraw()  # Exercise actual Tk widgets and callbacks, not visual layout.
+    monkeypatch.setattr(tkinter, 'Tk', lambda: root)
+    monkeypatch.setattr(app, 'MihomoClient', lambda: object())
+    monkeypatch.setattr(app, 'active_probe', nullcontext)
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['fake-node'])
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((123,), 0))
+    monkeypatch.setattr(app, 'default_path', lambda: tmp_path / 'samples.db')
+    stage = ['load']
+    errors = []
+    deadline = time.monotonic() + 15
+
+    def children(widget):
+        for child in widget.winfo_children():
+            yield child
+            yield from children(child)
+
+    def tick():
+        try:
+            assert time.monotonic() < deadline, f'timed out at {stage[0]}'
+            widgets = list(children(root))
+            buttons = {w.cget('text'): w for w in widgets if w.winfo_class() == 'TButton'}
+            labels = [w for w in widgets if w.winfo_class() == 'TLabel']
+            status_texts = [root.getvar(w.cget('textvariable')) for w in labels if w.cget('textvariable')]
+            if stage[0] == 'load':
+                buttons['读取节点'].invoke()
+                stage[0] = 'wait_load'
+            elif stage[0] == 'wait_load' and str(buttons['测量节点 A'].cget('state')) == 'normal':
+                buttons['测量节点 A'].invoke()
+                stage[0] = 'wait_sample'
+            elif stage[0] == 'wait_sample' and str(buttons['保存本次 A 的结果'].cget('state')) == 'normal':
+                assert any('123' in text for text in status_texts)
+                buttons['保存本次 A 的结果'].invoke()
+                stage[0] = 'wait_save'
+            elif stage[0] == 'wait_save' and any('已保存本次汇总' in text for text in status_texts):
+                buttons['查看 A 的历史'].invoke()
+                stage[0] = 'wait_history'
+            elif stage[0] == 'wait_history' and any('本地统计读取完成' in text for text in status_texts):
+                assert any('成功 1/1' in text and '123' in text for text in status_texts)
+                stage[0] = 'done'
+                root.destroy()
+                return
+            root.after(50, tick)
+        except Exception as exc:  # noqa: BLE001 - report callback errors to pytest
+            errors.append(exc)
+            root.destroy()
+
+    root.after(100, tick)
+    assert app.launch() == 0
+    assert not errors, str(errors)
+    assert stage[0] == 'done'
+    assert (tmp_path / 'samples.db').is_file()
