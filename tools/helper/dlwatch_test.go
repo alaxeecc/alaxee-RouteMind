@@ -41,6 +41,7 @@ func (s *dlSim) step(rates map[string]float64) (map[string]time.Time, []string) 
 
 func TestDLWatchNodeSlowVsSibling(t *testing.T) {
 	s := newDLSim(t)
+	s.w.cfg.Reconnect = true
 	s.open("a1", "files.example", "fast")
 	s.open("a2", "files.example", "fast")
 	s.open("b1", "files.example", "bad")
@@ -72,6 +73,7 @@ func TestDLWatchNodeSlowVsSibling(t *testing.T) {
 
 func TestDLWatchCollapseAlone(t *testing.T) {
 	s := newDLSim(t)
+	s.w.cfg.Reconnect = true
 	s.open("c1", "dl.example", "n1")
 	s.open("c2", "dl.example", "n1")
 	var bans map[string]time.Time
@@ -184,43 +186,31 @@ func TestSteerSkipsDLBanned(t *testing.T) {
 	}
 }
 
-// 第 13 版：收到过数据后 15 秒没动静 → 只重连，不暂停节点；30 分钟里第 3 次才暂停。
-func TestDLWatchZeroAfterDataOnlyReconnects(t *testing.T) {
+// 第 14 版：默认不关任何连接；收到过数据后没动静（卡住 / 空着 / 等你点「开始下载」）什么都不做。
+func TestDLWatchDefaultNeverKills(t *testing.T) {
 	s := newDLSim(t)
 	s.open("h1", "z.example", "hk")
+	s.open("h2", "z.example", "hk")
 	s.open("j1", "z.example", "jp")
-	killed := 0
-	for round := 0; round < 3; round++ {
-		var bans map[string]time.Time
-		for i := 0; i < 40; i++ {
-			r := 3e6
-			if i >= 4 {
-				r = 0 // hk 的连接下完一段后空着（或卡住）
-			}
-			b, k := s.step(map[string]float64{"h1": r, "j1": 5e6})
-			if len(b) > 0 {
-				bans = b
-			}
-			if len(k) > 0 {
-				killed++
-				for _, id := range k {
-					delete(s.conns, id)
-				}
-				break
-			}
+	s.open("b1", "z.example", "bad")
+	for i := 0; i < 120; i++ {
+		hk, bad := 3e6, 3e6
+		if i >= 4 {
+			hk, bad = 0, 20e3 // hk 空着；bad 掉到 20 KB/s
 		}
-		if round < 2 && len(bans) > 0 {
-			t.Fatalf("round %d: idle/stalled connection must not pause the node: %v", round, bans)
+		b, k := s.step(map[string]float64{"h1": hk, "h2": hk, "j1": 5e6, "b1": bad})
+		if len(k) > 0 {
+			t.Fatalf("must never close connections by default: %v", k)
 		}
-		if round == 2 && bans["hk"].IsZero() {
-			t.Fatal("third stall within 30 min should pause the node")
+		if !b["hk"].IsZero() {
+			t.Fatal("idle connections must not pause a node")
 		}
-		s.open("h1", "z.example", "hk") // IDM 重连
-		s.w.keys = map[string]*dlKey{}
-		s.w.hosts["z.example"].rescues = nil
 	}
-	if killed < 2 {
-		t.Fatalf("should reconnect, killed=%d", killed)
+	if s.w.Bans["bad"] == nil || s.w.Bans["hk"] != nil {
+		t.Fatalf("bans = %+v", s.w.Bans)
+	}
+	if strings.Contains(s.w.Report(), "关掉") {
+		t.Fatal(s.w.Report())
 	}
 }
 

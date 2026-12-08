@@ -11,9 +11,9 @@ package main
 //   - 同一个下载，走别的节点的连接还很快（≥ 300 KB/s），走这个节点的不到它的 1/5、而且低于 256 KB/s → 是这个节点的问题；
 //   - 只走了一个节点：曾经 ≥ 1 MB/s，最近 15 秒 < 64 KB/s → 很可能是这个节点掉速；
 //   - 所有节点一起变慢 → 是网站或你自己网络的限制，换节点没用，不动。
-// 判定是节点的问题时：这个节点 6 小时内不进下载池（再犯 12、24、最多 48 小时），助手马上换上下一个；
-// 换好之后关掉这个节点上的慢连接，IDM 会自动重连、从断点接着下（只在 IDM 对这个网站开了 2 条以上连接时才关——
-// 能开多条连接说明网站支持断点续传；只有 1 条连接时不关，免得从头下）。
+// 判定是节点的问题时：这个节点 6 小时内不进下载池（再犯 12、24、最多 48 小时），助手马上换上下一个。
+// 只影响之后新开的连接（IDM 会把剩下的部分分给新连接）；第 14 版起**不再关任何连接**——
+// 第 12、13 版会关掉慢连接让 IDM 重连，但有的下载链接只能用一次或会过期，重连就失败（用户反馈「IDM 下载不了」）。
 // 同一个网站 10 分钟里在两个不同节点上都「掉速」，多半是网站自己限速：不再拉黑节点，最多帮它重连 3 次。
 
 import (
@@ -42,6 +42,7 @@ type DLWatchConfig struct {
 	BanMax      time.Duration
 	HostWindow  time.Duration // 同一个网站的统计窗口
 	MaxRescue   int           // 同一个网站在窗口内最多帮它重连几次
+	Reconnect   bool          // 关掉慢连接让 IDM 重连。第 14 版起默认关：有的下载链接只能用一次，连接被关后 IDM 重连会失败
 }
 
 func DefaultDLWatchConfig() DLWatchConfig {
@@ -349,21 +350,11 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 		default:
 			continue
 		}
-		// 收到过数据、最近 15 秒一个字节都没有：可能卡住，也可能是 IDM 下完自己那一段后连接空着（第 13 版）。
-		// 分不清，所以只做没有代价的事——关掉让 IDM 重连；同一个节点 30 分钟里这样 3 次才算它的问题。
+		// 收到过数据、最近 15 秒一个字节都没有：可能卡住，也可能是 IDM 下完自己那一段后空着，
+		// 或者 IDM 正弹着「开始下载」的对话框在等你点。分不清，就什么都不做（第 14 版）。
 		if r < zeroRate && k.cum > 0 {
-			w.stalls[k.node] = append(pruneTimes(w.stalls[k.node], now.Add(-30*time.Minute)), now)
-			if len(w.stalls[k.node]) < 3 {
-				k.acted = now
-				if hs.maxConns >= 2 && len(hs.rescues) < w.cfg.MaxRescue {
-					hs.rescues = append(hs.rescues, now)
-					w.pending = append(w.pending, dlPending{ids: append([]string(nil), k.active...), node: k.node, at: now})
-					w.Idle++
-					w.logf("下载监护：%s 有 %d 条连接 15 秒没收到数据（卡住或空着）→ 关掉让 IDM 重连，节点照常用", k.node, len(k.active))
-				}
-				continue
-			}
-			kind = "stall"
+			k.acted = now
+			continue
 		}
 		k.acted = now
 		ev := DLEvent{At: now, Kind: kind, Node: k.node, Peak: k.peak, Now: r, Sib: sib}
@@ -398,7 +389,7 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 			bans[k.node] = b.Until
 			ev.Hours = d.Hours()
 		}
-		if hs.maxConns >= 2 && len(hs.rescues) < w.cfg.MaxRescue {
+		if w.cfg.Reconnect && hs.maxConns >= 2 && len(hs.rescues) < w.cfg.MaxRescue {
 			hs.rescues = append(hs.rescues, now)
 			ev.Killed = len(k.active)
 			w.pending = append(w.pending, dlPending{ids: append([]string(nil), k.active...), node: k.node, at: now, wait: ev.Hours > 0})
