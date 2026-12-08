@@ -92,4 +92,4 @@ listeners:
 4. Smart 权重查询接口的真实路径与字段（若存在）；
 5. `/connections` 完整字段清单（用于设计脱敏方案）。
 
-以上逐项由 `docs/ENV_DIAGNOSIS_CHECKLIST.md` 验证，结论回填本节。
+2026-12-08 实测进度（Windows 11、Clash Party 2.0.5、Smart `alpha-smart-6a80483`）：命名管道 `/version`、`/proxies`、`/configs` 和 `/connections` 返回 200；单个 Vless 节点的 delay 返回 200 / 486 ms，但尚不能据此证明无状态变更。`/connections` 字段名已记录在环境报告，脱敏设计仍需完成。`/smart/weights`、`/smart`、`/providers/smart` 均为 404，不排除其他路径。假设 2、3 尚未验证；Phase 0 不实调写接口。监听地址设置未能保存，管道可行性及动态发现、安全边界需要进一步评估，尚未取代本 ADR 的长期传输决策。详见 `docs/phase0-env-report.md`。
