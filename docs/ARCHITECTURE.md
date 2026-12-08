@@ -89,6 +89,18 @@
 
 同一代理组只允许一个决策主体控制。RouteMind 不应与 Clash Party Smart Core 同时争抢同一个组。
 
+### 2.9 Probe Channel（见 ADR-001）
+
+探测流量经由三条通道，按级别选择最小侵入者：
+
+| 级别 | 通道 | 侵入性 |
+|---|---|---|
+| L1 | `GET /proxies/{name}/delay`（per-proxy 延迟测试） | 只读 |
+| L2 / L3 | 专用 `RouteMind-Probe` Selector 组 + 仅 loopback 的专用入站（`127.0.0.1:17891`） | 隔离写（仅作用于专用组，须用户一次性授权） |
+| 被动基线 | `GET /connections` 轮询 | 只读 |
+
+细节、备选对比与安全边界见 `docs/ADR-001-PROBE-CHANNEL.md`。注意：`/connections` 响应含真实目标域名与进程信息，必须**采集即脱敏**，原始响应不落盘、不进日志。
+
 ## 3. 建议的数据实体
 
 ### `nodes`
@@ -109,7 +121,8 @@
 | `target_id` | 目标 ID |
 | `label` | 目标用途标签 |
 | `url_template` | 仅限安全配置的测试端点模板；不得带用户凭据 |
-| `target_group` | 服务 / 区域 / ASN 等分类 |
+| `target_group` | 服务类别（web / video / download 等） |
+| `region` / `asn` | 可选，区域 / ASN 归属（可可靠获取时填写，用于归因与过滤） |
 | `max_payload_bytes` | 单次最大测试字节数 |
 | `enabled` | 是否启用 |
 
@@ -143,6 +156,8 @@
 ### `model_runs`
 
 记录模型版本、训练窗口、训练数据快照标识、特征版本、模型文件哈希、验证指标和部署状态。模型文件本身不一定提交到 Git；需另行决定管理方式。
+
+建议索引：`probe_samples(node_id, observed_at)`、`probe_samples(target_id, observed_at)`；保留与清理策略的默认值在 Phase 1 校准后写入配置。应用级非敏感配置（探测预算、场景策略、目标清单版本）持久化于 `app_config` 表（键值 / JSON），敏感凭据仍只存于系统凭据存储，二者严格分离。
 
 ## 4. 指标定义与质量控制
 
@@ -215,3 +230,10 @@ DecisionProvider
 ```
 
 写接口必须与读接口分离，并要求显式授权上下文。
+
+## 9. 技术栈与运行形态（见 ADR-002）
+
+- 实现语言：Python 3.12+（`uv` 管理依赖），src 布局；`pytest` / `ruff` / `mypy` 质量链。
+- 形态：Windows 11 本地应用；本地 API 仅监听 `127.0.0.1`；CLI 为主交互，Web 面板留待 Phase 6。
+- 关键依赖：`httpx`（探测与分段计时）、SQLite WAL、`keyring`（Windows 凭据管理器存 Secret）、`FastAPI`（本地 API）、`typer`（CLI）。
+- 详细取舍、否决方案与仓库布局见 `docs/ADR-002-STACK-AND-LAYOUT.md`。

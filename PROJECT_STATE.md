@@ -2,9 +2,10 @@
 
 - Project: ALAXEE RouteMind
 - Updated: 2026-12-08
-- Stage: Project initiation / proposal drafted (documentation review completed)
-- Current goal: Establish a personal adaptive network measurement and routing system for Mihomo-compatible environments.
+- Stage: Proposal / planning — key design decisions recorded (ADR-001, ADR-002)
+- Current goal: Complete the read-only Phase 0 environment diagnosis, then start Phase 1 (read-only adapter + L1 probes).
 - Current baseline target: Windows 11 + Clash Party 2.0.4 + Mihomo-compatible core.
+- Implementation stack: Python 3.12+ (`uv`), Windows local app, loopback-only API (ADR-002).
 - Repository: `alaxeecc/alaxee-RouteMind` on GitHub (private, default branch `main`).
 - Branch / SHA: working branch `arena/8ed5f167-alaxee-routemind`, based on `main` @ `fd18e79`.
 
@@ -14,14 +15,15 @@
 - Drafted README, project proposal, architecture/data design, and phased roadmap.
 - Defined read-only-first integration, scenario-aware measurement, local-first data storage, shadow evaluation, and guarded route control.
 - Created the private GitHub repository and committed the initial documentation set (`fd18e79`).
-- Completed a full documentation/repository review (2026-12-08): fixed the throughput unit definition in ARCHITECTURE.md, added `.gitignore` enforcing the no-secrets / no-runtime-data rules, and refreshed this checkpoint.
+- Completed a full documentation/repository review (2026-12-08).
+- Accepted ADR-001 (probe channel: per-proxy delay API + dedicated test selector group + passive `/connections`) and ADR-002 (Python 3.12+, runtime shape, repo layout).
+- Prepared the read-only environment diagnosis checklist (`docs/ENV_DIAGNOSIS_CHECKLIST.md`) and synced all decisions into README / ARCHITECTURE / ROADMAP.
 
 ## Next
 
-1. Run a read-only environment diagnosis of the installed Clash Party / Mihomo Smart Core.
-2. Confirm the exact local Controller API and data collection capabilities before implementing the adapter.
-3. Decide the probe traffic path: how probes route through a specific node without touching live proxy groups (per-proxy delay API vs. dedicated test selector group vs. passive observation from `/connections`); record it as an architecture decision.
-4. Decide the implementation language/runtime and repository layout.
+1. Run the read-only environment diagnosis on the target machine using `docs/ENV_DIAGNOSIS_CHECKLIST.md`; record the report and fill in the ADR-001 §5 assumption verifications.
+2. Based on the diagnosis, write the Phase 1 implementation plan (scope-clear work unit) and scaffold the repository per ADR-002.
+3. Decide the license before any external exposure or contribution.
 
 ## Safety constraints
 

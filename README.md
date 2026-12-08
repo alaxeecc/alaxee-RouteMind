@@ -5,8 +5,8 @@
 
 RouteMind 的目标不是单纯寻找 ping 值最低的代理节点，而是持续测量真实网络表现，理解不同节点在不同时间、目标服务和使用场景下的差异，并在可验证、可回退的前提下，为 Mihomo 代理环境推荐或执行更合适的路由。
 
-> **Project status: Proposal / Architecture planning**  
-> 当前阶段为项目启动与技术方案定义，尚未实现网络探测器、评分器或自动调度器。
+> **Project status: Proposal / Architecture planning — key design decisions recorded**  
+> 当前阶段为项目启动与技术方案定义：探测通道（ADR-001）与技术栈（ADR-002）已决策，待只读环境诊断后进入 Phase 1；尚未实现网络探测器、评分器或自动调度器。
 
 ## 为什么做这个项目
 
@@ -38,6 +38,7 @@ RouteMind 将从用户自己的网络测量数据出发，建立可解释的节�
 - Clash Party 2.0.4 作为首个验证客户端。
 - Mihomo 兼容代理核心及其本地 External Controller API。
 - 本地 SQLite 数据库；离线分析与训练优先。
+- 实现语言与形态：Python 3.12+ 的 Windows 本地应用，本地 API 仅回环（见 ADR-002）。
 
 客户端和核心版本、API 能力及 Smart Core 配置均须在实现前重新核对，不将某一版本的行为视为永久稳定契约。
 
@@ -46,6 +47,9 @@ RouteMind 将从用户自己的网络测量数据出发，建立可解释的节�
 - [项目提案与总体方案](docs/PROJECT_PROPOSAL.md)
 - [技术架构与数据设计](docs/ARCHITECTURE.md)
 - [分阶段路线图](docs/ROADMAP.md)
+- [ADR-001 受控探测通道设计](docs/ADR-001-PROBE-CHANNEL.md)
+- [ADR-002 技术栈与仓库布局](docs/ADR-002-STACK-AND-LAYOUT.md)
+- [只读环境诊断清单（Phase 0）](docs/ENV_DIAGNOSIS_CHECKLIST.md)
 - [项目检查点](PROJECT_STATE.md)
 
 ## 当前不做什么
