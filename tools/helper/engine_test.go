@@ -157,6 +157,14 @@ func TestSteerHysteresis(t *testing.T) {
 			t.Fatalf("slow/empty slots should reuse fast nodes: %v", e.st.Top)
 		}
 	}
+	e.st.Tiers = map[string][]string{Tiers[0].Group: {"b", ""}} // b 是网页竞速的替补：不给 IDM 用（第 16 版）
+	_ = e.Steer(v)
+	for _, x := range e.st.Top {
+		if x == "b" {
+			t.Fatalf("race backup must not be in the download pool: %v", e.st.Top)
+		}
+	}
+	e.st.Tiers = nil
 	set("c", 5) // 不到 a 的 30%
 	_ = e.Steer(v)
 	for _, x := range e.st.Top {

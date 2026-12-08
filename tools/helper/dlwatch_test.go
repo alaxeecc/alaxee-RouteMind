@@ -48,7 +48,7 @@ func TestDLWatchNodeSlowVsSibling(t *testing.T) {
 	s.top["bad"] = true
 	var bans map[string]time.Time
 	var kill []string
-	for i := 0; i < 15 && len(bans) == 0; i++ {
+	for i := 0; i < 45 && len(bans) == 0; i++ {
 		rate := 3e6
 		if i > 3 {
 			rate = 30e3 // bad 从第 8 秒起掉到 30 KB/s
@@ -66,7 +66,7 @@ func TestDLWatchNodeSlowVsSibling(t *testing.T) {
 	if len(kill) != 1 || kill[0] != "b1" {
 		t.Fatalf("kill = %v", kill)
 	}
-	if !strings.Contains(s.w.Report(), "同一个下载走别的节点的还有") {
+	if !strings.Contains(s.w.Report(), "同一个下载走别的节点的每条还有") {
 		t.Fatal(s.w.Report())
 	}
 }
@@ -221,7 +221,7 @@ func TestDLWatchNoEscalationWhileBanned(t *testing.T) {
 	s.top["slow"] = true
 	var first time.Time
 	for i := 0; i < 90; i++ {
-		b, _ := s.step(map[string]float64{"a": 4e6, "b": 100e3})
+		b, _ := s.step(map[string]float64{"a": 4e6, "b": 30e3})
 		if u := b["slow"]; !u.IsZero() {
 			if !first.IsZero() {
 				t.Fatalf("banned again while already paused (%v then %v)", first, u)
@@ -238,7 +238,7 @@ func TestDLWatchNeverReceivedIsNodeFault(t *testing.T) {
 	s := newDLSim(t)
 	s.open("a", "cf.example", "ok")
 	s.open("b", "cf.example", "cfbad") // 连不上这个网站：一个字节都没收到
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 45; i++ {
 		if b, _ := s.step(map[string]float64{"a": 4e6}); !b["cfbad"].IsZero() {
 			return
 		}
@@ -260,5 +260,55 @@ func TestDLWatchTotals(t *testing.T) {
 	}
 	if !strings.Contains(r, "IDM 合计") || !strings.Contains(r, "调到 16") {
 		t.Fatal(r)
+	}
+}
+
+// 第 16 版：IDM 开很多连接、合计被网站或网络卡住时，各节点分到的快慢不均，不能因此暂停节点
+// （v15 一天暂停 36 次：「只有 137 KB/s，别的节点 759 KB/s」）。
+func TestDLWatchUnevenShareNotBanned(t *testing.T) {
+	s := newDLSim(t)
+	rates := map[string]float64{}
+	nodes := []float64{137e3, 759e3, 1.0e6, 88e3, 514e3, 160e3}
+	for i, r := range nodes {
+		id := string(rune('a' + i))
+		s.open(id, "big.example", "n"+id)
+		rates[id] = r
+	}
+	for i := 0; i < 90; i++ {
+		if b, _ := s.step(rates); len(b) > 0 {
+			t.Fatalf("uneven split of a shared bottleneck must not pause nodes: %v", b)
+		}
+	}
+}
+
+func TestDLWatchMaxPaused(t *testing.T) {
+	s := newDLSim(t)
+	rates := map[string]float64{"fast": 8e6}
+	s.open("fast", "m.example", "fast")
+	for i := 0; i < 5; i++ {
+		id := string(rune('a' + i))
+		s.open(id, "m.example", "bad"+id)
+		rates[id] = 10e3
+	}
+	for i := 0; i < 60; i++ {
+		s.step(rates)
+	}
+	if n := s.w.pausedCount(s.now); n != 3 {
+		t.Fatalf("at most 3 nodes paused, got %d", n)
+	}
+	if !strings.Contains(s.w.Report(), "没再暂停") {
+		t.Fatal(s.w.Report())
+	}
+}
+
+func TestDLWatchDropsOldBans(t *testing.T) {
+	dir := t.TempDir()
+	w := NewDLWatch(DefaultDLWatchConfig(), dir, t.Logf)
+	w.Ver = 0
+	w.Bans["x"] = &dlBan{Until: time.Now().Add(time.Hour), Strikes: 1}
+	w.save()
+	w2 := NewDLWatch(DefaultDLWatchConfig(), dir, t.Logf)
+	if len(w2.ActiveBans()) != 0 || w2.Ver != 16 {
+		t.Fatalf("old bans should be dropped: %+v", w2.Bans)
 	}
 }

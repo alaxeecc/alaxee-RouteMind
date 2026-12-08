@@ -256,6 +256,7 @@ type groupsView struct {
 	topNow    map[string]string
 	provider  map[string]string  // 节点 → 订阅源
 	selectors map[string]selInfo // 用户自己的 select 分组（例如 PROXY）
+	dlType    string             // 下载优选 分组的类型（覆写 v19 起是 Selector；Fallback = 旧覆写）
 }
 
 type selInfo struct {
@@ -281,6 +282,7 @@ func (e *Engine) view() (*groupsView, error) {
 	v := &groupsView{alive: map[string]bool{}, delay: map[string]int{}, fallback: t1.All[0], topAll: map[string]map[string]bool{}, topNow: map[string]string{},
 		provider: map[string]string{}, selectors: map[string]selInfo{}}
 	ours := map[string]bool{GroupProbe: true}
+	v.dlType = px[GroupDL].Type
 	for _, n := range pg.All {
 		info, ok := px[n]
 		if !ok {
@@ -592,21 +594,30 @@ func (e *Engine) Steer(v *groupsView) error {
 		}
 	}
 	rank := e.Ranking(v.nodes)
-	dlRank := make([]string, 0, len(rank)) // 下载池：去掉下载中途掉速、暂停中的节点
-	for _, n := range rank {               // 内核判定可用的排前面，不可用的只用来补空位（第 13 版）
-		if !e.isDLBanned(n) && v.alive[n] {
+	// 下载池：去掉下载中途掉速、暂停中的节点；内核判定可用的排前面，不可用的只用来补空位（第 13 版）。
+	// 网页竞速的替补（均衡优选的节点）也不给 IDM 用：IDM 跑满它的带宽，网页就跟着慢
+	// （第 16 版；v15 时 VPS-B 给 IDM 下了 945 MB，网页实测从 0.9 秒变成 2 秒）。
+	backup := map[string]bool{}
+	for i, n := range e.st.Tiers[Tiers[0].Group] {
+		if i < 2 && n != "" { // 网页竞速用均衡优选的前两名当替补
+			backup[n] = true
+		}
+	}
+	dlRank := make([]string, 0, len(rank))
+	for _, n := range rank {
+		if !e.isDLBanned(n) && v.alive[n] && !backup[n] {
 			dlRank = append(dlRank, n)
 		}
 	}
 	for _, n := range rank {
-		if !e.isDLBanned(n) && !v.alive[n] {
+		if !e.isDLBanned(n) && !v.alive[n] && !backup[n] {
 			dlRank = append(dlRank, n)
 		}
 	}
 	want := make([]string, len(TopGroups))
 	// 第 1 名防抖：现任还在前列，且挑战者快不到 20%，就不换
 	cur := ""
-	if len(e.st.Top) > 0 && e.st.Top[0] != v.fallback && !e.isDLBanned(e.st.Top[0]) && v.alive[e.st.Top[0]] {
+	if len(e.st.Top) > 0 && e.st.Top[0] != v.fallback && !e.isDLBanned(e.st.Top[0]) && v.alive[e.st.Top[0]] && !backup[e.st.Top[0]] {
 		cur = e.st.Top[0]
 	}
 	if len(dlRank) > 0 {
@@ -699,6 +710,9 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 	fmt.Fprintf(&b, "上次完整测速：%s；上次测速：%s\r\n", fmtTime(e.st.LastFull), fmtTime(e.st.LastRound))
 	if e.hungry() {
 		b.WriteString("还没测出足够的下载成绩：只要你此刻没在下载，就会一个节点一个节点地测（你一用网就停）。在这之前，均衡优选和网页竞速的替补先按内核测出的延迟挑。\r\n")
+	}
+	if strings.EqualFold(v.dlType, "Fallback") {
+		b.WriteString("注意：覆写还是旧版——「下载优选」还会被内核的健康检查切到 Smart 选的慢节点上。请换上覆写 v19。\r\n")
 	}
 	if e.lastErr != "" {
 		fmt.Fprintf(&b, "最近一次测速的问题（%s）：%s\r\n", fmtTime(e.lastErrAt), e.lastErr)

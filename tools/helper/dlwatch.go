@@ -42,12 +42,16 @@ type DLWatchConfig struct {
 	BanMax      time.Duration
 	HostWindow  time.Duration // 同一个网站的统计窗口
 	MaxRescue   int           // 同一个网站在窗口内最多帮它重连几次
+	MaxPaused   int           // 同时最多暂停几个节点：更多节点「都慢」说明是网站或网络的问题，不是节点
 	Reconnect   bool          // 关掉慢连接让 IDM 重连。第 14 版起默认关：有的下载链接只能用一次，连接被关后 IDM 重连会失败
 }
 
 func DefaultDLWatchConfig() DLWatchConfig {
-	return DLWatchConfig{Window: 15 * time.Second, MinAge: 20 * time.Second, FastRate: 1 << 20, SlowRate: 64 << 10,
-		SiblingRate: 300 << 10, NodeSlow: 256 << 10, BanBase: 6 * time.Hour, BanMax: 48 * time.Hour, HostWindow: 10 * time.Minute, MaxRescue: 3}
+	// 第 16 版收紧：v15 用 15 秒窗口、「比同一下载的别的节点慢 5 倍且 < 256 KB/s」就暂停，
+	// IDM 开 32 条连接时每个节点分到的本来就少、快慢随机，一天暂停了 36 次、前 15 名停了 13 个，反而把 IDM 推到慢节点上。
+	// 现在：看 30 秒、按每条连接比；每条只剩几十 KB（< 48 KB/s）才算；对比的节点每条要 ≥ 512 KB/s 且快 10 倍以上；同时最多暂停 3 个。
+	return DLWatchConfig{Window: 30 * time.Second, MinAge: 40 * time.Second, FastRate: 1 << 20, SlowRate: 48 << 10,
+		SiblingRate: 512 << 10, NodeSlow: 48 << 10, BanBase: 6 * time.Hour, BanMax: 48 * time.Hour, HostWindow: 10 * time.Minute, MaxRescue: 3, MaxPaused: 3}
 }
 
 type dlSample struct {
@@ -124,6 +128,8 @@ type DLWatch struct {
 	lastAt  time.Time
 	stalls  map[string][]time.Time // 节点 → 最近「收到过数据后 15 秒没动静」的时间
 
+	Ver       int                   `json:"ver"`
+	Many      int                   `json:"many"` // 已经停了好几个、不再暂停的次数
 	Bans      map[string]*dlBan     `json:"bans"`
 	Events    []DLEvent             `json:"events"`
 	Use       map[string]*dlNodeUse `json:"use"` // 过去这段时间每个节点实际帮 IDM 下了多少
@@ -145,6 +151,9 @@ func NewDLWatch(cfg DLWatchConfig, dir string, logf func(string, ...any)) *DLWat
 		if b, err := os.ReadFile(w.path()); err == nil {
 			_ = json.Unmarshal(b, w)
 		}
+	}
+	if w.Ver < 16 { // 第 15 版以前的暂停大多是误判（见 DefaultDLWatchConfig）：全部作废
+		w.Bans, w.Events, w.Ver = nil, nil, 16
 	}
 	if w.Bans == nil {
 		w.Bans = map[string]*dlBan{}
@@ -231,7 +240,7 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 	w.lastAt = now
 	if now.Sub(w.UseDay) > 24*time.Hour {
 		w.Use, w.UseDay, w.ViaSmart, w.Idle = map[string]*dlNodeUse{}, now, 0, 0
-		w.BusyBytes, w.BusySecs, w.PeakTotal, w.MaxConns = 0, 0, 0, 0
+		w.BusyBytes, w.BusySecs, w.PeakTotal, w.MaxConns, w.Many = 0, 0, 0, 0, 0
 	}
 
 	next := map[string]int64{}
@@ -355,27 +364,31 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 		if r < 0 {
 			continue
 		}
+		// 按「每条连接」比：IDM 开的连接数不同，节点合计分到多少不说明快慢（第 16 版）
+		rc := r / float64(len(k.active))
 		sib, others := 0.0, 0
 		for _, o := range w.keys {
 			if o.host != k.host || o.node == k.node || len(o.active) == 0 {
 				continue
 			}
 			others++
-			if or := o.rateSince(now, w.cfg.Window); or > sib {
-				sib = or
+			if or := o.rateSince(now, w.cfg.Window); or > 0 {
+				if oc := or / float64(len(o.active)); oc > sib {
+					sib = oc
+				}
 			}
 		}
 		hs := w.hosts[k.host]
 		kind := ""
 		switch {
-		case sib >= w.cfg.SiblingRate && r < sib/5 && r < w.cfg.NodeSlow:
+		case sib >= w.cfg.SiblingRate && rc < sib/10 && rc < w.cfg.NodeSlow:
 			kind = "node"
-		case k.peak >= w.cfg.FastRate && r < w.cfg.SlowRate && others == 0:
+		case k.peak >= w.cfg.FastRate && rc < w.cfg.SlowRate && others == 0:
 			kind = "alone"
-		case k.peak >= w.cfg.FastRate && r < w.cfg.SlowRate && sib < w.cfg.SlowRate:
+		case k.peak >= w.cfg.FastRate && rc < w.cfg.SlowRate && sib < w.cfg.SlowRate:
 			if now.Sub(hs.together) > w.cfg.HostWindow {
 				hs.together = now
-				w.addEvent(DLEvent{At: now, Kind: "together", Peak: k.peak, Now: r})
+				w.addEvent(DLEvent{At: now, Kind: "together", Peak: k.peak, Now: rc})
 			}
 			continue
 		default:
@@ -388,7 +401,7 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 			continue
 		}
 		k.acted = now
-		ev := DLEvent{At: now, Kind: kind, Node: k.node, Peak: k.peak, Now: r, Sib: sib}
+		ev := DLEvent{At: now, Kind: kind, Node: k.node, Peak: k.peak, Now: rc, Sib: sib}
 		otherNodeFault := false
 		for _, f := range hs.faults {
 			if f.node != k.node {
@@ -402,6 +415,9 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 			ev.Kind = "server" // 两个节点都「单独掉速」：多半是网站自己限速
 		case b != nil && now.Before(b.Until):
 			ev.Again = true // 已经在暂停期（同一次掉速的余波）：不加重
+		case w.pausedCount(now) >= w.cfg.MaxPaused:
+			ev.Kind, ev.Again = "many", true // 已经停了好几个：再有节点「慢」，多半是网站或网络的问题（不列出来，只计数）
+			w.Many++
 		default:
 			if b == nil {
 				b = &dlBan{}
@@ -444,6 +460,16 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 	return bans, kill
 }
 
+func (w *DLWatch) pausedCount(now time.Time) int {
+	n := 0
+	for _, b := range w.Bans {
+		if now.Before(b.Until) {
+			n++
+		}
+	}
+	return n
+}
+
 func pruneFaults(fs []dlFault, after time.Time) []dlFault {
 	out := fs[:0]
 	for _, f := range fs {
@@ -482,6 +508,8 @@ func rateLabel(r float64) string {
 func (ev DLEvent) text() string {
 	t := ev.At.Format("01-02 15:04")
 	switch ev.Kind {
+	case "many":
+		return fmt.Sprintf("%s %s 也变慢了（%s），但已经有好几个节点在暂停：这么多节点都慢，多半是网站或网络的限制，不再暂停", t, ev.Node, rateLabel(ev.Now))
 	case "together":
 		return fmt.Sprintf("%s 同一个下载的所有节点一起变慢（%s → %s）：是网站或你自己网络的限制，换节点没用，没动", t, rateLabel(ev.Peak), rateLabel(ev.Now))
 	}
@@ -489,11 +517,11 @@ func (ev DLEvent) text() string {
 	if ev.Kind == "stall" {
 		s += "30 分钟里第 3 次连接卡住、收不到数据"
 	} else if ev.Kind == "node" && ev.Now < zeroRate {
-		s += fmt.Sprintf("一直收不到数据，同一个下载走别的节点的还有 %s", rateLabel(ev.Sib))
+		s += fmt.Sprintf("一直收不到数据，同一个下载走别的节点的每条连接还有 %s", rateLabel(ev.Sib))
 	} else if ev.Kind == "node" {
-		s += fmt.Sprintf("只有 %s，同一个下载走别的节点的还有 %s", rateLabel(ev.Now), rateLabel(ev.Sib))
+		s += fmt.Sprintf("每条连接只有 %s，同一个下载走别的节点的每条还有 %s", rateLabel(ev.Now), rateLabel(ev.Sib))
 	} else {
-		s += fmt.Sprintf("从 %s 掉到 %s", rateLabel(ev.Peak), rateLabel(ev.Now))
+		s += fmt.Sprintf("从 %s 掉到每条连接 %s", rateLabel(ev.Peak), rateLabel(ev.Now))
 	}
 	if ev.Kind == "server" {
 		s += "；同一个网站换过的节点也掉速，多半是网站自己限速，不怪节点"
@@ -559,6 +587,9 @@ func (w *DLWatch) Report() string {
 		if w.MaxConns > 0 && w.MaxConns <= 8 {
 			b.WriteString("  （IDM 同时只开了 8 条以内的连接。这些节点大多单条连接的速度有上限，把 IDM 的「默认最大连接数」调到 16 通常更快。）\r\n")
 		}
+	}
+	if w.Many > 0 {
+		fmt.Fprintf(&b, "  另有 %d 次是已经停了 3 个节点后又有节点变慢：多半是网站或网络的限制，没再暂停。\r\n", w.Many)
 	}
 	if w.Idle > 0 {
 		fmt.Fprintf(&b, "  帮 IDM 重连「15 秒没收到数据」的连接 %d 次（可能卡住，也可能是下完一段后空着；不算节点的错）。\r\n", w.Idle)
