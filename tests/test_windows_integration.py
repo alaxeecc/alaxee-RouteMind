@@ -184,7 +184,8 @@ def test_native_tk_window_starts_and_closes_without_core(monkeypatch):
     assert core == []
 
 
-def test_windows_cli_sample_end_to_end_against_fake_pipe(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize('scenario', ['success', 'busy', 'changed', 'busy_midrun'])
+def test_windows_cli_sample_end_to_end_against_fake_pipe(monkeypatch, tmp_path, capsys, scenario):
     import json
     from urllib.parse import urlsplit
 
@@ -199,6 +200,7 @@ def test_windows_cli_sample_end_to_end_against_fake_pipe(monkeypatch, tmp_path, 
     path = rf'\\.\pipe\RouteMind-e2e-{uuid.uuid4().hex}'
     requests = []
     errors = []
+    expected_count = {'success': 5, 'busy': 3, 'changed': 4, 'busy_midrun': 7}[scenario]
     handles = []
     threads = []
 
@@ -217,9 +219,14 @@ def test_windows_cli_sample_end_to_end_against_fake_pipe(monkeypatch, tmp_path, 
             assert method == 'GET' and version == 'HTTP/1.0'
             endpoint = urlsplit(target).path
             if endpoint == '/proxies':
-                payload = {'proxies': {'private-node': {'type': 'Vless'}}}
+                changed = scenario == 'changed' and len(requests) == 4
+                node = {'type': 'Selector', 'all': []} if changed else {'type': 'Vless'}
+                payload = {'proxies': {'private-node': node}}
             elif endpoint == '/connections':
-                payload = {'uploadTotal': 0, 'downloadTotal': 0, 'connections': [], 'memory': 0}
+                busy = (scenario == 'busy' and len(requests) == 3 or
+                        scenario == 'busy_midrun' and len(requests) == 7)
+                payload = {'uploadTotal': 0, 'downloadTotal': 10 * 1024 * 1024 if busy else 0,
+                           'connections': [], 'memory': 0}
             elif endpoint == '/proxies/private-node/delay':
                 assert 'timeout=5000' in target and 'gstatic.com' in target
                 payload = {'delay': 123}
@@ -237,11 +244,11 @@ def test_windows_cli_sample_end_to_end_against_fake_pipe(monkeypatch, tmp_path, 
     try:
         # Multiple instances are listening before the client starts, so there is
         # no race between closing one instance and opening the next.
-        for _ in range(5):
+        for _ in range(expected_count):
             handles.append(win32pipe.CreateNamedPipe(
                 path, win32pipe.PIPE_ACCESS_DUPLEX,
                 win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_READMODE_BYTE | win32pipe.PIPE_WAIT,
-                5, 65536, 65536, 0, None,
+                expected_count, 65536, 65536, 0, None,
             ))
         for handle in handles:
             thread = threading.Thread(target=serve, args=(handle,), daemon=True)
@@ -249,12 +256,22 @@ def test_windows_cli_sample_end_to_end_against_fake_pipe(monkeypatch, tmp_path, 
             thread.start()
         monkeypatch.setattr(pipe, 'discover_pipe', lambda: path)
         monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
-        monkeypatch.setattr(sys, 'argv', ['routemind', 'sample', '--count', '1', '--save', 'private-node'])
-        assert cli.main() == 0
-        output = capsys.readouterr().out
-        assert '成功: 1 次' in output and '123 ms' in output and 'private-node' not in output
-        summary = summarize_node(tmp_path / 'RouteMind' / 'observations.sqlite3', 'private-node')
-        assert (summary.runs, summary.successes, summary.attempts, summary.latest_median_ms) == (1, 1, 1, 123)
+        count = '2' if scenario == 'busy_midrun' else '1'
+        monkeypatch.setattr(sys, 'argv', ['routemind', 'sample', '--count', count, '--interval', '2',
+                                         '--save', 'private-node'])
+        result = cli.main()
+        captured = capsys.readouterr()
+        assert 'private-node' not in captured.out + captured.err
+        path_db = tmp_path / 'RouteMind' / 'observations.sqlite3'
+        if scenario == 'success':
+            assert result == 0
+            assert '成功: 1 次' in captured.out and '123 ms' in captured.out
+            summary = summarize_node(path_db, 'private-node')
+            assert (summary.runs, summary.successes, summary.attempts, summary.latest_median_ms) == (1, 1, 1, 123)
+        else:
+            assert result == 1
+            assert not path_db.exists()
+            assert ('节点不存在或类型未列入候选' if scenario == 'changed' else '较高的内核流量') in captured.err
     finally:
         for thread in threads:
             thread.join(timeout=5)
@@ -265,6 +282,8 @@ def test_windows_cli_sample_end_to_end_against_fake_pipe(monkeypatch, tmp_path, 
                 handle.Close()
     assert not any(thread.is_alive() for thread in threads)
     assert not errors
-    assert [urlsplit(request.split(' ')[1]).path for request in requests] == [
-        '/proxies', '/connections', '/connections', '/proxies', '/proxies/private-node/delay',
-    ]
+    paths = [urlsplit(request.split(' ')[1]).path for request in requests]
+    first_sample = ['/proxies', '/connections', '/connections', '/proxies', '/proxies/private-node/delay']
+    expected = {'success': first_sample, 'busy': first_sample[:3], 'changed': first_sample[:4],
+                'busy_midrun': [*first_sample, '/connections', '/connections']}
+    assert paths == expected[scenario]
