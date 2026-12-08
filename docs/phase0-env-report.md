@@ -34,7 +34,7 @@
 
 ## 3. 架构发现(源码分析)
 
-1. **GUI ↔ 内核走 Windows 命名管道,不走 HTTP**:`src/main/core/mihomoApi.ts` 使用 axios `socketPath` 直连 IPC 管道(另有 WebSocket over pipe)。因此「监听地址」为空时应用完全正常,但**外部程序没有任何 HTTP API 可用**。
+1. **GUI ↔ 内核走 Windows 命名管道,不走 HTTP**:`src/main/core/mihomoApi.ts` 使用 axios `socketPath` 直连 IPC 管道(另有 WebSocket over pipe)。因此「监听地址」为空时应用完全正常,但**外部程序没有任何 HTTP API 可用**。且管道名为动态生成(`manager.ts#getMihomoIpcPath`:会话名 + 进程 PID + 管理员状态),每次启动都变,不可作为稳定的第三方集成契约。
 2. 「监听地址」为空时,生成配置会删除 `external-controller` 键(`factory.ts`);填入后才会启动 HTTP 控制器并重启内核。
 3. Clash Party 另提供 **MCP 服务**(可选,带 Token,含 selectProxy/resetProxy 写操作)→ ADR-001 已记为 Phase 4 备用通道。
 4. 命名管道本身承载完整 REST API,Python 侧可作为后续备选通道(自定义传输层),当前 ADR-001 优先 HTTP 回环。
