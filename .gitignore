@@ -28,3 +28,6 @@ venv/
 
 # --- Node (candidate implementation language) ---
 node_modules/
+
+# Local development caches
+.cache/

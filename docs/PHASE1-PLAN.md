@@ -13,15 +13,14 @@
 - 多实例支持、断线重试、TCP 控制器鉴权、安全身份验证与权限模型待设计；不因动态管道不可用自动降级到未验证的 TCP。
 - 不切换任何代理组，不复用现有 `RM-测速`；不读写 Clash Party 配置。专用测试通道、流量路径与 Smart 覆写持久性留待后续验证。
 - 连接隐私模型、采集、存储、定时任务、排名与 UI 均尚未实现。
-- 当前沙箱缺少 Python 3.12/3.13，获取解释器受网络限制，仓库内 `uv.lock` 尚未生成。用户 Windows 测试环境已完成安装，但其本地锁文件不等于仓库已锁定；需在目标解释器环境生成、验证并提交。
+- 仓库已生成 `uv.lock`，使用 `uv sync --locked` 校验锁文件；Windows 下锁定依赖的安装仍需实机验证。模拟测试覆盖管道缺失、多实例、超时取消与句柄关闭，但不能取代 Windows 实际故障验证。
 
 ## Windows 开发验证
 
 需要 Python 3.12 或 3.13 和 uv。于仓库目录执行：
 
 ```powershell
-uv lock
-uv sync --group dev
+uv sync --locked --group dev
 uv run pytest -q
 uv run routemind version
 uv run routemind nodes

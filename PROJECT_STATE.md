@@ -21,11 +21,11 @@
 
 - Phase 0: Windows named pipe GET /version and /proxies succeeded; one Vless delay probe succeeded. TCP controller setting did not persist; transport decision needs reassessment.
 
-- Phase 1 initial GET-only named-pipe client, manual L1 CLI, and SQLite migration skeleton implemented; Windows version, node count and a single delay validated; Windows failure-mode tests and repository uv lock pending. See `docs/PHASE1-PLAN.md`.
+- Phase 1 initial GET-only named-pipe client, manual L1 CLI, and SQLite migration skeleton implemented; Windows version, node count and a single delay validated; Windows failure-mode tests and locked installation pending. See `docs/PHASE1-PLAN.md`.
 
 ## Next
 
-1. Generate and commit uv.lock using Python 3.12/3.13; validate the Python pipe client on Windows against the target core.
+1. Validate locked dependency installation and pipe failure modes on Windows; the version, node count and one delay query have succeeded.
 2. Evaluate pipe identity and security boundaries; continue remaining Phase 0 assumptions before any write-capable functionality.
 3. Decide the license before any external exposure or contribution.
 
