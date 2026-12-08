@@ -11,6 +11,10 @@ from routemind.adapter.overview import get_overview
 DOWNLOAD_LIMIT_BPS = 1024 * 1024
 UPLOAD_LIMIT_BPS = 512 * 1024
 SAMPLE_SECONDS = 1.0
+# Slow snapshot responses or a badly delayed sampling interval are not reliable.
+MAX_SNAPSHOT_SECONDS = 2.0
+MIN_INTERVAL_SECONDS = 0.9
+MAX_INTERVAL_SECONDS = 2.0
 
 
 class ActivityError(Exception):
@@ -26,16 +30,27 @@ class ActivityGate:
 
     def check(self) -> None:
         """Read two snapshots and fail closed on busy traffic or indeterminate counters."""
+        first_start = self.clock()
         first = get_overview(self.client)
+        first_end = self.clock()
         if first.upload_bytes is None or first.download_bytes is None:
             raise ActivityError('无法判断当前流量状态，本次测量已停止。')
-        start = self.clock()
         self.wait(SAMPLE_SECONDS)
+        second_start = self.clock()
         second = get_overview(self.client)
-        elapsed = self.clock() - start
-        if (not math.isfinite(elapsed) or elapsed <= 0 or
+        second_end = self.clock()
+        # Counters were sampled sometime during each request. The shortest
+        # possible interval (first response to second request) is conservative:
+        # a slow response must not dilute a busy rate into an idle one.
+        durations = (first_end - first_start, second_start - first_end,
+                     second_end - second_start)
+        first_duration, elapsed, second_duration = durations
+        if (not all(math.isfinite(value) for value in durations) or
+                not 0 <= first_duration <= MAX_SNAPSHOT_SECONDS or
+                not MIN_INTERVAL_SECONDS <= elapsed <= MAX_INTERVAL_SECONDS or
+                not 0 <= second_duration <= MAX_SNAPSHOT_SECONDS or
                 second.upload_bytes is None or second.download_bytes is None):
-            raise ActivityError('无法判断当前流量状态，本次测量已停止。')
+            raise ActivityError('流量快照耗时异常或数据不可用，本次测量已停止。')
         upload = second.upload_bytes - first.upload_bytes
         download = second.download_bytes - first.download_bytes
         if upload < 0 or download < 0:

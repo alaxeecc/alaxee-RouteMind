@@ -21,7 +21,7 @@ def gate_fixture(monkeypatch, samples, times):
 
 
 def test_activity_allows_low_load_without_exposing_connection_data(monkeypatch):
-    gate, read, wait = gate_fixture(monkeypatch, [snapshot(100, 100), snapshot(200, 300)], [10, 11])
+    gate, read, wait = gate_fixture(monkeypatch, [snapshot(100, 100), snapshot(200, 300)], [9.9, 10, 11, 11.1])
     assert gate.check() is None
     assert read.call_count == 2
     wait.assert_called_once_with(1.0)
@@ -32,13 +32,13 @@ def test_activity_allows_low_load_without_exposing_connection_data(monkeypatch):
     (snapshot(0, 0), snapshot(512 * 1024, 0)),
 ])
 def test_activity_rejects_high_traffic(monkeypatch, first, second):
-    gate, _, _ = gate_fixture(monkeypatch, [first, second], [10, 11])
+    gate, _, _ = gate_fixture(monkeypatch, [first, second], [9.9, 10, 11, 11.1])
     with pytest.raises(ActivityError, match='较高'):
         gate.check()
 
 
 def test_activity_rejects_missing_first_counter_without_wait(monkeypatch):
-    gate, read, wait = gate_fixture(monkeypatch, [snapshot(None, 1)], [])
+    gate, read, wait = gate_fixture(monkeypatch, [snapshot(None, 1)], [9.9, 10])
     with pytest.raises(ActivityError, match='无法判断'):
         gate.check()
     assert read.call_count == 1
@@ -46,11 +46,11 @@ def test_activity_rejects_missing_first_counter_without_wait(monkeypatch):
 
 
 @pytest.mark.parametrize('first,second,times', [
-    (snapshot(1, 1), snapshot(0, 1), [10, 11]),
-    (snapshot(1, 1), snapshot(1, 0), [10, 11]),
-    (snapshot(1, 1), snapshot(1, None), [10, 11]),
-    (snapshot(1, 1), snapshot(1, 2), [10, 10]),
-    (snapshot(1, 1), snapshot(1, 2), [10, float('nan')]),
+    (snapshot(1, 1), snapshot(0, 1), [9.9, 10, 11, 11.1]),
+    (snapshot(1, 1), snapshot(1, 0), [9.9, 10, 11, 11.1]),
+    (snapshot(1, 1), snapshot(1, None), [9.9, 10, 11, 11.1]),
+    (snapshot(1, 1), snapshot(1, 2), [9.9, 10, 10, 10.1]),
+    (snapshot(1, 1), snapshot(1, 2), [9.9, 10, float('nan'), 11.1]),
 ])
 def test_activity_fails_closed_for_reset_missing_or_bad_clock(monkeypatch, first, second, times):
     gate, _, _ = gate_fixture(monkeypatch, [first, second], times)
@@ -122,3 +122,36 @@ def test_cli_sampling_never_saves_partial_run_when_traffic_rises(monkeypatch):
     assert cli.main() == 1
     assert client.delay.call_count == 1
     save.assert_not_called()
+
+
+@pytest.mark.parametrize('times', [
+    [0, 2.1, 3.1, 3.2],  # stale first response
+    [0, 0.1, 1.1, 3.2],  # stale second response
+    [0, 0.1, 2.2, 2.3],  # suspended/delayed sampling
+    [0, 0.1, 0.9, 1.0],  # short or faulty wait
+    [0, -0.1, 0.9, 1.0], # clock moved backwards
+])
+def test_activity_rejects_stale_or_invalid_timing(monkeypatch, times):
+    gate, _, _ = gate_fixture(monkeypatch, [snapshot(0, 0), snapshot(0, 1)], times)
+    with pytest.raises(ActivityError):
+        gate.check()
+
+
+def test_activity_slow_response_cannot_hide_busy_rate(monkeypatch):
+    gate, _, _ = gate_fixture(monkeypatch,
+                              [snapshot(0, 0), snapshot(0, 1024 * 1024)],
+                              [0, 0.1, 1.1, 2.9])
+    with pytest.raises(ActivityError, match='较高'):
+        gate.check()
+
+
+def test_stale_second_snapshot_aborts_batch_before_delay(monkeypatch):
+    from routemind.probe import activity
+
+    client = Mock()
+    client.proxies.return_value = {'a': {'type': 'Vless'}}
+    monkeypatch.setattr(activity, 'get_overview', Mock(side_effect=[snapshot(0, 0), snapshot(0, 0)]))
+    gate = ActivityGate(client, wait=Mock(), clock=Mock(side_effect=[0, 0.1, 1.1, 3.2]))
+    with pytest.raises(ActivityError, match='耗时异常'):
+        repeat_delay(client, 'a', 'target', count=2, wait=Mock(), before_each=gate.check)
+    client.delay.assert_not_called()
