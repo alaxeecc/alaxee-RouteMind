@@ -649,3 +649,36 @@ def test_main_wheel_scrolls_page_but_not_text_or_combobox(monkeypatch):
 
     prepare(monkeypatch, scenario)
     assert app.launch() == 0
+
+
+def test_gui_escapes_node_names_but_probes_and_saves_original(monkeypatch):
+    raw = '节点\u202e\n'
+    literal = r'节点\u202e\u000a'
+    measured = Mock(return_value=RepeatResult((10,), 0))
+    saved = Mock()
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: [raw, literal, ''])
+    monkeypatch.setattr(app.tasks, 'sample', measured)
+    monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
+    monkeypatch.setattr(app, 'save_run', saved)
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        displayed = buttons['combos'][0].config['values']
+        assert displayed == [r'节点\u202e\u000a', r'节点\\u202e\\u000a']
+        assert '\u202e' not in displayed[0] and '\n' not in displayed[0]
+        assert buttons['combos'][0].config['textvariable'].get() == displayed[0]
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        assert measured.call_args.args[1] == raw
+        buttons['保存本次 A 的结果'].invoke()
+        root.tick()
+        assert saved.call_args.args[1] == raw
+        buttons['combos'][0].config['textvariable'].set(displayed[1])
+        buttons['combos'][0].bindings['<<ComboboxSelected>>'](None)
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        assert measured.call_args.args[1] == literal
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0

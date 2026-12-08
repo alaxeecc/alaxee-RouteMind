@@ -22,6 +22,7 @@ from routemind.store.local import (
     summarize_pair,
     summarize_targets,
 )
+from routemind.terminal import safe_terminal_text
 
 
 class GuiError(Exception):
@@ -101,7 +102,8 @@ def launch() -> int:
     result = tk.StringVar(value='这里会显示测量或历史统计。')
     events: queue.Queue[tuple[str, Any]] = queue.Queue()
     busy = False
-    candidates: list[str] = []
+    candidates: list[str] = []  # Display labels, never used as raw controller names.
+    candidate_names: dict[str, str] = {}
     stop = threading.Event()
     pending: tuple[str, RepeatResult] | None = None
     active_kind = ''
@@ -229,8 +231,8 @@ def launch() -> int:
         start('overview', lambda: get_overview(MihomoClient()))
 
     def sample() -> None:
-        name = a_var.get()
-        if name not in candidates:
+        name = candidate_names.get(a_var.get())
+        if name is None:
             status.set('请选择候选节点 A。')
             return
         label = target_var.get()
@@ -240,8 +242,8 @@ def launch() -> int:
         start('sample', lambda: (name, tasks.sample(MihomoClient(), name, stop, target_map[label])))
 
     def compare() -> None:
-        a, b = a_var.get(), b_var.get()
-        if a not in candidates or b not in candidates or a == b:
+        a, b = candidate_names.get(a_var.get()), candidate_names.get(b_var.get())
+        if a is None or b is None or a == b:
             status.set('请选择两个不同的候选节点。')
             return
         label = target_var.get()
@@ -251,8 +253,8 @@ def launch() -> int:
         start('compare', lambda: (label, tasks.compare(MihomoClient(), a, b, stop, target_map[label])))
 
     def matrix() -> None:
-        name = a_var.get()
-        if name not in candidates:
+        name = candidate_names.get(a_var.get())
+        if name is None:
             status.set('请选择候选节点 A。')
             return
         confirmed = messagebox.askyesno(
@@ -265,8 +267,8 @@ def launch() -> int:
             start('matrix', lambda: tasks.matrix(MihomoClient(), name, stop))
 
     def history() -> None:
-        name = a_var.get()
-        if name not in candidates:
+        name = candidate_names.get(a_var.get())
+        if name is None:
             status.set('请选择候选节点 A。')
             return
         label = target_var.get()
@@ -276,16 +278,16 @@ def launch() -> int:
         start('history', lambda: (label, summarize_node(default_path(), name, target=target_map[label])))
 
     def target_history() -> None:
-        name = a_var.get()
-        if name not in candidates:
+        name = candidate_names.get(a_var.get())
+        if name is None:
             status.set('请选择候选节点 A。')
             return
         start('target_history', lambda: summarize_targets(default_path(), name))
 
     def pair_history() -> None:
-        a, b = a_var.get(), b_var.get()
+        a, b = candidate_names.get(a_var.get()), candidate_names.get(b_var.get())
         label = target_var.get()
-        if a not in candidates or b not in candidates or a == b:
+        if a is None or b is None or a == b:
             status.set('请选择两个不同的候选节点。')
             return
         if label not in target_map:
@@ -328,14 +330,15 @@ def launch() -> int:
         root.destroy()
 
     def poll() -> None:
-        nonlocal candidates, pending, last_selection
+        nonlocal candidates, candidate_names, pending, last_selection
         try:
             while True:
                 kind, data = events.get_nowait()
                 if stop.is_set() and active_kind in ('sample', 'compare', 'matrix'):
                     kind = 'cancelled'
                 if kind == 'inventory':
-                    candidates = data
+                    candidate_names = {safe_terminal_text(name): name for name in data if name}
+                    candidates = list(candidate_names)
                     select_a.configure(values=candidates)
                     select_b.configure(values=candidates)
                     a_var.set(candidates[0] if candidates else '')

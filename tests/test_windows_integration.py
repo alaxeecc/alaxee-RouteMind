@@ -303,8 +303,15 @@ def test_native_tk_manual_save_and_history_with_fake_core(monkeypatch, tmp_path)
     monkeypatch.setattr(tkinter, 'Tk', lambda: root)
     monkeypatch.setattr(app, 'MihomoClient', lambda: object())
     monkeypatch.setattr(app, 'active_probe', nullcontext)
-    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['fake-node'])
-    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((123,), 0))
+    raw_name = 'fake\u202enode'
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: [raw_name])
+    measured_names = []
+
+    def sample(_client, name, _stop, _target):
+        measured_names.append(name)
+        return RepeatResult((123,), 0)
+
+    monkeypatch.setattr(app.tasks, 'sample', sample)
     monkeypatch.setattr(app, 'default_path', lambda: tmp_path / 'samples.db')
     report = DiagnosticReport(tuple(Check(f'检查{i}', 'ok', '结果正常') for i in range(30)))
     monkeypatch.setattr(app, 'check_environment', lambda client: report)
@@ -363,6 +370,7 @@ def test_native_tk_manual_save_and_history_with_fake_core(monkeypatch, tmp_path)
     assert app.launch() == 0
     assert not errors, str(errors)
     assert stage[0] == 'done'
+    assert measured_names == [raw_name]
     assert (tmp_path / 'samples.db').is_file()
 
 
