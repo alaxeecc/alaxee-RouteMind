@@ -5,8 +5,8 @@
 
 RouteMind 的目标不是单纯寻找 ping 值最低的代理节点，而是持续测量真实网络表现，理解不同节点在不同时间、目标服务和使用场景下的差异，并在可验证、可回退的前提下，为 Mihomo 代理环境推荐或执行更合适的路由。
 
-> **Project status: Proposal / Architecture planning — key design decisions recorded**  
-> 当前阶段为项目启动与技术方案定义：探测通道（ADR-001）与技术栈（ADR-002）已决策，待只读环境诊断后进入 Phase 1；尚未实现网络探测器、评分器或自动调度器。
+> **项目状态：Phase 1 手动测量预览，尚非正式产品。**  
+> 已实现本地桌面和命令行的手动延迟测量、有限对照及可选本地汇总；不自动调度或切换代理组。早期命令行在用户实际环境测过，后续新功能仍需集中实测。影子评价、场景排名和自动选路尚未实现。
 
 ## 为什么做这个项目
 
@@ -35,10 +35,10 @@ RouteMind 将从用户自己的网络测量数据出发，建立可解释的节�
 ## 首期目标环境
 
 - Windows 11（优先支持）。
-- Clash Party 2.0.4 作为首个验证客户端。
-- Mihomo 兼容代理核心及其本地 External Controller API。
+- Clash Party **2.0.5** 作为当前用户环境的验证客户端。
+- Mihomo Smart 兼容核心；当前使用 Clash Party 的动态 Windows 命名管道访问 API，不假设 TCP 控制器可用。
 - 本地 SQLite 数据库；离线分析与训练优先。
-- 实现语言与形态：Python 3.12+ 的 Windows 本地应用，本地 API 仅回环（见 ADR-002）。
+- 实现语言与形态：Python 3.12–3.13 的 Windows 本地应用（见 ADR-002）；无对外提供的本地 API 服务。
 
 客户端和核心版本、API 能力及 Smart Core 配置均须在实现前重新核对，不将某一版本的行为视为永久稳定契约。
 
@@ -49,6 +49,8 @@ RouteMind 将从用户自己的网络测量数据出发，建立可解释的节�
 - [分阶段路线图](docs/ROADMAP.md)
 - [ADR-001 受控探测通道设计](docs/ADR-001-PROBE-CHANNEL.md)
 - [ADR-002 技术栈与仓库布局](docs/ADR-002-STACK-AND-LAYOUT.md)
+- [ADR-003 统一选路和分阶段迁移](docs/ADR-003-UNIFIED-ROUTING-STRATEGY.md)
+- [Phase 1 当前实现与验证边界](docs/PHASE1-PLAN.md)
 - [只读环境诊断清单（Phase 0）](docs/ENV_DIAGNOSIS_CHECKLIST.md)
 - [项目检查点](PROJECT_STATE.md)
 
@@ -74,4 +76,6 @@ RouteMind 将从用户自己的网络测量数据出发，建立可解释的节�
 
 ### Phase 1 开发预览
 
-只读 Windows 命名管道适配器、手动延迟测试和桌面预览已开始实现，已在 Windows 真实内核验证版本读取，其他功能仍待验证，也不是正式发布版本。使用方法、测试边界和待办见 [Phase 1 计划](docs/PHASE1-PLAN.md)。不自动修改 Clash Party 配置或切换代理组。
+Windows 命名管道适配器只发送 GET 请求；手动延迟测试仍会产生少量网络流量，并可能影响内核内部统计。早期版本已在用户 Windows 的真实内核上验证版本、节点读取、单次与重复测量及一条汇总的保存读取；**当前版本的新保护、桌面界面和其他目标仍需用户实测**。
+
+Windows 自动化已在模拟内核下验证管道、互斥、部分桌面流程，并构建、打开和关闭过预览程序；这不等于真实环境联调或界面视觉验收。当前没有可下载的正式 EXE；测试源码包见 [`artifacts/RouteMind-phase1-preview.zip`](artifacts/RouteMind-phase1-preview.zip)。使用方法、隐私边界和待办见 [Phase 1 计划](docs/PHASE1-PLAN.md)。不自动修改 Clash Party 配置或切换代理组。
