@@ -81,6 +81,7 @@ listeners:
 - 样本必须携带 `method_version`：delay API 与隧道探测语义不同，**不得混池聚合**（`probe_samples.method_version` 字段已为此设计）。
 - 测试组在订阅刷新 / Smart 覆写下能否存活 → 列入 Phase 0 验证项（见 §5）。
 - 若未来核心提供更细粒度只读探测能力，适配层可平滑替换通道，不影响上层统计与排名。
+- 另注：Clash Party 提供带鉴权的 **MCP 服务**（含 `selectProxy` / `resetProxy` 等操作，写权限可关闭），可作为 Phase 4 受控执行的备用适配通道候选；其 Token 属敏感凭据，同样不得入 Git。
 
 ## 5. 待 Phase 0 验证的假设
 

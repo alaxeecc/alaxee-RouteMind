@@ -9,8 +9,11 @@
 
 ## 0. 准备
 
-- 在 Clash Party 设置中找到 External Controller 监听地址与 Secret（常见为 `127.0.0.1:9090` 一类端口，以实际为准）。
-- Secret 仅存于本机环境变量，**不粘贴进本文件、不进 Git、不进任何输出**：
+在 Clash Party 主界面：**侧边栏「设置」→「Mihomo 设置」**（页面标题为"内核设置"）。这一页里找两个字段（UI 里不叫"外部控制"）：
+
+- **「监听地址」** = external-controller，形如 `127.0.0.1:9090` → 抄进 `$ctrl`；
+- **「访问密钥」** = secret，密码框默认显示圆点，点右侧**眼睛图标**显示明文 → 抄进环境变量。
+  ⚠️ 只复制现有密钥；**不要点「生成密钥」按钮**（它会替换掉当前密钥）。Secret 仅存于本机环境变量，**不粘贴进本文件、不进 Git、不进任何输出**。
 
 ```powershell
 $env:MIHOMO_SECRET = "<仅在本机会话中设置>"
@@ -79,10 +82,11 @@ curl.exe -s -H "Authorization: Bearer $env:MIHOMO_SECRET" "$ctrl/connections" > 
 
 ## 6. Smart Core 行为只读观察
 
-- [ ] 自动 Smart 规则覆写是否启用（Clash Party 配置界面 / 本地 profile）：`是 / 否 / 不确定`
-- [ ] Smart Group 是否实际承载流量（观察 `/connections` 的 `chains` 是否经过）：`是 / 否`
-- [ ] LightGBM / 数据采集开关状态：`____________`
+- [ ] 自动 Smart 规则覆写（「使用自动 Smart 规则覆写」开关）是否启用：`是 / 否 / 不确定`
+- [ ] 「启用 Smart 内核」开关状态：`____________`
+- [ ] LightGBM / 数据采集开关（「使用 LightGBM」/「收集数据」）状态：`____________`
 - [ ] 本地数据目录与文件清单（**仅列文件名与大小**，不打开内容）：`____________`
+- [ ] MCP 服务（应用设置 → MCP）：是否启用、端口、是否开启「允许 MCP 编辑和操作」（**MCP Token 不记录**）——这是 RouteMind Phase 4 的备用集成通道（含 selectProxy / resetProxy 操作），`____________`
 
 ## 7. 测试组可行性评估（只评估，不执行任何写操作）
 
