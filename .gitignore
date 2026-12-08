@@ -31,3 +31,8 @@ node_modules/
 
 # Local development caches
 .cache/
+
+# Desktop build artifacts
+/build/
+/dist/
+/*.spec

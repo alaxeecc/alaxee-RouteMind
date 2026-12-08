@@ -14,6 +14,7 @@ routemind = "routemind.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8,<10", "ruff>=0.8", "mypy>=1.13"]
+build = ["pyinstaller>=6.10,<7; sys_platform == 'win32'"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
