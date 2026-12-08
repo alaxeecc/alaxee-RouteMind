@@ -1,0 +1,30 @@
+# --- RouteMind runtime data: never commit (see docs security constraints) ---
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+/logs/
+/exports/
+/models/
+/credentials/
+.env
+.env.*
+*.pem
+*.key
+
+# --- OS / editor noise ---
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
+
+# --- Python (candidate implementation language) ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# --- Node (candidate implementation language) ---
+node_modules/
