@@ -280,3 +280,59 @@ def summarize_targets(path: Path, name: str, days: int = 7, *,
                          for key, target_id in TARGET_IDS.items())
     except (OSError, sqlite3.Error, UnicodeError, ValueError) as exc:
         raise StoreError('读取本地统计失败，未输出数据库或节点详情。') from exc
+
+
+@dataclass(frozen=True)
+class HistoryPair:
+    a: NodeSummary
+    b: NodeSummary
+
+
+def summarize_pair(path: Path, name_a: str, name_b: str, days: int = 7, *,
+                   target: str = DEFAULT_TARGET, now: int | None = None) -> HistoryPair:
+    """Read two independent histories in one snapshot, never pairing or ranking runs."""
+    from routemind.store.migrations import APPLICATION_ID, SCHEMA_VERSION
+
+    if not name_a or not name_b or name_a == name_b:
+        raise StoreError('请选择两个不同的节点。')
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 30:
+        raise StoreError('统计天数须在 1–30 之间。')
+    if target not in TARGET_IDS:
+        raise StoreError('仅支持内置测试目标。')
+    timestamp = int(time.time()) if now is None else now
+    if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
+        raise StoreError('时间戳无效。')
+    if not path.is_file():
+        raise StoreError('尚无本地样本数据库。')
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True,
+                                     timeout=5)) as conn:
+            conn.execute('BEGIN')
+            if (conn.execute('PRAGMA application_id').fetchone()[0] != APPLICATION_ID or
+                    conn.execute('PRAGMA user_version').fetchone()[0] != SCHEMA_VERSION):
+                raise StoreError('数据库不属于 RouteMind 或版本不受支持。')
+            key_row = conn.execute('SELECT value FROM metadata WHERE key = ?', ('node_id_key',)).fetchone()
+            if key_row is None or not isinstance(key_row[0], bytes) or len(key_row[0]) != 32:
+                raise StoreError('数据库节点标识密钥无效。')
+            ids = tuple(hmac.new(key_row[0], name.encode('utf-8'), hashlib.sha256).hexdigest()
+                        for name in (name_a, name_b))
+            rows = conn.execute('''
+                SELECT node_id, COUNT(*), COALESCE(SUM(attempted), 0),
+                       COALESCE(SUM(successes), 0), COALESCE(SUM(timeout_responses), 0),
+                       MAX(CASE WHEN rn = 1 THEN observed_at END),
+                       MAX(CASE WHEN rn = 1 THEN median_ms END)
+                FROM (
+                    SELECT node_id, attempted, successes, timeout_responses, observed_at, median_ms,
+                           ROW_NUMBER() OVER (PARTITION BY node_id
+                               ORDER BY observed_at DESC, run_id DESC) AS rn
+                    FROM probe_runs
+                    WHERE node_id IN (?, ?) AND target_id = ? AND method_version = ?
+                          AND observed_at >= ? AND observed_at <= ?
+                ) GROUP BY node_id
+            ''', (*ids, TARGET_IDS[target], METHOD_VERSION, timestamp - days * 86400, timestamp)).fetchall()
+            by_id = {row[0]: row[1:] for row in rows}
+            summaries = [NodeSummary(days, *by_id.get(node_id, (0, 0, 0, 0, None, None)))
+                         for node_id in ids]
+            return HistoryPair(summaries[0], summaries[1])
+    except (OSError, sqlite3.Error, UnicodeError, ValueError) as exc:
+        raise StoreError('读取本地统计失败，未输出数据库或节点详情。') from exc

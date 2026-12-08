@@ -579,3 +579,33 @@ def test_confirming_new_action_discards_pending(monkeypatch):
 
     prepare(monkeypatch, scenario)
     assert app.launch() == 0
+
+
+def test_pair_history_is_explicit_local_only_and_scoped_to_target(monkeypatch):
+    from routemind.store.local import HistoryPair, NodeSummary
+
+    empty = NodeSummary(7, 0, 0, 0, 0, None, None)
+    summary = Mock(return_value=HistoryPair(empty, empty))
+    client = Mock()
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
+    monkeypatch.setattr(app, 'MihomoClient', lambda: client)
+    monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
+    monkeypatch.setattr(app, 'summarize_pair', summary)
+
+    def scenario(root, buttons):
+        summary.assert_not_called()
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['combos'][2].config['textvariable'].set('Cloudflare 204（HTTPS）')
+        buttons['combos'][2].bindings['<<ComboboxSelected>>'](None)
+        buttons['历史并列 A/B'].invoke()
+        root.tick()
+        summary.assert_called_once_with('local-db', 'a', 'b', target='cloudflare-https')
+        assert '并非配对实验' in buttons['output'].get()
+        assert '没有已保存测量' in buttons['output'].get()
+        client.proxies.assert_not_called()
+        client.delay.assert_not_called()
+        client.connections.assert_not_called()
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0

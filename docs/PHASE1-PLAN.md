@@ -62,6 +62,8 @@ uv run routemind sample --save --target gstatic-https '节点名称'
 uv run routemind history
 # 按目标分别查看已保存测量；不发起测速：
 uv run routemind target-history -- '节点名称'
+# 同一目标下并列历史；不测速、不排名：
+uv run routemind compare-history --target gstatic-http -- '节点A' '节点B'
 # 危险操作：确认清空所有本地测量后才运行；不保证擦除磁盘残留或备份：
 # uv run routemind clear-history --confirm
 uv run routemind stats --target gstatic-https -- '节点名称'
@@ -102,3 +104,6 @@ Windows CI 另外通过真实 Tk 组件、模拟节点与模拟测量值，检�
 
 #### 临时 Windows 预览包
 当手动触发并选择打包，或在当前开发分支提交信息明确包含 `[preview-package]` 时，CI 在两个 Windows 测试任务全部通过后重新构建，并对这一份产物做打开/关闭测试，随后将整个文件夹作为 GitHub Actions 临时工件保存 7 天。工件含来源提交和每个文件的 SHA-256 清单；校验和只能帮助发现损坏，不是签名或身份认证。该预览未经代码签名，也不是正式发布；不含用户节点或数据库。解压后需保留整个文件夹，不能只拿走 EXE。用户真实环境联调和界面视觉检查仍未完成；暂不要求用户下载测试。
+
+#### 两节点本地历史并列
+`compare-history` / 桌面「历史并列 A/B」只在用户手动选择时读取本地库，同一数据库快照按所选单一目标、当前方法版本及相同时间窗口分别统计 A、B 的已保存完成批次，显示次数、成功数、HTTP 408/504 数及各自最近一组中位数和时间。未记录的节点明确显示无数据；不会测速、保存新记录、切换或给出排名。两边测量时间和次数可能不同，并非配对试验；旧记录超时未知，不能由此断言谁更好或代表下载速度。结果不输出节点名，但数据和伪名仍需保护。Windows 用户环境尚未实测。

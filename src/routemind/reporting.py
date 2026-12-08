@@ -1,7 +1,7 @@
 """Neutral presentation of local history; no rankings or cross-target merging."""
 from datetime import UTC, datetime
 
-from routemind.store.local import TargetHistory
+from routemind.store.local import HistoryPair, TargetHistory
 
 LABELS = {'gstatic-http': 'Google HTTP', 'gstatic-https': 'Google HTTPS',
           'cloudflare-https': 'Cloudflare HTTPS'}
@@ -20,4 +20,21 @@ def format_target_history(history: tuple[TargetHistory, ...], days: int) -> str:
         lines.append(f'{label}：{row.runs} 组，成功 {row.successes}/{row.attempts}；'
                      f'最近 {when} 中位数 {median}')
     lines.append('各目标不可混合排名；仅含已保存测量，旧记录超时未知。')
+    return '\n'.join(lines)
+
+
+def format_history_pair(pair: HistoryPair, target_label: str) -> str:
+    lines = [f'过去 {pair.a.days} 天，目标：{target_label}（已保存的完成测量）']
+    for label, summary in (('A', pair.a), ('B', pair.b)):
+        if summary.runs == 0:
+            lines.append(f'节点 {label}：没有已保存测量')
+            continue
+        when = (datetime.fromtimestamp(summary.latest_at, UTC).strftime('%Y-%m-%d %H:%M UTC')
+                if summary.latest_at is not None else '时间未知')
+        median = (f'{summary.latest_median_ms:g} 毫秒' if summary.latest_median_ms is not None
+                  else '无成功样本')
+        lines.append(f'节点 {label}：{summary.runs} 组，成功 {summary.successes}/{summary.attempts}，'
+                     f'HTTP 408/504 {summary.timeout_responses} 次；最近 {when} 中位数 {median}')
+    lines.append('两边可能在不同时间测得，并非配对实验；只含已保存批次，旧记录超时未知。')
+    lines.append('不作排名或自动选路；结果不能代表下载速度或长期表现。')
     return '\n'.join(lines)
