@@ -295,6 +295,7 @@ def test_native_tk_manual_save_and_history_with_fake_core(monkeypatch, tmp_path)
     from contextlib import nullcontext
 
     from routemind.desktop import app
+    from routemind.diagnostics.selftest import Check, DiagnosticReport
     from routemind.probe.repeat import RepeatResult
 
     root = tkinter.Tk()
@@ -305,6 +306,8 @@ def test_native_tk_manual_save_and_history_with_fake_core(monkeypatch, tmp_path)
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['fake-node'])
     monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((123,), 0))
     monkeypatch.setattr(app, 'default_path', lambda: tmp_path / 'samples.db')
+    report = DiagnosticReport(tuple(Check(f'检查{i}', 'ok', '结果正常') for i in range(30)))
+    monkeypatch.setattr(app, 'check_environment', lambda client: report)
     stage = ['load']
     errors = []
     deadline = time.monotonic() + 15
@@ -321,6 +324,7 @@ def test_native_tk_manual_save_and_history_with_fake_core(monkeypatch, tmp_path)
             buttons = {w.cget('text'): w for w in widgets if w.winfo_class() == 'TButton'}
             labels = [w for w in widgets if w.winfo_class() == 'TLabel']
             status_texts = [root.getvar(w.cget('textvariable')) for w in labels if w.cget('textvariable')]
+            status_texts += [w.get('1.0', 'end-1c') for w in widgets if w.winfo_class() == 'Text']
             if stage[0] == 'load':
                 buttons['读取节点'].invoke()
                 stage[0] = 'wait_load'
@@ -336,6 +340,17 @@ def test_native_tk_manual_save_and_history_with_fake_core(monkeypatch, tmp_path)
                 stage[0] = 'wait_history'
             elif stage[0] == 'wait_history' and any('本地统计读取完成' in text for text in status_texts):
                 assert any('成功 1/1' in text and '123' in text for text in status_texts)
+                buttons['检查环境'].invoke()
+                stage[0] = 'wait_report'
+            elif stage[0] == 'wait_report' and any('检查完成' in text for text in status_texts):
+                output = next(w for w in widgets if w.winfo_class() == 'Text')
+                assert output.cget('state') == 'disabled'
+                assert '检查29' in output.get('1.0', 'end-1c')
+                root.update_idletasks()
+                assert output.yview()[1] < 1.0
+                output.yview_moveto(1.0)
+                root.update_idletasks()
+                assert output.yview()[1] == 1.0
                 stage[0] = 'done'
                 root.destroy()
                 return

@@ -104,11 +104,29 @@ def launch() -> int:
     ttk.Label(frame, textvariable=status, wraplength=690).grid(
         row=7, column=0, columnspan=2, sticky='w', pady=(12, 12))
     ttk.Separator(frame).grid(row=8, column=0, columnspan=2, sticky='ew')
-    ttk.Label(frame, textvariable=result, wraplength=690, justify='left').grid(
-        row=9, column=0, columnspan=2, sticky='nw', pady=(16, 0))
-    ttk.Label(frame, text='连接概况会在内存中读取域名和进程等信息，仅展示汇总。保存时清理超过 30 天的记录。',
-              wraplength=690).grid(row=10, column=0, columnspan=2, sticky='sw', pady=(24, 0))
-    frame.rowconfigure(10, weight=1)
+    output_frame = ttk.Frame(frame)
+    output_frame.grid(row=9, column=0, columnspan=2, sticky='nsew', pady=(12, 0))
+    output_frame.columnconfigure(0, weight=1)
+    output_frame.rowconfigure(0, weight=1)
+    output = tk.Text(output_frame, wrap='word', height=5, font=('Segoe UI', 10),
+                     state='disabled', relief='solid', borderwidth=1)
+    scrollbar = ttk.Scrollbar(output_frame, orient='vertical', command=output.yview)
+    output.configure(yscrollcommand=scrollbar.set)
+    output.grid(row=0, column=0, sticky='nsew')
+    scrollbar.grid(row=0, column=1, sticky='ns')
+
+    def update_output(*_args: object) -> None:
+        output.configure(state='normal')
+        output.delete('1.0', 'end')
+        output.insert('1.0', result.get())
+        output.configure(state='disabled')
+        output.yview_moveto(0)
+
+    result.trace_add('write', update_output)
+    update_output()
+    ttk.Label(frame, text='结果可滚动查看。连接信息仅在内存中处理；保存时清理超过 30 天的记录。',
+              wraplength=690).grid(row=10, column=0, columnspan=2, sticky='sw', pady=(12, 0))
+    frame.rowconfigure(9, weight=1)
 
     def set_busy(value: bool) -> None:
         nonlocal busy

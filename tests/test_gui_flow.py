@@ -11,12 +11,19 @@ from routemind.probe.repeat import RepeatResult
 class FakeVar:
     def __init__(self, value=''):
         self.value = value
+        self.callbacks = []
 
     def get(self):
         return self.value
 
     def set(self, value):
         self.value = value
+        for callback in self.callbacks:
+            callback('', '', 'write')
+
+    def trace_add(self, mode, callback):
+        assert mode == 'write'
+        self.callbacks.append(callback)
 
 
 class FakeWidget:
@@ -24,6 +31,9 @@ class FakeWidget:
         self.kind = kind
         self.config = dict(kwargs)
         self.bindings = {}
+        self.text = ''
+        if kind == 'Text':
+            registry['output'] = self
         if kind == 'Button':
             registry[kwargs['text']] = self
         if kind == 'Combobox':
@@ -42,6 +52,24 @@ class FakeWidget:
 
     def configure(self, **kwargs):
         self.config.update(kwargs)
+
+    def delete(self, *args):
+        self.text = ''
+
+    def insert(self, index, text):
+        self.text = text
+
+    def get(self, *args):
+        return self.text
+
+    def yview(self, *args):
+        pass
+
+    def yview_moveto(self, *args):
+        pass
+
+    def set(self, *args):
+        pass
 
     def bind(self, event, callback):
         self.bindings[event] = callback
@@ -102,8 +130,9 @@ def prepare(monkeypatch, scenario):
     registry = {}
     root = FakeRoot(lambda r: scenario(r, registry))
     ttk = SimpleNamespace(**{kind: (lambda *a, _kind=kind, **kw: FakeWidget(registry, _kind, *a, **kw))
-                             for kind in ('Frame', 'Label', 'Combobox', 'Button', 'Separator')})
+                             for kind in ('Frame', 'Label', 'Combobox', 'Button', 'Separator', 'Scrollbar')})
     tk = SimpleNamespace(Tk=lambda: root, StringVar=FakeVar, ttk=ttk,
+                         Text=lambda *a, **kw: FakeWidget(registry, 'Text', *a, **kw),
                          messagebox=SimpleNamespace(askyesno=lambda *a, **kw: registry.get('confirm', False)))
     monkeypatch.setitem(sys.modules, 'tkinter', tk)
     monkeypatch.setattr(app.threading, 'Thread', ImmediateThread)
@@ -250,7 +279,7 @@ def test_gui_overview_is_explicit_and_displays_only_aggregates(monkeypatch):
         buttons['连接概况'].invoke()
         root.tick()
         client.connections.assert_called_once()
-        texts = [w.config['textvariable'].get() for w in buttons['text_labels']]
+        texts = [w.config['textvariable'].get() for w in buttons['text_labels']] + [buttons['output'].get()]
         assert any('当前连接数：1' in text for text in texts)
         assert all('private.invalid' not in text for text in texts)
         save.assert_not_called()
@@ -272,7 +301,7 @@ def test_gui_clear_history_requires_confirmation(monkeypatch):
         buttons['清空本地历史'].invoke()
         root.tick()
         clear.assert_called_once_with('local-db')
-        texts = [w.config['textvariable'].get() for w in buttons['text_labels']]
+        texts = [w.config['textvariable'].get() for w in buttons['text_labels']] + [buttons['output'].get()]
         assert any('2 条' in text for text in texts)
         assert any('备份可能仍存在' in text for text in texts)
 
@@ -289,7 +318,7 @@ def test_gui_check_runs_only_when_requested_and_does_not_expose_names(monkeypatc
         buttons['检查环境'].invoke()
         root.tick()
         checker.assert_called_once()
-        text = '\n'.join(w.config['textvariable'].get() for w in buttons['text_labels'])
+        text = '\n'.join([w.config['textvariable'].get() for w in buttons['text_labels']] + [buttons['output'].get()])
         assert '识别到 2 个候选节点' in text
 
     prepare(monkeypatch, scenario)
@@ -340,7 +369,7 @@ def test_gui_target_history_is_user_triggered_and_does_not_probe(monkeypatch):
         root.tick()
         history.assert_called_once_with('local-db', 'a')
         measured.assert_not_called()
-        text = '\n'.join(w.config['textvariable'].get() for w in buttons['text_labels'])
+        text = '\n'.join([w.config['textvariable'].get() for w in buttons['text_labels']] + [buttons['output'].get()])
         assert 'Google HTTP' in text and '未发起测速' in text
 
     prepare(monkeypatch, scenario)
@@ -439,6 +468,25 @@ def test_gui_close_when_idle_without_pending_needs_no_confirmation(monkeypatch):
     def scenario(root, buttons):
         root.protocols['WM_DELETE_WINDOW']()
         assert root.destroyed
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+def test_result_widget_is_read_only_and_updates_with_diagnostics(monkeypatch):
+    from routemind.diagnostics.selftest import Check, DiagnosticReport
+
+    monkeypatch.setattr(app, 'check_environment', lambda client: DiagnosticReport((
+        Check('测试', 'ok', '结果一'), Check('测试二', 'warning', '结果二'))))
+
+    def scenario(root, buttons):
+        output = buttons['output']
+        assert output.config['state'] == 'disabled'
+        assert '这里会显示' in output.get()
+        buttons['检查环境'].invoke()
+        root.tick()
+        assert '结果一' in output.get() and '结果二' in output.get()
+        assert output.config['state'] == 'disabled'
 
     prepare(monkeypatch, scenario)
     assert app.launch() == 0
