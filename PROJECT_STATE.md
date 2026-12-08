@@ -23,7 +23,7 @@
 
 - ADR-003 records the target of one RouteMind decision authority per controlled group, with evidence-based staged migration rather than indefinite dependence on the existing helper.
 
-- Phase 1 initial GET-only named-pipe client, manual L1 CLI, and opt-in pseudonymous SQLite probe summaries implemented; Windows version, node count and a single delay validated; manual bounded repeat sampling validated on Windows (3 successful measurements); local per-node stats validated against one saved run on Windows; bounded manual two-node comparison implemented, Windows validation pending; Windows basic persistence verified; failure-mode, retention and locked installation verification pending. See `docs/PHASE1-PLAN.md`.
+- Phase 1 initial GET-only named-pipe client, manual L1 CLI, and opt-in pseudonymous SQLite probe summaries implemented; Windows version, node count and a single delay validated; manual bounded repeat sampling validated on Windows (3 successful measurements); local per-node stats validated against one saved run on Windows; bounded manual two-node comparison and initial desktop preview implemented, Windows validation pending; Windows basic persistence verified; failure-mode, retention and locked installation verification pending. See `docs/PHASE1-PLAN.md`.
 
 ## Next
 

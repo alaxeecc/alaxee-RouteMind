@@ -17,6 +17,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog='routemind', description='Mihomo 只读诊断（Windows 命名管道）')
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('version', help='读取内核版本')
+    sub.add_parser('gui', help='打开手动只读桌面预览')
     nodes = sub.add_parser('nodes', help='列出节点名称和类型（仅在本机显示）')
     nodes.add_argument('--show-names', action='store_true', help='明确允许在终端显示节点名')
     inventory = sub.add_parser('inventory', help='保守分类代理条目，不发起测速')
@@ -43,6 +44,13 @@ def main() -> int:
     args = parser.parse_args()
     client = MihomoClient()
     try:
+        if args.command == 'gui':
+            from routemind.desktop.app import GuiError, launch
+            try:
+                return launch()
+            except GuiError as exc:
+                print(f'失败: {exc}', file=sys.stderr)
+                return 1
         if args.command == 'version':
             value = client.version()
             print(f"版本: {value.get('version', '未知')}")
