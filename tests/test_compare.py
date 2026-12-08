@@ -62,6 +62,8 @@ def test_cli_compare_does_not_print_node_names(monkeypatch, capsys):
     from routemind.probe.repeat import RepeatResult
 
     monkeypatch.setattr(sys, 'argv', ['routemind', 'compare', 'secret-a', 'secret-b'])
+    from contextlib import nullcontext
+    monkeypatch.setattr(cli, 'active_probe', nullcontext)
     monkeypatch.setattr(cli, 'compare_nodes', lambda *a, **kw: Comparison(
         RepeatResult((10, 20), 0), RepeatResult((30,), 1)))
     assert cli.main() == 0

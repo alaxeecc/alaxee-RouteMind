@@ -7,6 +7,7 @@ from typing import Any
 from routemind.adapter.client import ApiError, MihomoClient
 from routemind.adapter.pipe import PipeError
 from routemind.desktop import tasks
+from routemind.probe.guard import ProbeGuardError, active_probe
 from routemind.probe.repeat import RepeatResult
 from routemind.store.local import StoreError, default_path, save_run, summarize_node
 
@@ -108,12 +109,16 @@ def launch() -> int:
 
         def worker() -> None:
             try:
-                data = operation()
+                if kind in ('sample', 'compare'):
+                    with active_probe():
+                        data = operation()
+                else:
+                    data = operation()
                 events.put(('cancelled', None) if stop.is_set() and kind in ('sample', 'compare')
                            else (kind, data))
             except tasks.Cancelled:
                 events.put(('cancelled', None))
-            except (ApiError, PipeError, StoreError, ValueError) as exc:
+            except (ApiError, PipeError, ProbeGuardError, StoreError, ValueError) as exc:
                 events.put(('error', str(exc)))
             except Exception:  # noqa: BLE001 - keep UI responsive without leaking errors
                 events.put(('error', '操作失败，请确认 Clash Party 和本地数据状态。'))

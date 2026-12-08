@@ -7,6 +7,7 @@ from routemind.adapter.client import ApiError, MihomoClient
 from routemind.adapter.inventory import classify
 from routemind.adapter.pipe import PipeError
 from routemind.probe.compare import compare_nodes
+from routemind.probe.guard import ProbeGuardError, active_probe
 from routemind.probe.repeat import repeat_delay
 from routemind.store.local import StoreError, default_path, recent_runs, save_run, summarize_node
 
@@ -84,9 +85,10 @@ def main() -> int:
         elif args.command == 'compare':
             print('手动对照：最多 10 次，顺序请求，不切换线路，不保存；会产生少量代理流量。',
                   flush=True)
-            comparison = compare_nodes(client, args.node_a, args.node_b, TARGET,
-                                       rounds=args.rounds, interval=args.interval,
-                                       timeout_ms=args.timeout)
+            with active_probe():
+                comparison = compare_nodes(client, args.node_a, args.node_b, TARGET,
+                                           rounds=args.rounds, interval=args.interval,
+                                           timeout_ms=args.timeout)
             for label, result in [('A', comparison.a), ('B', comparison.b)]:
                 median_text = (f'{result.median_ms:g} ms'
                                if result.median_ms is not None else '无成功样本')
@@ -111,11 +113,14 @@ def main() -> int:
                 print('没有符合条件的已保存测量。')
         elif args.command == 'delay':
             print(f'测试目标: {TARGET}（会产生少量代理流量）')
-            print(f'延迟: {client.delay(args.name, TARGET, args.timeout)} ms')
+            with active_probe():
+                delay_ms = client.delay(args.name, TARGET, args.timeout)
+            print(f'延迟: {delay_ms} ms')
         else:
             print(f'测试目标: {TARGET}（会产生少量代理流量）', flush=True)
-            result = repeat_delay(client, args.name, TARGET, count=args.count,
-                                  interval=args.interval, timeout_ms=args.timeout)
+            with active_probe():
+                result = repeat_delay(client, args.name, TARGET, count=args.count,
+                                      interval=args.interval, timeout_ms=args.timeout)
             print(f'完成: {len(result.delays_ms) + result.failures} 次，成功: '
                   f'{len(result.delays_ms)} 次，HTTP 408/504: {result.failures} 次')
             if args.save:
@@ -129,7 +134,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print('\n已取消；不保存结果。', file=sys.stderr)
         return 130
-    except (ApiError, PipeError, StoreError, ValueError) as exc:
+    except (ApiError, PipeError, ProbeGuardError, StoreError, ValueError) as exc:
         print(f'失败: {exc}', file=sys.stderr)
         return 1
 

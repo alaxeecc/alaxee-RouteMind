@@ -29,7 +29,8 @@ def compare_nodes(
 
     Only completed comparisons are returned. HTTP 408/504 count as timeout
     responses, not proof of a node fault. Any other error aborts the comparison.
-    Budgets apply to this process only, not other tools or concurrent processes.
+    Per-run budgets do not coordinate with old helpers or other tools; entry points
+    use a session-local cooperative guard for participating RouteMind processes.
     """
     if not name_a or not name_b or name_a == name_b:
         raise ValueError('请指定两个不同的节点。')
