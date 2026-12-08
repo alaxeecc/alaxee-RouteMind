@@ -1,4 +1,4 @@
-"""Small local desktop preview. No background scheduling or route changes."""
+"""Local desktop preview. No background scheduling or route changes."""
 import queue
 import threading
 from collections.abc import Callable
@@ -7,6 +7,8 @@ from typing import Any
 from routemind.adapter.client import ApiError, MihomoClient
 from routemind.adapter.pipe import PipeError
 from routemind.desktop import tasks
+from routemind.probe.repeat import RepeatResult
+from routemind.store.local import StoreError, default_path, save_run, summarize_node
 
 
 class GuiError(Exception):
@@ -14,7 +16,6 @@ class GuiError(Exception):
 
 
 def launch() -> int:
-    # Delay importing Tk until explicitly requested; headless CLI remains usable.
     try:
         import tkinter as tk
         from tkinter import ttk
@@ -22,122 +23,194 @@ def launch() -> int:
     except (ImportError, RuntimeError) as exc:
         raise GuiError('无法启动桌面界面，请确认 Python 安装了 Tk 支持。') from exc
     except Exception as exc:
-        # Tk raises TclError on machines with no display; do not leak environment paths.
         raise GuiError('无法打开桌面界面，请确认图形桌面可用。') from exc
 
-    root.title('RouteMind · 只读预览')
-    root.geometry('720x500')
-    root.minsize(610, 460)
+    root.title('RouteMind · 手动测量预览')
+    root.geometry('760x600')
+    root.minsize(660, 550)
     root.columnconfigure(0, weight=1)
     root.rowconfigure(0, weight=1)
     frame = ttk.Frame(root, padding=24)
     frame.grid(row=0, column=0, sticky='nsew')
     frame.columnconfigure(0, weight=1)
     frame.columnconfigure(1, weight=1)
-    ttk.Label(frame, text='节点对照', font=('Segoe UI', 18, 'bold')).grid(
+    ttk.Label(frame, text='节点测量', font=('Segoe UI', 18, 'bold')).grid(
         row=0, column=0, columnspan=2, sticky='w')
-    ttk.Label(frame, text='手动比较两个节点；不会切换代理组，也不会自动保存。',
-              wraplength=650).grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 6))
-    ttk.Label(frame, text='每个节点测 2 次，测试间隔 5 秒；会产生少量代理流量。',
-              wraplength=650).grid(row=2, column=0, columnspan=2, sticky='w')
-
+    ttk.Label(frame, text='所有测量均手动启动，不会切换代理组。保存必须另行点击。',
+              wraplength=690).grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 6))
+    ttk.Label(frame, text='单节点 3 次；对照各 2 次；请求间隔 5 秒，会产生少量代理流量。',
+              wraplength=690).grid(row=2, column=0, columnspan=2, sticky='w')
     a_var, b_var = tk.StringVar(), tk.StringVar()
-    ttk.Label(frame, text='节点 A').grid(row=3, column=0, sticky='w', pady=(20, 4))
-    ttk.Label(frame, text='节点 B').grid(row=3, column=1, sticky='w', pady=(20, 4))
+    ttk.Label(frame, text='节点 A（单节点测量及历史使用）').grid(row=3, column=0, sticky='w', pady=(20, 4))
+    ttk.Label(frame, text='节点 B（仅对照使用）').grid(row=3, column=1, sticky='w', pady=(20, 4))
     select_a = ttk.Combobox(frame, textvariable=a_var, state='disabled')
     select_b = ttk.Combobox(frame, textvariable=b_var, state='disabled')
     select_a.grid(row=4, column=0, sticky='ew', padx=(0, 8))
     select_b.grid(row=4, column=1, sticky='ew', padx=(8, 0))
     status = tk.StringVar(value='请先读取候选节点。')
-    result = tk.StringVar(value='这里会显示本次测量结果。')
+    result = tk.StringVar(value='这里会显示测量或历史统计。')
     events: queue.Queue[tuple[str, Any]] = queue.Queue()
     busy = False
     candidates: list[str] = []
+    stop = threading.Event()
+    pending: tuple[str, RepeatResult] | None = None
+    active_kind = ''
 
     actions = ttk.Frame(frame)
-    actions.grid(row=5, column=0, columnspan=2, sticky='w', pady=(18, 12))
-    load_button = ttk.Button(actions, text='读取候选节点')
-    load_button.grid(row=0, column=0, padx=(0, 10))
-    compare_button = ttk.Button(actions, text='开始对照', state='disabled')
-    compare_button.grid(row=0, column=1)
-    ttk.Label(frame, textvariable=status, wraplength=650).grid(
-        row=6, column=0, columnspan=2, sticky='w', pady=(0, 12))
+    actions.grid(row=5, column=0, columnspan=2, sticky='w', pady=(18, 4))
+    load_button = ttk.Button(actions, text='读取节点')
+    sample_button = ttk.Button(actions, text='测量节点 A', state='disabled')
+    compare_button = ttk.Button(actions, text='对照 A 和 B', state='disabled')
+    history_button = ttk.Button(actions, text='查看 A 的历史', state='disabled')
+    for index, button in enumerate((load_button, sample_button, compare_button, history_button)):
+        button.grid(row=0, column=index, padx=(0, 8), pady=(0, 8))
+    save_button = ttk.Button(actions, text='保存本次 A 的结果', state='disabled')
+    save_button.grid(row=1, column=0, columnspan=2, sticky='w', padx=(0, 8))
+    cancel_button = ttk.Button(actions, text='取消测量', state='disabled')
+    cancel_button.grid(row=1, column=2, sticky='w')
+    ttk.Label(frame, textvariable=status, wraplength=690).grid(
+        row=6, column=0, columnspan=2, sticky='w', pady=(12, 12))
     ttk.Separator(frame).grid(row=7, column=0, columnspan=2, sticky='ew')
-    ttk.Label(frame, textvariable=result, wraplength=650, justify='left').grid(
+    ttk.Label(frame, textvariable=result, wraplength=690, justify='left').grid(
         row=8, column=0, columnspan=2, sticky='nw', pady=(16, 0))
-    ttk.Label(frame, text='候选按类型初筛；未知类型和本地入口不自动测速。',
-              wraplength=650).grid(row=9, column=0, columnspan=2, sticky='sw', pady=(24, 0))
+    ttk.Label(frame, text='保存时清理超过 30 天的记录；伪名数据库仍需保密。',
+              wraplength=690).grid(row=9, column=0, columnspan=2, sticky='sw', pady=(24, 0))
     frame.rowconfigure(9, weight=1)
 
     def set_busy(value: bool) -> None:
         nonlocal busy
         busy = value
         load_button.configure(state='disabled' if value else 'normal')
+        sample_button.configure(state='normal' if not value and candidates else 'disabled')
+        history_button.configure(state='normal' if not value and candidates else 'disabled')
         compare_button.configure(state='normal' if not value and len(candidates) >= 2 else 'disabled')
-        combobox_state = 'readonly' if not value and candidates else 'disabled'
-        select_a.configure(state=combobox_state)
-        select_b.configure(state=combobox_state)
+        save_button.configure(state='normal' if not value and pending else 'disabled')
+        cancel_button.configure(state='normal' if value and active_kind in ('sample', 'compare')
+                                else 'disabled')
+        state = 'readonly' if not value and candidates else 'disabled'
+        select_a.configure(state=state)
+        select_b.configure(state=state)
 
     def start(kind: str, operation: Callable[[], Any]) -> None:
+        nonlocal active_kind, pending
         if busy:
             return
+        if kind != 'save':
+            pending = None
+        stop.clear()
+        active_kind = kind
         set_busy(True)
-        status.set('读取节点中…' if kind == 'inventory' else '正在测量，请稍候…')
-        if kind == 'inventory':
-            result.set('读取后请选择节点，之前的结果已清除。')
-        if kind == 'compare':
-            result.set('测量进行中，完成后显示结果。')
+        status.set({'inventory': '读取节点中…', 'sample': '正在测量，请稍候…',
+                    'compare': '正在对照，请稍候…', 'history': '读取本地历史中…',
+                    'save': '保存本地汇总中…'}[kind])
+        if kind != 'save':
+            result.set('操作进行中，完成后显示结果。')
 
         def worker() -> None:
             try:
-                events.put((kind, operation()))
-            except (ApiError, PipeError, ValueError) as exc:
+                data = operation()
+                events.put(('cancelled', None) if stop.is_set() and kind in ('sample', 'compare')
+                           else (kind, data))
+            except tasks.Cancelled:
+                events.put(('cancelled', None))
+            except (ApiError, PipeError, StoreError, ValueError) as exc:
                 events.put(('error', str(exc)))
             except Exception:  # noqa: BLE001 - keep UI responsive without leaking errors
-                events.put(('error', '操作失败，请确认 Clash Party 运行正常。'))
+                events.put(('error', '操作失败，请确认 Clash Party 和本地数据状态。'))
         threading.Thread(target=worker, daemon=True).start()
 
     def load() -> None:
         start('inventory', lambda: tasks.candidate_names(MihomoClient()))
+
+    def sample() -> None:
+        name = a_var.get()
+        if name not in candidates:
+            status.set('请选择候选节点 A。')
+            return
+        start('sample', lambda: (name, tasks.sample(MihomoClient(), name, stop)))
 
     def compare() -> None:
         a, b = a_var.get(), b_var.get()
         if a not in candidates or b not in candidates or a == b:
             status.set('请选择两个不同的候选节点。')
             return
-        start('compare', lambda: tasks.compare(MihomoClient(), a, b))
+        start('compare', lambda: tasks.compare(MihomoClient(), a, b, stop))
+
+    def history() -> None:
+        name = a_var.get()
+        if name not in candidates:
+            status.set('请选择候选节点 A。')
+            return
+        start('history', lambda: summarize_node(default_path(), name))
+
+    def save() -> None:
+        if pending is None:
+            return
+        name, sample_result = pending
+        start('save', lambda: save_run(default_path(), name, sample_result))
+
+    def cancel() -> None:
+        if busy and active_kind in ('sample', 'compare'):
+            stop.set()
+            cancel_button.configure(state='disabled')
+            status.set('已请求取消：正在等待当前请求结束，不会再开始下一次。')
 
     def poll() -> None:
-        nonlocal candidates
+        nonlocal candidates, pending
         try:
             while True:
                 kind, data = events.get_nowait()
+                if stop.is_set() and active_kind in ('sample', 'compare'):
+                    kind = 'cancelled'
                 if kind == 'inventory':
                     candidates = data
                     select_a.configure(values=candidates)
                     select_b.configure(values=candidates)
                     a_var.set(candidates[0] if candidates else '')
                     b_var.set(candidates[1] if len(candidates) > 1 else '')
-                    status.set(f'找到 {len(candidates)} 个候选节点。' if len(candidates) >= 2
-                               else f'找到 {len(candidates)} 个候选节点；对照至少需要两个。')
+                    status.set(f'找到 {len(candidates)} 个候选节点。')
+                    result.set('请选择操作；候选按类型初筛，不是安全认证。')
+                elif kind == 'sample':
+                    pending = data
+                    result.set(tasks.format_sample(data[1]))
+                    status.set('测量完成。可选择保存本次节点 A 的汇总。')
                 elif kind == 'compare':
                     result.set(tasks.format_comparison(data))
                     status.set('对照完成；结果仅保留在本窗口。')
+                elif kind == 'history':
+                    result.set(tasks.format_summary(data))
+                    status.set('本地统计读取完成。')
+                elif kind == 'save':
+                    pending = None
+                    status.set('已保存本次汇总到本机。')
+                elif kind == 'cancelled':
+                    status.set('已取消；不显示或保存部分结果。')
+                    result.set('没有完整结果。')
                 else:
                     status.set(f'操作未完成：{data}')
-                    result.set('没有完整结果。')
+                    if active_kind != 'save':
+                        result.set('没有完整结果。')
                 set_busy(False)
         except queue.Empty:
             pass
         root.after(100, poll)
 
     def selection_changed(_event: object) -> None:
-        result.set('节点选择已改变，请重新测量。')
+        nonlocal pending
+        if busy:
+            return
+        pending = None
+        result.set('节点选择已改变，请重新测量或查看历史。')
+        set_busy(False)
 
     select_a.bind('<<ComboboxSelected>>', selection_changed)
     select_b.bind('<<ComboboxSelected>>', selection_changed)
     load_button.configure(command=load)
+    sample_button.configure(command=sample)
     compare_button.configure(command=compare)
+    history_button.configure(command=history)
+    save_button.configure(command=save)
+    cancel_button.configure(command=cancel)
     root.after(100, poll)
     root.mainloop()
     return 0

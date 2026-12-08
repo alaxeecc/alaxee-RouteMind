@@ -18,3 +18,61 @@ def test_format_without_node_names_or_invented_speed():
     assert '节点 A：成功 2/2' in text
     assert '节点 B：成功 0/2' in text and '无成功样本' in text
     assert '不代表下载速度或长期排名' in text
+
+
+def test_single_sample_rejects_non_candidate_without_probing():
+    import threading
+
+    import pytest
+
+    from routemind.desktop import tasks
+
+    client = Mock()
+    client.proxies.return_value = {'group': {'type': 'Selector', 'all': []}}
+    with pytest.raises(ValueError):
+        tasks.sample(client, 'group', threading.Event())
+    client.delay.assert_not_called()
+
+
+def test_cancel_during_inflight_sample_discards_partial_result():
+    import threading
+
+    import pytest
+
+    from routemind.desktop import tasks
+
+    stop = threading.Event()
+    client = Mock()
+    client.proxies.return_value = {'node': {'type': 'Vless'}}
+    def delayed(*args):
+        stop.set()
+        return 12
+    client.delay.side_effect = delayed
+    with pytest.raises(tasks.Cancelled):
+        tasks.sample(client, 'node', stop)
+    assert client.delay.call_count == 1
+
+
+def test_cancelled_compare_has_no_result(monkeypatch):
+    import threading
+
+    import pytest
+
+    from routemind.desktop import tasks
+
+    stop = threading.Event()
+    def fake_compare(*args, **kwargs):
+        stop.set()
+        return Comparison(RepeatResult((1,), 0), RepeatResult((2,), 0))
+    monkeypatch.setattr(tasks, 'compare_nodes', fake_compare)
+    with pytest.raises(tasks.Cancelled):
+        tasks.compare(Mock(), 'a', 'b', stop)
+
+
+def test_history_summary_discloses_sample_size_and_limitations():
+    from routemind.desktop.tasks import format_summary
+    from routemind.store.local import NodeSummary
+
+    text = format_summary(NodeSummary(7, 1, 3, 2, 1, 1000, 15))
+    assert '2/3' in text and '15 毫秒' in text and '不代表长期表现' in text
+    assert '没有已保存' in format_summary(NodeSummary(7, 0, 0, 0, 0, None, None))

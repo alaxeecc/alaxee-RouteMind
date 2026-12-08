@@ -1,17 +1,57 @@
 """Desktop operations, separated from widgets to permit headless tests."""
+import threading
+from datetime import UTC, datetime
+
 from routemind.adapter.client import MihomoClient
 from routemind.adapter.inventory import classify
 from routemind.probe.compare import Comparison, compare_nodes
+from routemind.probe.repeat import RepeatResult, repeat_delay
+from routemind.store.local import NodeSummary
 
 TARGET = 'http://www.gstatic.com/generate_204'
+
+
+class Cancelled(Exception):
+    """The user requested cancellation; no partial results should be shown or saved."""
 
 
 def candidate_names(client: MihomoClient) -> list[str]:
     return sorted(e.name for e in classify(client.proxies()) if e.category == 'candidate')
 
 
-def compare(client: MihomoClient, a: str, b: str) -> Comparison:
-    return compare_nodes(client, a, b, TARGET)
+def _wait(stop: threading.Event, seconds: float) -> None:
+    if stop.wait(seconds):
+        raise Cancelled()
+
+
+def compare(client: MihomoClient, a: str, b: str, stop: threading.Event) -> Comparison:
+    if stop.is_set():
+        raise Cancelled()
+    result = compare_nodes(client, a, b, TARGET, wait=lambda seconds: _wait(stop, seconds))
+    if stop.is_set():
+        raise Cancelled()
+    return result
+
+
+def sample(client: MihomoClient, name: str, stop: threading.Event) -> RepeatResult:
+    if stop.is_set():
+        raise Cancelled()
+    if name not in candidate_names(client):
+        raise ValueError('节点已不存在或不再属于可测候选，请重新读取。')
+    if stop.is_set():
+        raise Cancelled()
+    result = repeat_delay(client, name, TARGET, wait=lambda seconds: _wait(stop, seconds))
+    if stop.is_set():
+        raise Cancelled()
+    return result
+
+
+def format_sample(result: RepeatResult) -> str:
+    attempted = len(result.delays_ms) + result.failures
+    median = f'{result.median_ms:g} 毫秒' if result.median_ms is not None else '无成功样本'
+    return (f'节点 A：成功 {len(result.delays_ms)}/{attempted}，'
+            f'HTTP 408/504 {result.failures} 次，中位数 {median}\n'
+            '只代表本次同一目标的延迟，不代表下载速度或长期排名。')
 
 
 def format_comparison(comparison: Comparison) -> str:
@@ -23,3 +63,16 @@ def format_comparison(comparison: Comparison) -> str:
                      f'HTTP 408/504 {result.failures} 次，中位数 {median}')
     lines.append('仅反映本次同一目标的延迟，不代表下载速度或长期排名。')
     return '\n'.join(lines)
+
+
+def format_summary(summary: NodeSummary) -> str:
+    if not summary.attempts:
+        return f'过去 {summary.days} 天没有已保存的测量。'
+    median = (f'{summary.latest_median_ms:g} 毫秒'
+              if summary.latest_median_ms is not None else '无成功样本')
+    when = (datetime.fromtimestamp(summary.latest_at, UTC).isoformat(timespec='seconds')
+            if summary.latest_at is not None else '未知')
+    return (f'过去 {summary.days} 天：{summary.runs} 组，成功 '
+            f'{summary.successes}/{summary.attempts}，HTTP 408/504 {summary.timeout_responses} 次\n'
+            f'最近一组：{when}；中位数 {median}\n'
+            '仅统计已保存的完成测量，不代表长期表现。')
