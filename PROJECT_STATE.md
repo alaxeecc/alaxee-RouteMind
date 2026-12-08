@@ -42,3 +42,4 @@
 
 - GitHub Actions run 48171272174 at commit `ec38e8a` passed on hosted Windows with Python 3.12 and 3.13, including actual cross-process mutex and local named-pipe round-trip tests. The Python 3.12 job also built the PyInstaller folder and confirmed its executable exists. The artifact was not run, uploaded, or retained as a deliverable.
 - This does not validate the GUI visually, the actual Clash Party/Mihomo Smart pipe, real traffic, or behavior on the user's Windows PC. Those remain pending.
+- GitHub Actions run 48171791398 at `2151951` also passed native Windows pipe-stall cancellation and hidden Tk startup/close on Python 3.12 and 3.13. The 3.12 packaged executable opened its expected window and closed normally on the CI runner without connecting to the core. No visual layout or real user environment was validated; no executable was uploaded.
