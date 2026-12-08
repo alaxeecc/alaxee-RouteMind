@@ -1,6 +1,7 @@
 """Neutral presentation of local history; no rankings or cross-target merging."""
 from datetime import UTC, datetime
 
+from routemind.probe.compare import Comparison, ComparisonAttempt
 from routemind.store.local import HistoryPair, TargetHistory
 
 LABELS = {'gstatic-http': 'Google HTTP', 'gstatic-https': 'Google HTTPS',
@@ -38,4 +39,20 @@ def format_history_pair(pair: HistoryPair, target_label: str) -> str:
     lines.append('两边可能在不同时间测得，并非配对实验；只含已保存批次，旧记录超时未知。')
     lines.append('中位数只包含成功请求，HTTP 408/504 不等于节点故障。')
     lines.append('不作排名或自动选路；结果不能代表下载速度或长期表现。')
+    return '\n'.join(lines)
+
+
+def format_comparison_rounds(comparison: Comparison) -> str:
+    """Show completed rounds without names, rankings, or inferred winners."""
+    def attempt(value: ComparisonAttempt) -> str:
+        if value.delay_ms is not None:
+            return f'{value.delay_ms} 毫秒'
+        return f'HTTP {value.timeout_status}' if value.timeout_status in (408, 504) else '无结果'
+
+    lines = []
+    for index, round_result in enumerate(comparison.rounds, 1):
+        order = 'A → B' if round_result.first == 'A' else 'B → A'
+        lines.append(f'第 {index} 轮（{order}）：A {attempt(round_result.a)}；B {attempt(round_result.b)}')
+    if lines:
+        lines.append('同轮请求先后进行，并非同时；短时网络波动可能影响结果。')
     return '\n'.join(lines)

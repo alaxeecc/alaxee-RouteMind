@@ -50,6 +50,7 @@ RouteMind 将从用户自己的网络测量数据出发，建立可解释的节�
 - [ADR-001 受控探测通道设计](docs/ADR-001-PROBE-CHANNEL.md)
 - [ADR-002 技术栈与仓库布局](docs/ADR-002-STACK-AND-LAYOUT.md)
 - [ADR-003 统一选路和分阶段迁移](docs/ADR-003-UNIFIED-ROUTING-STRATEGY.md)
+- [ADR-004 手动对照的逐轮证据](docs/ADR-004-MANUAL-ROUND-EVIDENCE.md)
 - [Phase 1 当前实现与验证边界](docs/PHASE1-PLAN.md)
 - [只读环境诊断清单（Phase 0）](docs/ENV_DIAGNOSIS_CHECKLIST.md)
 - [项目检查点](PROJECT_STATE.md)

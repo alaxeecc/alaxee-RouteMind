@@ -10,6 +10,7 @@ from routemind.probe.matrix import TargetMatrix, check_targets
 from routemind.probe.preflight import check_before_probe
 from routemind.probe.repeat import RepeatResult, repeat_delay
 from routemind.probe.targets import DEFAULT_TARGET, TARGETS
+from routemind.reporting import format_comparison_rounds
 from routemind.store.local import NodeSummary
 
 TARGET = TARGETS[DEFAULT_TARGET]
@@ -114,6 +115,9 @@ def format_comparison(comparison: Comparison) -> str:
         median = f'{result.median_ms:g} 毫秒' if result.median_ms is not None else '无成功样本'
         lines.append(f'{label}：成功 {len(result.delays_ms)}/{attempted}，'
                      f'HTTP 408/504 {result.failures} 次，成功样本中位数 {median}')
+    round_text = format_comparison_rounds(comparison)
+    if round_text:
+        lines.append(round_text)
     lines.append('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
     lines.append('仅反映本次同一目标的延迟，不代表下载速度或长期排名。')
     return '\n'.join(lines)

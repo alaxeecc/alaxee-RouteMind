@@ -15,7 +15,7 @@ from routemind.probe.matrix import ROUNDS, check_targets
 from routemind.probe.preflight import check_before_probe
 from routemind.probe.repeat import repeat_delay
 from routemind.probe.targets import DEFAULT_TARGET, TARGET_IDS, TARGETS
-from routemind.reporting import format_history_pair, format_target_history
+from routemind.reporting import format_comparison_rounds, format_history_pair, format_target_history
 from routemind.store.local import (
     StoreError,
     clear_history,
@@ -148,6 +148,9 @@ def main() -> int:
                                if result.median_ms is not None else '无成功样本')
                 print(f'{label}: 成功 {len(result.delays_ms)}/{args.rounds}，'
                       f'HTTP 408/504 {result.failures} 次，成功样本中位数 {median_text}')
+            round_text = format_comparison_rounds(comparison)
+            if round_text:
+                print(round_text)
             print('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
             print('只反映本次同目标的延迟；样本少、目标单一，不代表速度或长期排名。')
         elif args.command == 'check-targets':
