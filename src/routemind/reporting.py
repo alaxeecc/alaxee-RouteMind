@@ -18,8 +18,8 @@ def format_target_history(history: tuple[TargetHistory, ...], days: int) -> str:
         when = (datetime.fromtimestamp(row.latest_at, UTC).strftime('%Y-%m-%d %H:%M UTC')
                 if row.latest_at is not None else '时间未知')
         lines.append(f'{label}：{row.runs} 组，成功 {row.successes}/{row.attempts}；'
-                     f'最近 {when} 中位数 {median}')
-    lines.append('各目标不可混合排名；仅含已保存测量，旧记录超时未知。')
+                     f'最近 {when} 成功样本中位数 {median}')
+    lines.append('中位数只包含成功请求；各目标不可混合排名，旧记录超时未知。')
     return '\n'.join(lines)
 
 
@@ -34,7 +34,8 @@ def format_history_pair(pair: HistoryPair, target_label: str) -> str:
         median = (f'{summary.latest_median_ms:g} 毫秒' if summary.latest_median_ms is not None
                   else '无成功样本')
         lines.append(f'节点 {label}：{summary.runs} 组，成功 {summary.successes}/{summary.attempts}，'
-                     f'HTTP 408/504 {summary.timeout_responses} 次；最近 {when} 中位数 {median}')
+                     f'HTTP 408/504 {summary.timeout_responses} 次；最近 {when} 成功样本中位数 {median}')
     lines.append('两边可能在不同时间测得，并非配对实验；只含已保存批次，旧记录超时未知。')
+    lines.append('中位数只包含成功请求，HTTP 408/504 不等于节点故障。')
     lines.append('不作排名或自动选路；结果不能代表下载速度或长期表现。')
     return '\n'.join(lines)

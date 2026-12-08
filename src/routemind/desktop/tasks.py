@@ -93,7 +93,8 @@ def format_matrix(matrix_result: TargetMatrix) -> str:
         attempted = len(result.delays_ms) + result.failures
         median = f'{result.median_ms:g} 毫秒' if result.median_ms is not None else '无成功样本'
         lines.append(f"{labels.get(item.target_key, '未知目标')}：成功 {len(result.delays_ms)}/{attempted}，"
-                     f'HTTP 408/504 {result.failures} 次，中位数 {median}')
+                     f'HTTP 408/504 {result.failures} 次，成功样本中位数 {median}')
+    lines.append('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
     lines.append('目标不同不可混成统一分数；不能代表下载速度或长期表现。')
     return '\n'.join(lines)
 
@@ -101,7 +102,8 @@ def format_sample(result: RepeatResult) -> str:
     attempted = len(result.delays_ms) + result.failures
     median = f'{result.median_ms:g} 毫秒' if result.median_ms is not None else '无成功样本'
     return (f'节点 A：成功 {len(result.delays_ms)}/{attempted}，'
-            f'HTTP 408/504 {result.failures} 次，中位数 {median}\n'
+            f'HTTP 408/504 {result.failures} 次，成功样本中位数 {median}\n'
+            '中位数只包含成功请求；HTTP 408/504 不等于节点故障。\n'
             '只代表本次同一目标的延迟，不代表下载速度或长期排名。')
 
 
@@ -111,7 +113,8 @@ def format_comparison(comparison: Comparison) -> str:
         attempted = len(result.delays_ms) + result.failures
         median = f'{result.median_ms:g} 毫秒' if result.median_ms is not None else '无成功样本'
         lines.append(f'{label}：成功 {len(result.delays_ms)}/{attempted}，'
-                     f'HTTP 408/504 {result.failures} 次，中位数 {median}')
+                     f'HTTP 408/504 {result.failures} 次，成功样本中位数 {median}')
+    lines.append('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
     lines.append('仅反映本次同一目标的延迟，不代表下载速度或长期排名。')
     return '\n'.join(lines)
 
@@ -125,6 +128,7 @@ def format_summary(summary: NodeSummary) -> str:
     for run in summary.recent:
         when = datetime.fromtimestamp(run.observed_at, UTC).strftime('%Y-%m-%d %H:%M')
         median = f'{run.median_ms:g} 毫秒' if run.median_ms is not None else '无成功样本'
-        lines.append(f'{when}  成功 {run.successes}/{run.attempts}  中位数 {median}')
-    lines.append('仅含已保存的完成测量；旧记录超时未知，不代表长期表现。')
+        lines.append(f'{when}  成功 {run.successes}/{run.attempts}  成功样本中位数 {median}')
+    lines.append('中位数只包含成功请求；仅含已保存的完成测量，旧记录超时未知。')
+    lines.append('HTTP 408/504 不等于节点故障，不代表长期表现。')
     return '\n'.join(lines)

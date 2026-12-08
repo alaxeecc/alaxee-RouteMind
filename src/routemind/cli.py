@@ -132,7 +132,7 @@ def main() -> int:
                 median_text = f'{median_ms:g} ms' if median_ms is not None else '无'
                 target_name = next((k for k, v in TARGET_IDS.items() if v == target_id), '未知目标')
                 print(f'{when}  目标 {target_name}  节点ID前缀 {node_id[:12]}  {successes}/{attempted} 成功  '
-                      f'HTTP 408/504: {timeouts}  中位数: {median_text}')
+                      f'HTTP 408/504: {timeouts}  成功样本中位数: {median_text}')
         elif args.command == 'compare':
             print(f'手动对照目标: {args.target}；每次测速前读取连接信息（仅使用流量汇总），最多 10 次，不切换、不保存。',
                   flush=True)
@@ -147,7 +147,8 @@ def main() -> int:
                 median_text = (f'{result.median_ms:g} ms'
                                if result.median_ms is not None else '无成功样本')
                 print(f'{label}: 成功 {len(result.delays_ms)}/{args.rounds}，'
-                      f'HTTP 408/504 {result.failures} 次，中位数 {median_text}')
+                      f'HTTP 408/504 {result.failures} 次，成功样本中位数 {median_text}')
+            print('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
             print('只反映本次同目标的延迟；样本少、目标单一，不代表速度或长期排名。')
         elif args.command == 'check-targets':
             print('将顺序访问三个固定目标各两次，约半分钟以上；每次测前读取连接信息，不切换、不保存。',
@@ -161,7 +162,8 @@ def main() -> int:
                 median_text = (f'{sample_result.median_ms:g} ms'
                                if sample_result.median_ms is not None else '无成功样本')
                 print(f'{item.target_key}: 成功 {len(sample_result.delays_ms)}/{ROUNDS}，'
-                      f'HTTP 408/504 {sample_result.failures} 次，中位数 {median_text}')
+                      f'HTTP 408/504 {sample_result.failures} 次，成功样本中位数 {median_text}')
+            print('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
             print('不同目标不可混为统一分数；结果不能代表下载速度或长期表现。')
         elif args.command == 'compare-history':
             pair_result = summarize_pair(default_path(), args.node_a, args.node_b, args.days, target=args.target)
@@ -180,12 +182,13 @@ def main() -> int:
                                if summary.latest_median_ms is not None else '无成功样本')
                 when = (datetime.fromtimestamp(summary.latest_at, UTC).isoformat(timespec='seconds')
                         if summary.latest_at is not None else '未知')
-                print(f'最近一组完成时间: {when}；该组中位数: {median_text}')
+                print(f'最近一组完成时间: {when}；该组成功样本中位数: {median_text}')
                 print('最近的已保存测量组（UTC）：')
                 for run in summary.recent:
                     completed = datetime.fromtimestamp(run.observed_at, UTC).isoformat(timespec='seconds')
                     group_median = f'{run.median_ms:g} ms' if run.median_ms is not None else '无成功样本'
-                    print(f'  {completed}  成功 {run.successes}/{run.attempts}  中位数: {group_median}')
+                    print(f'  {completed}  成功 {run.successes}/{run.attempts}  成功样本中位数: {group_median}')
+                print('中位数只包含成功请求，HTTP 408/504 不等于节点故障。')
                 print('提示：仅统计已保存的完成测量，旧记录未注明超时；不能代表长期表现或节点排名。')
             else:
                 print('没有符合条件的已保存测量。')
@@ -212,9 +215,10 @@ def main() -> int:
                 save_run(default_path(), args.name, result)
                 print('已保存本次汇总到本机数据库（不包含节点名称）。')
             if result.median_ms is not None:
-                print(f'延迟中位数: {result.median_ms:g} ms')
+                print(f'成功样本延迟中位数: {result.median_ms:g} ms')
             else:
                 print('没有成功样本，无法计算中位数。')
+            print('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
         return 0
     except KeyboardInterrupt:
         print('\n已取消；不保存结果。', file=sys.stderr)
