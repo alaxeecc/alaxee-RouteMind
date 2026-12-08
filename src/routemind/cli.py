@@ -4,6 +4,7 @@ import sys
 from datetime import UTC, datetime
 
 from routemind.adapter.client import ApiError, MihomoClient
+from routemind.adapter.inventory import classify
 from routemind.adapter.pipe import PipeError
 from routemind.probe.repeat import repeat_delay
 from routemind.store.local import StoreError, default_path, recent_runs, save_run, summarize_node
@@ -17,6 +18,8 @@ def main() -> int:
     sub.add_parser('version', help='读取内核版本')
     nodes = sub.add_parser('nodes', help='列出节点名称和类型（仅在本机显示）')
     nodes.add_argument('--show-names', action='store_true', help='明确允许在终端显示节点名')
+    inventory = sub.add_parser('inventory', help='保守分类代理条目，不发起测速')
+    inventory.add_argument('--show-names', action='store_true', help='仅本机展示候选节点名')
     delay = sub.add_parser('delay', help='手动发起一次节点延迟测试')
     delay.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
     delay.add_argument('--timeout', type=int, default=5000, help='超时毫秒，100–30000，默认 5000')
@@ -43,6 +46,17 @@ def main() -> int:
                 for name, value in sorted(proxies.items()):
                     if isinstance(value, dict):
                         print(f"{name}\t{value.get('type', '未知')}")
+        elif args.command == 'inventory':
+            entries = classify(client.proxies())
+            counts = {kind: sum(e.category == kind for e in entries)
+                      for kind in ('candidate', 'group', 'builtin', 'other')}
+            print(f"候选节点: {counts['candidate']}；代理组: {counts['group']}；"
+                  f"内置条目: {counts['builtin']}；其他/未识别: {counts['other']}")
+            print('候选仅按类型初筛，并非安全或可用性认证；其他类型不会自动测速。')
+            if args.show_names:
+                for entry in sorted(entries, key=lambda e: e.name):
+                    if entry.category == 'candidate':
+                        print(f'{entry.name}\t{entry.proxy_type}')
         elif args.command == 'history':
             rows = recent_runs(default_path())
             if not rows:

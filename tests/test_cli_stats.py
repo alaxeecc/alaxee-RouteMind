@@ -23,3 +23,15 @@ def test_history_only_displays_id_prefix(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert 'a' * 12 in output
     assert node_id not in output
+
+
+def test_inventory_hides_names_by_default(monkeypatch, capsys):
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'inventory'])
+    class FakeClient:
+        def proxies(self):
+            return {'private-node': {'type': 'Vless'}, 'local-helper': {'type': 'Http'}}
+    monkeypatch.setattr(cli, 'MihomoClient', FakeClient)
+    assert cli.main() == 0
+    output = capsys.readouterr().out
+    assert '候选节点: 1' in output and '其他/未识别: 1' in output
+    assert 'private-node' not in output and 'local-helper' not in output

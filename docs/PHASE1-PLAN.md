@@ -1,9 +1,11 @@
 # Phase 1 — 只读最小实现计划
 
+最终架构与旧助手迁移原则见 [ADR-003](ADR-003-UNIFIED-ROUTING-STRATEGY.md)。
+
 ## 已实现的第一批
 
 - Windows Clash Party 动态命名管道发现：只在恰有一个匹配时连接；每次请求重新发现。多个候选时拒绝猜测。命名规则属于 Clash Party 实现细节，并非稳定公开 API；管道名称不能认证对端，存在本机伪造风险。
-- HTTP over pipe 仅发 GET，有限大小与超时；不输出原始响应。版本、代理条目数、可选本机节点名称和单次指定节点 delay。
+- HTTP over pipe 仅发 GET，有限大小与超时；不输出原始响应。版本、代理条目数、可选本机节点名称和单次指定节点 delay。`inventory` 按已知类型保守区分候选、组、内置和其他；HTTP/SOCKS 等可能指向旧助手入口，默认归为其他，不自动测速。类型初筛不是安全或可用性认证。
 - 单次 delay 请求会通过节点访问 `http://www.gstatic.com/generate_204`，可能产生费用/流量；用户手动执行。不修改组选择，但不承诺内核内部统计不变。
 - `sample` 命令按用户指定顺序测同一节点 1–10 次（默认 3 次、间隔 5 秒），仅在本次进程中计算中位数，不自动启动或保存结果。HTTP 408/504 作为超时响应计数，不归因于节点；其他 API/管道错误直接终止。限制仅作用于单次命令，不构成跨进程全局预算。
 - 仅 `sample --save` 在用户明确请求时创建 `%LOCALAPPDATA%\RouteMind\observations.sqlite3`，记录本次完成时间、目标和方法版本、次数、HTTP 408/504 计数、延迟中位数及节点伪名；不存节点名称、配置、响应正文或连接明文。`history` 展示最近 20 条（仅显示 ID 前缀）。`stats` 按节点、目标和方法版本筛选过去 1–30 天的已保存完成批次，显示总尝试、成功数、HTTP 408/504 数量和最近一组的中位数；未完成批次不在分母中，不推断全体延迟分布或排名。
@@ -27,6 +29,7 @@ uv sync --locked --group dev
 uv run pytest -q
 uv run routemind version
 uv run routemind nodes
+uv run routemind inventory
 # 仅本机显示名称，分享输出前检查敏感内容：
 uv run routemind nodes --show-names
 # 手动指定一个节点；会访问测试地址并产生少量流量：
