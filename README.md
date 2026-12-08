@@ -74,4 +74,4 @@ RouteMind 将从用户自己的网络测量数据出发，建立可解释的节�
 
 ### Phase 1 开发预览
 
-只读 Windows 命名管道适配器和手动单节点延迟测试已开始实现，尚未在 Windows 真实内核上验证，也不是正式发布版本。使用方法、测试边界和待办见 [Phase 1 计划](docs/PHASE1-PLAN.md)。不自动修改 Clash Party 配置或切换代理组。
+只读 Windows 命名管道适配器和手动单节点延迟测试已开始实现，已在 Windows 真实内核验证版本读取，其他功能仍待验证，也不是正式发布版本。使用方法、测试边界和待办见 [Phase 1 计划](docs/PHASE1-PLAN.md)。不自动修改 Clash Party 配置或切换代理组。
