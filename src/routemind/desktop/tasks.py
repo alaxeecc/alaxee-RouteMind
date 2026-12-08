@@ -7,6 +7,7 @@ from routemind.adapter.inventory import classify
 from routemind.probe.activity import ActivityGate
 from routemind.probe.compare import Comparison, compare_nodes
 from routemind.probe.matrix import TargetMatrix, check_targets
+from routemind.probe.preflight import check_before_probe
 from routemind.probe.repeat import RepeatResult, repeat_delay
 from routemind.probe.targets import DEFAULT_TARGET, TARGETS
 from routemind.store.local import NodeSummary
@@ -35,7 +36,7 @@ def compare(client: MihomoClient, a: str, b: str, stop: threading.Event,
         raise ValueError('仅支持内置测试目标。')
     gate = ActivityGate(client, wait=lambda seconds: _wait(stop, seconds))
     def before_each() -> None:
-        gate.check()
+        check_before_probe(client, gate, a, b)
         if stop.is_set():
             raise Cancelled()
     result = compare_nodes(client, a, b, TARGETS[target], wait=lambda seconds: _wait(stop, seconds),
@@ -57,7 +58,7 @@ def sample(client: MihomoClient, name: str, stop: threading.Event,
         raise Cancelled()
     gate = ActivityGate(client, wait=lambda seconds: _wait(stop, seconds))
     def before_each() -> None:
-        gate.check()
+        check_before_probe(client, gate, name)
         if stop.is_set():
             raise Cancelled()
     result = repeat_delay(client, name, TARGETS[target], wait=lambda seconds: _wait(stop, seconds),
@@ -73,7 +74,7 @@ def matrix(client: MihomoClient, name: str, stop: threading.Event) -> TargetMatr
         raise Cancelled()
     gate = ActivityGate(client, wait=lambda seconds: _wait(stop, seconds))
     def before_each() -> None:
-        gate.check()
+        check_before_probe(client, gate, name)
         if stop.is_set():
             raise Cancelled()
     result = check_targets(client, name, wait=lambda seconds: _wait(stop, seconds),

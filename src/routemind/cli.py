@@ -12,6 +12,7 @@ from routemind.probe.activity import ActivityError, ActivityGate
 from routemind.probe.compare import compare_nodes
 from routemind.probe.guard import ProbeGuardError, active_probe
 from routemind.probe.matrix import ROUNDS, check_targets
+from routemind.probe.preflight import check_before_probe
 from routemind.probe.repeat import repeat_delay
 from routemind.probe.targets import DEFAULT_TARGET, TARGET_IDS, TARGETS
 from routemind.reporting import format_target_history
@@ -126,10 +127,12 @@ def main() -> int:
             print(f'手动对照目标: {args.target}；每次测速前读取连接信息（仅使用流量汇总），最多 10 次，不切换、不保存。',
                   flush=True)
             with active_probe():
+                gate = ActivityGate(client)
                 comparison = compare_nodes(client, args.node_a, args.node_b, TARGETS[args.target],
                                            rounds=args.rounds, interval=args.interval,
                                            timeout_ms=args.timeout,
-                                           before_each=ActivityGate(client).check)
+                                           before_each=lambda: check_before_probe(
+                                               client, gate, args.node_a, args.node_b))
             for label, result in [('A', comparison.a), ('B', comparison.b)]:
                 median_text = (f'{result.median_ms:g} ms'
                                if result.median_ms is not None else '无成功样本')
@@ -140,7 +143,9 @@ def main() -> int:
             print('将顺序访问三个固定目标各两次，约半分钟以上；每次测前读取连接信息，不切换、不保存。',
                   flush=True)
             with active_probe():
-                matrix_result = check_targets(client, args.name, before_each=ActivityGate(client).check)
+                gate = ActivityGate(client)
+                matrix_result = check_targets(client, args.name, before_each=lambda: check_before_probe(
+                    client, gate, args.name))
             for item in matrix_result.results:
                 sample_result = item.result
                 median_text = (f'{sample_result.median_ms:g} ms'
@@ -175,7 +180,7 @@ def main() -> int:
             print(f'测试目标: {args.target}；测速前读取连接信息（仅使用流量汇总），会产生少量代理流量。')
             with active_probe():
                 require_candidate(client.proxies(), args.name)
-                ActivityGate(client).check()
+                check_before_probe(client, ActivityGate(client), args.name)
                 delay_ms = client.delay(args.name, TARGETS[args.target], args.timeout)
             print(f'延迟: {delay_ms} ms')
         else:
@@ -184,9 +189,10 @@ def main() -> int:
             print(f'测试目标: {args.target}；测速前读取连接信息（仅使用流量汇总），会产生少量代理流量。', flush=True)
             with active_probe():
                 require_candidate(client.proxies(), args.name)
+                gate = ActivityGate(client)
                 result = repeat_delay(client, args.name, TARGETS[args.target], count=args.count,
                                       interval=args.interval, timeout_ms=args.timeout,
-                                      before_each=ActivityGate(client).check)
+                                      before_each=lambda: check_before_probe(client, gate, args.name))
             print(f'完成: {len(result.delays_ms) + result.failures} 次，成功: '
                   f'{len(result.delays_ms)} 次，HTTP 408/504: {result.failures} 次')
             if args.save:
