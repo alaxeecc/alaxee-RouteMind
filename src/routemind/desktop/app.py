@@ -12,7 +12,15 @@ from routemind.diagnostics.selftest import check_environment, format_report
 from routemind.probe.activity import ActivityError
 from routemind.probe.guard import ProbeGuardError, active_probe
 from routemind.probe.repeat import RepeatResult
-from routemind.store.local import StoreError, clear_history, default_path, save_run, summarize_node
+from routemind.reporting import format_target_history
+from routemind.store.local import (
+    StoreError,
+    clear_history,
+    default_path,
+    save_run,
+    summarize_node,
+    summarize_targets,
+)
 
 
 class GuiError(Exception):
@@ -91,6 +99,8 @@ def launch() -> int:
     check_button.grid(row=2, column=2, columnspan=2, sticky='w', pady=(8, 0))
     matrix_button = ttk.Button(actions, text='多目标检查 A', state='disabled')
     matrix_button.grid(row=3, column=0, columnspan=2, sticky='w', pady=(8, 0))
+    target_history_button = ttk.Button(actions, text='全部目标历史 A', state='disabled')
+    target_history_button.grid(row=3, column=2, columnspan=2, sticky='w', pady=(8, 0))
     ttk.Label(frame, textvariable=status, wraplength=690).grid(
         row=7, column=0, columnspan=2, sticky='w', pady=(12, 12))
     ttk.Separator(frame).grid(row=8, column=0, columnspan=2, sticky='ew')
@@ -111,6 +121,7 @@ def launch() -> int:
         history_button.configure(state='normal' if not value and candidates else 'disabled')
         compare_button.configure(state='normal' if not value and len(candidates) >= 2 else 'disabled')
         matrix_button.configure(state='normal' if not value and candidates else 'disabled')
+        target_history_button.configure(state='normal' if not value and candidates else 'disabled')
         save_button.configure(state='normal' if not value and pending else 'disabled')
         cancel_button.configure(state='normal' if value and active_kind in ('sample', 'compare', 'matrix')
                                 else 'disabled')
@@ -132,7 +143,8 @@ def launch() -> int:
                     'compare': '正在对照，请稍候…', 'history': '读取本地历史中…',
                     'save': '保存本地汇总中…', 'overview': '读取一次连接概况中…',
                     'clear': '清空本地历史中…', 'check': '正在只读检查环境…',
-                    'matrix': '正在逐一检查三个目标，约半分钟以上…'}[kind])
+                    'matrix': '正在逐一检查三个目标，约半分钟以上…',
+                    'target_history': '读取各目标的本地历史中…'}[kind])
         if kind != 'save':
             result.set('操作进行中，完成后显示结果。')
 
@@ -209,6 +221,13 @@ def launch() -> int:
             return
         start('history', lambda: (label, summarize_node(default_path(), name, target=target_map[label])))
 
+    def target_history() -> None:
+        name = a_var.get()
+        if name not in candidates:
+            status.set('请选择候选节点 A。')
+            return
+        start('target_history', lambda: summarize_targets(default_path(), name))
+
     def save() -> None:
         if pending is None:
             return
@@ -261,6 +280,9 @@ def launch() -> int:
                 elif kind == 'matrix':
                     result.set(tasks.format_matrix(data))
                     status.set('多目标检查完成；结果仅保留在本窗口。')
+                elif kind == 'target_history':
+                    result.set(format_target_history(data, 7))
+                    status.set('本地目标历史已读取；未发起测速。')
                 elif kind == 'history':
                     result.set(f'历史目标：{data[0]}\n' + tasks.format_summary(data[1]))
                     status.set('本地统计读取完成。')
@@ -301,6 +323,7 @@ def launch() -> int:
     compare_button.configure(command=compare)
     matrix_button.configure(command=matrix)
     history_button.configure(command=history)
+    target_history_button.configure(command=target_history)
     save_button.configure(command=save)
     cancel_button.configure(command=cancel)
     root.after(100, poll)

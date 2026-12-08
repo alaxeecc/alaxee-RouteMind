@@ -14,6 +14,7 @@ from routemind.probe.guard import ProbeGuardError, active_probe
 from routemind.probe.matrix import ROUNDS, check_targets
 from routemind.probe.repeat import repeat_delay
 from routemind.probe.targets import DEFAULT_TARGET, TARGET_IDS, TARGETS
+from routemind.reporting import format_target_history
 from routemind.store.local import (
     StoreError,
     clear_history,
@@ -21,6 +22,7 @@ from routemind.store.local import (
     recent_runs,
     save_run,
     summarize_node,
+    summarize_targets,
 )
 
 TARGET = TARGETS[DEFAULT_TARGET]
@@ -54,6 +56,9 @@ def main() -> int:
     sub.add_parser('history', help='读取本机最近的去标识化样本汇总')
     clear = sub.add_parser('clear-history', help='删除本地测量记录（不保证物理擦除）')
     clear.add_argument('--confirm', action='store_true', help='确认清空所有本地测量记录')
+    target_history = sub.add_parser('target-history', help='分别查看一个节点各目标的本地历史')
+    target_history.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
+    target_history.add_argument('--days', type=int, default=7, help='统计过去 1–30 天，默认 7 天')
     stats = sub.add_parser('stats', help='查看一个节点近期已保存的汇总')
     stats.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
     stats.add_argument('--days', type=int, default=7, help='统计过去 1–30 天，默认 7 天')
@@ -143,6 +148,8 @@ def main() -> int:
                 print(f'{item.target_key}: 成功 {len(sample_result.delays_ms)}/{ROUNDS}，'
                       f'HTTP 408/504 {sample_result.failures} 次，中位数 {median_text}')
             print('不同目标不可混为统一分数；结果不能代表下载速度或长期表现。')
+        elif args.command == 'target-history':
+            print(format_target_history(summarize_targets(default_path(), args.name, args.days), args.days))
         elif args.command == 'stats':
             summary = summarize_node(default_path(), args.name, args.days, target=args.target)
             print(f'测试目标: {args.target}；方法版本: 1')

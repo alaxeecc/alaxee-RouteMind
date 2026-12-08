@@ -312,3 +312,28 @@ def test_matrix_requires_confirmation_and_never_saves(monkeypatch):
 
     prepare(monkeypatch, scenario)
     assert app.launch() == 0
+
+
+def test_gui_target_history_is_user_triggered_and_does_not_probe(monkeypatch):
+    from routemind.store.local import TargetHistory
+
+    history = Mock(return_value=(TargetHistory('gstatic-http', 1, 3, 3, 0, 1000, 14),))
+    measured = Mock()
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
+    monkeypatch.setattr(app.tasks, 'sample', measured)
+    monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
+    monkeypatch.setattr(app, 'summarize_targets', history)
+
+    def scenario(root, buttons):
+        history.assert_not_called()
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['全部目标历史 A'].invoke()
+        root.tick()
+        history.assert_called_once_with('local-db', 'a')
+        measured.assert_not_called()
+        text = '\n'.join(w.config['textvariable'].get() for w in buttons['text_labels'])
+        assert 'Google HTTP' in text and '未发起测速' in text
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
