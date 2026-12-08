@@ -103,6 +103,9 @@ func (e *Engine) cost(v *groupsView, n string, bytes float64) float64 {
 // 先按「已测节点的中位速度」（一个都没测过时 10 Mbps）估——这样刚装好、还没等到空闲测速时，
 // 均衡优选和网页竞速的替补也能先按延迟挑出来，不用一直交给 Smart（第 9 版）。大流量档必须有实测速度。
 func (e *Engine) costFor(v *groupsView, n string, t Tier) float64 {
+	if t.Class != ClassMedium && e.isDLBanned(n) {
+		return math.Inf(1) // 大流量档：下载中途会掉速的节点不用（看视频也是长时间大流量）
+	}
 	if t.Class != ClassMedium || e.Score(n) > 0 {
 		return e.cost(v, n, t.Bytes)
 	}
@@ -256,6 +259,47 @@ func (e *Engine) BanNode(n string, until time.Time) {
 	case e.wakeCh() <- struct{}{}:
 	default:
 	}
+}
+
+// DLBan：dlwatch.go 发现 IDM 下载时这个节点中途掉速：到 until 之前不进下载池和大流量优选，马上重新挑。
+func (e *Engine) DLBan(n string, until time.Time) {
+	e.banMu.Lock()
+	if e.dlBanned == nil {
+		e.dlBanned = map[string]time.Time{}
+	}
+	e.dlBanned[n] = until
+	e.banMu.Unlock()
+	select {
+	case e.wakeCh() <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) isDLBanned(n string) bool {
+	e.banMu.Lock()
+	defer e.banMu.Unlock()
+	until, ok := e.dlBanned[n]
+	return ok && e.now().Before(until)
+}
+
+// TopHas：下载池现在有没有这个节点。
+func (e *Engine) TopHas(n string) bool {
+	top, _ := e.topSnap.Load().([]string)
+	for _, x := range top {
+		if x == n {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) topHasDLBanned() bool {
+	for _, n := range e.st.Top {
+		if n != "" && e.isDLBanned(n) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) isBanned(n string) bool {

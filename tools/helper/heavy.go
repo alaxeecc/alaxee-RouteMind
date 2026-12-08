@@ -95,6 +95,11 @@ type Heavy struct {
 	toKill     []string
 	toBan      []string
 	OnBadNode  func(node string, until time.Time) // 节点经常卡住时通知测速助手换节点
+
+	// dlwatch.go
+	DL      *DLWatch
+	OnDLBan func(node string, until time.Time)
+	TopHas  func(node string) bool
 }
 
 func (s *heavySite) class() string {
@@ -401,6 +406,17 @@ func (h *Heavy) Run(ctx context.Context) {
 		}
 		h.notify() // 先让内核换掉列表，再关卡住的连接（浏览器重试时就走 Smart 了）
 		h.act()
+		if h.DL != nil {
+			bans, kill := h.DL.Observe(conns, h.TopHas)
+			for n, until := range bans {
+				if h.OnDLBan != nil {
+					h.OnDLBan(n, until)
+				}
+			}
+			for _, id := range kill {
+				_ = h.ctl.CloseConnection(id)
+			}
+		}
 		if h.now().Sub(lastSave) > 10*time.Minute {
 			h.save()
 			lastSave = h.now()

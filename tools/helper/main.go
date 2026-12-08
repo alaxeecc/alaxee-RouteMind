@@ -38,7 +38,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "11"
+const Version = "12"
 
 func main() {
 	var (
@@ -147,9 +147,14 @@ func runBackground(cfg Config, once bool) {
 		}
 		h := NewHeavy(hc, cfg.DataDir, ctl, logger.Printf)
 		h.OnBadNode = e.BanNode
+		dl := NewDLWatch(DefaultDLWatchConfig(), cfg.DataDir, logger.Printf)
+		for n, until := range dl.ActiveBans() {
+			e.DLBan(n, until)
+		}
+		h.DL, h.OnDLBan, h.TopHas = dl, e.DLBan, e.TopHas
 		go h.Run(ctx)
 		rc := NewRacer(DefaultRaceConfig(), cfg.DataDir, logger.Printf, e.RaceBackups)
-		e.statusExtra = rc.Report
+		e.statusExtra = func() string { return rc.Report() + "\r\n" + dl.Report() }
 		e.raceLat = rc.NodeLatency
 		go rc.Run(ctx)
 		go rc.WakeEntrances(ctx, func() *Ctl { return e.ctl })
@@ -177,7 +182,7 @@ func interactive(cfg Config, self string) {
 			return
 		}
 		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
-			"这一版：检查节点能不能打开 Cloudflare 上的网站时，等待从 3 秒放宽到 8 秒，并且要连续 2 次失败才算——以前很多下载很快的节点被误判，进不了均衡优选和网页竞速的替补。测速成绩和网页体检都保留。\n\n请确认覆写是 v18（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
+			"这一版：盯着 IDM 的真实下载，发现某个节点下载到一半掉速（一开始快、后面几十 KB），就把它暂时移出下载池、换上下一个，并让 IDM 重连接着下。测速成绩和网页体检都保留。\n\n请确认覆写是 v18（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
 		return
 	}
 	if instanceRunning() {

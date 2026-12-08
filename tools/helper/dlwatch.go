@@ -1,0 +1,507 @@
+package main
+
+// 下载监护（第 12 版）：盯着 IDM 正在下载的连接，发现「一开始很快、后面掉到几十 KB」就换节点。
+//
+// 为什么需要：测速只量 2～3 秒，量的是「一开始有多快」。很多节点是 Cloudflare Workers 搭的，
+// 免费版 Workers 转发大文件时会被中途限制或掐断（edgetunnel 的 issue #1557、#1364 都有人报告），
+// 这种节点测速分数很高，真下载时却跑一会儿就掉速。只有看真实下载才知道。
+//
+// 做法（不额外产生流量，只读内核的连接列表，每 2 秒一次）：
+//   - 把 IDM 的连接按「网站 + 节点」汇总，算最近 15 秒的速度和曾经到过的最高速度；
+//   - 同一个下载，走别的节点的连接还很快（≥ 300 KB/s），走这个节点的不到它的 1/5、而且低于 256 KB/s → 是这个节点的问题；
+//   - 只走了一个节点：曾经 ≥ 1 MB/s，最近 15 秒 < 64 KB/s → 很可能是这个节点掉速；
+//   - 所有节点一起变慢 → 是网站或你自己网络的限制，换节点没用，不动。
+// 判定是节点的问题时：这个节点 6 小时内不进下载池（再犯 12、24、最多 48 小时），助手马上换上下一个；
+// 换好之后关掉这个节点上的慢连接，IDM 会自动重连、从断点接着下（只在 IDM 对这个网站开了 2 条以上连接时才关——
+// 能开多条连接说明网站支持断点续传；只有 1 条连接时不关，免得从头下）。
+// 同一个网站 10 分钟里在两个不同节点上都「掉速」，多半是网站自己限速：不再拉黑节点，最多帮它重连 3 次。
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const GroupDL = "下载优选"
+
+type DLWatchConfig struct {
+	Window      time.Duration // 量「现在的速度」的窗口
+	MinAge      time.Duration // 这个节点上的下载至少进行了这么久才判断
+	FastRate    float64       // 曾经到过这个速度（字节/秒）才算「掉速」
+	SlowRate    float64       // 最近低于这个算掉速
+	SiblingRate float64       // 同一下载走别的节点的连接至少这么快，才拿来对比
+	NodeSlow    float64       // ……而这个节点低于这个（字节/秒），才算它的问题（只是慢一些不算）
+	BanBase     time.Duration
+	BanMax      time.Duration
+	HostWindow  time.Duration // 同一个网站的统计窗口
+	MaxRescue   int           // 同一个网站在窗口内最多帮它重连几次
+}
+
+func DefaultDLWatchConfig() DLWatchConfig {
+	return DLWatchConfig{Window: 15 * time.Second, MinAge: 20 * time.Second, FastRate: 1 << 20, SlowRate: 64 << 10,
+		SiblingRate: 300 << 10, NodeSlow: 256 << 10, BanBase: 6 * time.Hour, BanMax: 48 * time.Hour, HostWindow: 10 * time.Minute, MaxRescue: 3}
+}
+
+type dlSample struct {
+	at  time.Time
+	cum int64
+}
+
+// dlKey：一个网站在一个节点上的全部 IDM 连接（含已经断掉的）。
+type dlKey struct {
+	host, node string
+	first      time.Time
+	lastActive time.Time
+	cum        int64 // 累计下载字节
+	samples    []dlSample
+	peak       float64 // 5 秒窗口的最高速度
+	active     []string
+	acted      time.Time
+}
+
+type dlHost struct {
+	maxConns int // 同时最多几条连接（≥ 2 说明支持断点续传）
+	faults   []dlFault
+	rescues  []time.Time
+	together time.Time // 上次记「一起慢」的时间
+}
+
+type dlFault struct {
+	at   time.Time
+	node string
+}
+
+// DLEvent：写进 status.txt 的一条记录（不写网站名，只写节点）。
+type DLEvent struct {
+	At     time.Time `json:"at"`
+	Kind   string    `json:"kind"` // node / alone / server / together
+	Node   string    `json:"node,omitempty"`
+	Peak   float64   `json:"peak,omitempty"`
+	Now    float64   `json:"now,omitempty"`
+	Sib    float64   `json:"sib,omitempty"`
+	Killed int       `json:"killed,omitempty"`
+	Hours  float64   `json:"hours,omitempty"`
+}
+
+type dlBan struct {
+	Until   time.Time `json:"until"`
+	Strikes int       `json:"strikes"`
+	Last    time.Time `json:"last"`
+}
+
+type dlNodeUse struct {
+	Bytes int64   `json:"bytes"`
+	Secs  float64 `json:"secs"` // 有连接在下载的秒数
+}
+
+type dlPending struct {
+	ids  []string
+	node string
+	at   time.Time
+	wait bool // 节点被暂停了：等它从下载池换掉再关
+}
+
+type DLWatch struct {
+	cfg  DLWatchConfig
+	dir  string
+	now  func() time.Time
+	logf func(string, ...any)
+
+	mu      sync.Mutex
+	prev    map[string]int64 // 连接 id → 上次看到的字节数
+	keys    map[string]*dlKey
+	hosts   map[string]*dlHost
+	pending []dlPending
+	lastAt  time.Time
+
+	Bans   map[string]*dlBan     `json:"bans"`
+	Events []DLEvent             `json:"events"`
+	Use    map[string]*dlNodeUse `json:"use"` // 过去这段时间每个节点实际帮 IDM 下了多少
+	UseDay time.Time             `json:"use_day"`
+}
+
+func NewDLWatch(cfg DLWatchConfig, dir string, logf func(string, ...any)) *DLWatch {
+	w := &DLWatch{cfg: cfg, dir: dir, now: time.Now, logf: logf, prev: map[string]int64{}, keys: map[string]*dlKey{}, hosts: map[string]*dlHost{}}
+	if dir != "" {
+		if b, err := os.ReadFile(w.path()); err == nil {
+			_ = json.Unmarshal(b, w)
+		}
+	}
+	if w.Bans == nil {
+		w.Bans = map[string]*dlBan{}
+	}
+	if w.Use == nil {
+		w.Use = map[string]*dlNodeUse{}
+	}
+	return w
+}
+
+func (w *DLWatch) path() string { return filepath.Join(w.dir, "download.json") }
+
+func (w *DLWatch) save() {
+	if w.dir == "" {
+		return
+	}
+	b, _ := json.MarshalIndent(w, "", " ")
+	_ = os.WriteFile(w.path(), b, 0o644)
+}
+
+// ActiveBans：现在还在暂停期的节点（启动时告诉测速助手）。
+func (w *DLWatch) ActiveBans() map[string]time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := map[string]time.Time{}
+	for n, b := range w.Bans {
+		if w.now().Before(b.Until) {
+			out[n] = b.Until
+		}
+	}
+	return out
+}
+
+func isDLConn(c ConnInfo) bool {
+	for _, ch := range c.Chains {
+		if ch == GroupDL {
+			return true
+		}
+	}
+	return false
+}
+
+func connHost(c ConnInfo) string {
+	if c.Metadata.Host != "" {
+		return strings.ToLower(c.Metadata.Host)
+	}
+	if c.Metadata.SniffHost != "" {
+		return strings.ToLower(c.Metadata.SniffHost)
+	}
+	return "?"
+}
+
+// rateSince：从 d 之前到现在的平均速度；数据不够这么久返回 -1。
+func (k *dlKey) rateSince(now time.Time, d time.Duration) float64 {
+	var base *dlSample
+	for i := len(k.samples) - 1; i >= 0; i-- {
+		if !k.samples[i].at.After(now.Add(-d)) {
+			base = &k.samples[i]
+			break
+		}
+	}
+	if base == nil {
+		return -1
+	}
+	sec := now.Sub(base.at).Seconds()
+	if sec <= 0 {
+		return -1
+	}
+	return float64(k.cum-base.cum) / sec
+}
+
+// Observe：处理一次连接快照。bans = 要暂停的节点；kill = 现在可以关掉的连接。
+// topHas(node)：下载池里现在还有没有这个节点（换掉之后才关连接，否则 IDM 重连可能又分到它）。
+func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[string]time.Time, kill []string) {
+	now := w.now()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	dt := 0.0
+	if !w.lastAt.IsZero() {
+		dt = now.Sub(w.lastAt).Seconds()
+	}
+	w.lastAt = now
+	if now.Sub(w.UseDay) > 24*time.Hour {
+		w.Use, w.UseDay = map[string]*dlNodeUse{}, now
+	}
+
+	next := map[string]int64{}
+	for _, k := range w.keys {
+		k.active = k.active[:0]
+	}
+	seenNode := map[string]bool{}
+	hostConns := map[string]int{}
+	for _, c := range conns {
+		if !isDLConn(c) || len(c.Chains) == 0 {
+			continue
+		}
+		node, host := c.Chains[0], connHost(c)
+		next[c.ID] = c.Download
+		d := c.Download
+		if p, ok := w.prev[c.ID]; ok {
+			d = c.Download - p
+		}
+		if d < 0 {
+			d = 0
+		}
+		id := host + "\x00" + node
+		k := w.keys[id]
+		if k == nil {
+			k = &dlKey{host: host, node: node, first: now}
+			w.keys[id] = k
+		}
+		k.cum += d
+		k.active = append(k.active, c.ID)
+		k.lastActive = now
+		hostConns[host]++
+		u := w.Use[node]
+		if u == nil {
+			u = &dlNodeUse{}
+			w.Use[node] = u
+		}
+		u.Bytes += d
+		if !seenNode[node] && dt > 0 && dt < 10 {
+			u.Secs += dt
+			seenNode[node] = true
+		}
+	}
+	w.prev = next
+	for h, n := range hostConns {
+		hs := w.hosts[h]
+		if hs == nil {
+			hs = &dlHost{}
+			w.hosts[h] = hs
+		}
+		if n > hs.maxConns {
+			hs.maxConns = n
+		}
+	}
+	// 记样本、清掉结束了的下载
+	for id, k := range w.keys {
+		if now.Sub(k.lastActive) > time.Minute {
+			delete(w.keys, id)
+			continue
+		}
+		k.samples = append(k.samples, dlSample{now, k.cum})
+		for len(k.samples) > 0 && now.Sub(k.samples[0].at) > 2*w.cfg.Window {
+			k.samples = k.samples[1:]
+		}
+		if r := k.rateSince(now, 5*time.Second); r > k.peak {
+			k.peak = r
+		}
+	}
+	for h, hs := range w.hosts {
+		active := false
+		for _, k := range w.keys {
+			if k.host == h {
+				active = true
+				break
+			}
+		}
+		if !active && len(hs.faults) == 0 && len(hs.rescues) == 0 {
+			delete(w.hosts, h)
+		}
+		hs.faults = pruneFaults(hs.faults, now.Add(-w.cfg.HostWindow))
+		hs.rescues = pruneTimes(hs.rescues, now.Add(-w.cfg.HostWindow))
+	}
+
+	bans = map[string]time.Time{}
+	ids := make([]string, 0, len(w.keys))
+	for id := range w.keys {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		k := w.keys[id]
+		if len(k.active) == 0 || now.Sub(k.first) < w.cfg.MinAge || now.Sub(k.acted) < time.Minute {
+			continue
+		}
+		r := k.rateSince(now, w.cfg.Window)
+		if r < 0 {
+			continue
+		}
+		sib, others := 0.0, 0
+		for _, o := range w.keys {
+			if o.host != k.host || o.node == k.node || len(o.active) == 0 {
+				continue
+			}
+			others++
+			if or := o.rateSince(now, w.cfg.Window); or > sib {
+				sib = or
+			}
+		}
+		hs := w.hosts[k.host]
+		kind := ""
+		switch {
+		case sib >= w.cfg.SiblingRate && r < sib/5 && r < w.cfg.NodeSlow:
+			kind = "node"
+		case k.peak >= w.cfg.FastRate && r < w.cfg.SlowRate && others == 0:
+			kind = "alone"
+		case k.peak >= w.cfg.FastRate && r < w.cfg.SlowRate && sib < w.cfg.SlowRate:
+			if now.Sub(hs.together) > w.cfg.HostWindow {
+				hs.together = now
+				w.addEvent(DLEvent{At: now, Kind: "together", Peak: k.peak, Now: r})
+			}
+			continue
+		default:
+			continue
+		}
+		k.acted = now
+		ev := DLEvent{At: now, Kind: kind, Node: k.node, Peak: k.peak, Now: r, Sib: sib}
+		otherNodeFault := false
+		for _, f := range hs.faults {
+			if f.node != k.node {
+				otherNodeFault = true
+			}
+		}
+		hs.faults = append(hs.faults, dlFault{now, k.node})
+		if otherNodeFault && kind == "alone" {
+			ev.Kind = "server" // 两个节点都「单独掉速」：多半是网站自己限速
+		} else {
+			b := w.Bans[k.node]
+			if b == nil {
+				b = &dlBan{}
+				w.Bans[k.node] = b
+			}
+			if now.Sub(b.Last) > 72*time.Hour {
+				b.Strikes = 0
+			}
+			b.Strikes++
+			b.Last = now
+			d := w.cfg.BanBase << uint(b.Strikes-1)
+			if d > w.cfg.BanMax || d <= 0 {
+				d = w.cfg.BanMax
+			}
+			b.Until = now.Add(d)
+			bans[k.node] = b.Until
+			ev.Hours = d.Hours()
+		}
+		if hs.maxConns >= 2 && len(hs.rescues) < w.cfg.MaxRescue {
+			hs.rescues = append(hs.rescues, now)
+			ev.Killed = len(k.active)
+			w.pending = append(w.pending, dlPending{ids: append([]string(nil), k.active...), node: k.node, at: now, wait: ev.Hours > 0})
+		}
+		w.addEvent(ev)
+		w.logf("下载监护：%s", ev.text())
+	}
+	// 关连接：节点已经从下载池换掉了（或者等了 20 秒还没换掉）才关
+	keep := w.pending[:0]
+	for _, p := range w.pending {
+		if !p.wait || (bans[p.node].IsZero() && (topHas == nil || !topHas(p.node) || now.Sub(p.at) > 20*time.Second)) {
+			kill = append(kill, p.ids...)
+		} else {
+			keep = append(keep, p)
+		}
+	}
+	w.pending = keep
+	if len(bans) > 0 || len(kill) > 0 {
+		w.save()
+	}
+	return bans, kill
+}
+
+func pruneFaults(fs []dlFault, after time.Time) []dlFault {
+	out := fs[:0]
+	for _, f := range fs {
+		if f.at.After(after) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func pruneTimes(ts []time.Time, after time.Time) []time.Time {
+	out := ts[:0]
+	for _, t := range ts {
+		if t.After(after) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (w *DLWatch) addEvent(ev DLEvent) {
+	w.Events = append(w.Events, ev)
+	cut := w.now().Add(-72 * time.Hour)
+	for len(w.Events) > 0 && (w.Events[0].At.Before(cut) || len(w.Events) > 200) {
+		w.Events = w.Events[1:]
+	}
+}
+
+func rateLabel(r float64) string {
+	if r >= 1<<20 {
+		return fmt.Sprintf("%.1f MB/s", r/(1<<20))
+	}
+	return fmt.Sprintf("%.0f KB/s", r/(1<<10))
+}
+
+func (ev DLEvent) text() string {
+	t := ev.At.Format("01-02 15:04")
+	switch ev.Kind {
+	case "together":
+		return fmt.Sprintf("%s 同一个下载的所有节点一起变慢（%s → %s）：是网站或你自己网络的限制，换节点没用，没动", t, rateLabel(ev.Peak), rateLabel(ev.Now))
+	}
+	s := fmt.Sprintf("%s %s：", t, ev.Node)
+	if ev.Kind == "node" {
+		s += fmt.Sprintf("只有 %s，同一个下载走别的节点的还有 %s", rateLabel(ev.Now), rateLabel(ev.Sib))
+	} else {
+		s += fmt.Sprintf("从 %s 掉到 %s", rateLabel(ev.Peak), rateLabel(ev.Now))
+	}
+	if ev.Kind == "server" {
+		s += "；同一个网站换过的节点也掉速，多半是网站自己限速，不怪节点"
+	} else if ev.Hours > 0 {
+		s += fmt.Sprintf(" → %.0f 小时内不进下载池", ev.Hours)
+	}
+	if ev.Killed > 0 {
+		s += fmt.Sprintf("，关掉 %d 条慢连接让 IDM 重连（接着下，不从头来）", ev.Killed)
+	}
+	return s
+}
+
+// Report：status.txt 里的「下载监护」一段。
+func (w *DLWatch) Report() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	now := w.now()
+	var b strings.Builder
+	b.WriteString("下载监护（IDM 实际下载，最近一天）：\r\n")
+	type nu struct {
+		n string
+		u *dlNodeUse
+	}
+	var us []nu
+	var total int64
+	for n, u := range w.Use {
+		if u.Bytes > 1<<20 {
+			us = append(us, nu{n, u})
+			total += u.Bytes
+		}
+	}
+	if len(us) == 0 {
+		b.WriteString("  还没看到 IDM 下载。\r\n")
+	} else {
+		sort.Slice(us, func(i, j int) bool { return us[i].u.Bytes > us[j].u.Bytes })
+		fmt.Fprintf(&b, "  共下载 %.0f MB；各节点（平均速度 = 下载量 ÷ 它在下载的时间）：\r\n", float64(total)/(1<<20))
+		for i, x := range us {
+			if i >= 6 {
+				break
+			}
+			avg := 0.0
+			if x.u.Secs > 0 {
+				avg = float64(x.u.Bytes) / x.u.Secs
+			}
+			fmt.Fprintf(&b, "    %-30s %6.0f MB   平均 %s\r\n", x.n, float64(x.u.Bytes)/(1<<20), rateLabel(avg))
+		}
+	}
+	n := 0
+	for _, ev := range w.Events {
+		if now.Sub(ev.At) <= 24*time.Hour {
+			n++
+		}
+	}
+	if n == 0 {
+		b.WriteString("  没发现下载中途掉速。\r\n")
+	} else {
+		fmt.Fprintf(&b, "  发现掉速 %d 次（最近的在前）：\r\n", n)
+		shown := 0
+		for i := len(w.Events) - 1; i >= 0 && shown < 8; i-- {
+			if now.Sub(w.Events[i].At) <= 24*time.Hour {
+				b.WriteString("    - " + w.Events[i].text() + "\r\n")
+				shown++
+			}
+		}
+	}
+	return b.String()
+}

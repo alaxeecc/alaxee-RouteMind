@@ -16,6 +16,7 @@ import (
 	"flag"
 	"io"
 	"log"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -37,8 +38,8 @@ func (b *bucket) take(n int) {
 		b.mu.Lock()
 		now := time.Now()
 		b.tok += now.Sub(b.last).Seconds() * b.rate
-		if b.tok > b.rate/10 {
-			b.tok = b.rate / 10
+		if lim := math.Max(b.rate/10, float64(n)); b.tok > lim { // 至少能攒够这一块（很慢的限速下也能传）
+			b.tok = lim
 		}
 		b.last = now
 		if b.tok >= float64(n) {
@@ -61,6 +62,9 @@ func selfSigned() tls.Certificate {
 }
 
 var blackholes = map[string][]string{}
+
+// throttles：端口 → {几秒后, 降到多少 KB/s}（模拟 Workers 转发大文件跑一会儿就掉速）
+var throttles = map[string][2]float64{}
 
 func serveNode(addr string, mbps float64, lat time.Duration) {
 	ln, err := net.Listen("tcp", addr)
@@ -102,10 +106,19 @@ func serveNode(addr string, mbps float64, lat time.Duration) {
 			io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n")
 			go func() { io.Copy(up, br); up.Close() }()
 			buf := make([]byte, 16<<10)
+			th, slow := throttles[myPort]
+			var cb *bucket
+			start := time.Now()
 			for {
 				n, err := up.Read(buf)
 				if n > 0 {
 					b.take(n)
+					if slow && time.Since(start).Seconds() > th[0] {
+						if cb == nil {
+							cb = &bucket{rate: th[1] * 1024, last: time.Now()}
+						}
+						cb.take(n)
+					}
 					if _, werr := c.Write(buf[:n]); werr != nil {
 						return
 					}
@@ -123,7 +136,16 @@ func main() {
 	nodes := flag.String("nodes", "", "")
 	tlsAddr := flag.String("tls", "", "同样的 /big、/204，但用 https（自签证书），例如 :18443")
 	black := flag.String("blackhole", "", "port=域名后缀：这个节点连这些网站时接受连接但永远不回应（模拟 Workers 连不上 Cloudflare 上的网站）")
+	thr := flag.String("throttle", "", "port=秒/KB每秒：这个节点每条连接传了这么多秒之后降到这个速度，例如 21005=6/30")
 	flag.Parse()
+	for _, kv := range strings.Split(*thr, ",") {
+		if p, v, ok := strings.Cut(kv, "="); ok {
+			s, k, _ := strings.Cut(v, "/")
+			sf, _ := strconv.ParseFloat(s, 64)
+			kf, _ := strconv.ParseFloat(k, 64)
+			throttles[p] = [2]float64{sf, kf}
+		}
+	}
 	zero := make([]byte, 64<<10)
 	http.HandleFunc("/big", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(200<<20))

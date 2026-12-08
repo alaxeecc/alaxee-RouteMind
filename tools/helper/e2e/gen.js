@@ -21,8 +21,9 @@ for (const g of c['proxy-groups']) {
   if (g.type === 'smart') { g.type = 'url-test'; for (const k of ['uselightgbm', 'collectdata', 'policy-priority']) delete g[k] }
 }
 c.rules = c.rules.filter((r) => !/GEOSITE|GEOIP|PROCESS-NAME/.test(r)).map((r) => r.replace('(DST-PORT,443)', '(DST-PORT,18443)')) // 测试网站的 https 在 18443
-for (const g of c['proxy-groups']) if (g.url) g.url = 'http://127.0.0.1:18080/204' // 沙箱连不上 gstatic
+for (const g of c['proxy-groups']) if (g.url || g.type === 'load-balance' || g.type === 'fallback') g.url = 'http://127.0.0.1:18080/204' // 沙箱连不上 gstatic（没写 url 的分组默认也是 gstatic，测不通会被当成不可用）
 delete c.profile
+if (process.env.DL_TEST_PORT) c.listeners.push({ name: "rm-dltest", type: "mixed", listen: "127.0.0.1", port: +process.env.DL_TEST_PORT, proxy: "下载优选", udp: false }) // 模拟 IDM：直接进下载优选
 fs.mkdirSync(outDir, { recursive: true })
 fs.writeFileSync(outDir + '/config.yaml', JSON.stringify(c, null, 1))
 fs.copyFileSync(__dirname + '/sub.yaml', outDir + '/sub.yaml')

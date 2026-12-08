@@ -158,9 +158,11 @@ type Engine struct {
 	urlOK       string // 上次能下载的测试文件（6 小时内直接用，不用每次开测都先试下载）
 	urlAt       time.Time
 
-	banMu  sync.Mutex
-	banned map[string]time.Time // 经常卡住的节点（guard.go 报告）：到这个时间之前不放进分档
-	wake   chan struct{}
+	banMu    sync.Mutex
+	banned   map[string]time.Time // 经常卡住的节点（guard.go 报告）：到这个时间之前不放进分档
+	dlBanned map[string]time.Time // IDM 下载中途掉速的节点（dlwatch.go 报告）：到这个时间之前不进下载池和大流量优选
+	topSnap  atomic.Value         // []string：下载池现在的三个节点
+	wake     chan struct{}
 }
 
 // ErrYield：测到一半发现用户在用网，主动让路。
@@ -589,21 +591,27 @@ func (e *Engine) Steer(v *groupsView) error {
 		}
 	}
 	rank := e.Ranking(v.nodes)
+	dlRank := make([]string, 0, len(rank)) // 下载池：去掉下载中途掉速、暂停中的节点
+	for _, n := range rank {
+		if !e.isDLBanned(n) {
+			dlRank = append(dlRank, n)
+		}
+	}
 	want := make([]string, len(TopGroups))
 	// 第 1 名防抖：现任还在前列，且挑战者快不到 20%，就不换
 	cur := ""
-	if len(e.st.Top) > 0 && e.st.Top[0] != v.fallback {
+	if len(e.st.Top) > 0 && e.st.Top[0] != v.fallback && !e.isDLBanned(e.st.Top[0]) {
 		cur = e.st.Top[0]
 	}
-	if len(rank) > 0 {
-		want[0] = rank[0]
-		if cur != "" && cur != rank[0] && e.Score(cur) > 0 && e.Score(rank[0]) < e.Score(cur)*1.2 {
+	if len(dlRank) > 0 {
+		want[0] = dlRank[0]
+		if cur != "" && cur != dlRank[0] && e.Score(cur) > 0 && e.Score(dlRank[0]) < e.Score(cur)*1.2 {
 			want[0] = cur
 		}
 	}
 	used := map[string]bool{want[0]: true}
 	j := 1
-	for _, n := range rank {
+	for _, n := range dlRank {
 		if j >= len(want) {
 			break
 		}
@@ -630,6 +638,7 @@ func (e *Engine) Steer(v *groupsView) error {
 		e.logf("%s → %s（%.1f Mbps）", g, target, e.Score(target))
 	}
 	e.st.Top = want
+	e.topSnap.Store(append([]string(nil), want...))
 	if err := e.steerBrowse(v); err != nil {
 		return err
 	}
@@ -677,7 +686,11 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 			break
 		}
 		ns := e.st.Nodes[n]
-		fmt.Fprintf(&b, "  %2d. %-30s %7.1f Mbps   （测过 %d 次，最近一次 %s）\r\n", i+1, n, e.Score(n), ns.Samples, fmtTime(ns.LastTested))
+		mark := ""
+		if e.isDLBanned(n) {
+			mark = "  ← IDM 下载时中途掉速，暂停中"
+		}
+		fmt.Fprintf(&b, "  %2d. %-30s %7.1f Mbps   （测过 %d 次，最近一次 %s）%s\r\n", i+1, n, e.Score(n), ns.Samples, fmtTime(ns.LastTested), mark)
 	}
 	if len(e.st.Browse) > 0 {
 		fmt.Fprintf(&b, "\r\n浏览器用的节点（下载速度至少 %.0f Mbps，再挑延迟低的；每个网站具体用哪个由 Smart 决定）：\r\n", e.browseFloor(v.nodes))
@@ -824,7 +837,7 @@ func (e *Engine) Run(ctx context.Context) {
 					break
 				}
 			}
-			if e.tiersDrifted(v) || e.tiersHaveBanned(v) || e.now().Sub(e.lastSteer) > 10*time.Minute {
+			if e.tiersDrifted(v) || e.tiersHaveBanned(v) || e.topHasDLBanned() || e.now().Sub(e.lastSteer) > 10*time.Minute {
 				_ = e.Steer(v) // 每 10 分钟也重新挑一次（还没有下载成绩时按内核延迟挑，延迟会变）
 			}
 			for i, g := range e.browseSlots(v) {
