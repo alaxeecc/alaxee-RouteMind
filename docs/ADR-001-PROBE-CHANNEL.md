@@ -81,7 +81,8 @@ listeners:
 - 样本必须携带 `method_version`：delay API 与隧道探测语义不同，**不得混池聚合**（`probe_samples.method_version` 字段已为此设计）。
 - 测试组在订阅刷新 / Smart 覆写下能否存活 → 列入 Phase 0 验证项（见 §5）。
 - 若未来核心提供更细粒度只读探测能力，适配层可平滑替换通道，不影响上层统计与排名。
-- 另注：Clash Party 提供带鉴权的 **MCP 服务**（含 `selectProxy` / `resetProxy` 等操作，写权限可关闭），可作为 Phase 4 受控执行的备用适配通道候选；其 Token 属敏感凭据，同样不得入 Git。
+- 另注 1：Clash Party 提供带鉴权的 **MCP 服务**（含 `selectProxy` / `resetProxy` 等操作，写权限可关闭），可作为 Phase 4 受控执行的备用适配通道候选；其 Token 属敏感凭据，同样不得入 Git。
+- 另注 2：Clash Party GUI 自身通过 **Windows 命名管道**连接内核（`mihomoApi.ts`，axios `socketPath`），不依赖 HTTP 控制器；「监听地址」为空时外部无 HTTP API 可用，需用户显式填写（如 `127.0.0.1:9090`）方可启用本 ADR 的 HTTP 通道。命名管道承载同一套 REST API，可作为后续备选传输（Python 侧需自定义传输层）。
 
 ## 5. 待 Phase 0 验证的假设
 
