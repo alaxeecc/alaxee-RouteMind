@@ -47,17 +47,19 @@
 | 2 | `PUT /proxies/{name}` 仅对 Selector 组生效 | ⏳ 待查证(只读文档/源码,不实调) |
 | 3 | Smart 规则覆写不清除用户新增组/监听器 | ⏳ 待验证 |
 | 4 | Smart 权重查询接口路径 | ⏳ 待探测 |
-| 5 | `/connections` 字段清单 | ⏳ 待采集 |
+| 5 | `/connections` 字段清单 | ✅ 已通过命名管道采集字段名,未采集字段值 |
 
 ## 5. 已完成的只读 API 探测
 
 - 用户尝试在本地配置模式下保存 `127.0.0.1:9090`,确认按钮无反应且切页后为空;重启应用仍如此。9090 无监听,连接 `/version` 失败。原因尚未确定,不再要求修改设置。
 - 通过动态发现的 Clash Party 命名管道,`GET /version` 返回 200,版本 `alpha-smart-6a80483`。
 - `GET /proxies` 返回 200:37 个条目,其中 26 个含 `all` 字段的组(Fallback 3、LoadBalance 1、Selector 21、Smart 1)。该统计口径不等同 UI 显示的 13 组。
+- `/configs` 返回 200,包含 mixed-port、mode、ipv6、sniffing、lgbm-auto-update、smart-collector-size 等字段;只记录字段名。
+- `/connections` 返回 200,顶层字段 `downloadTotal`, `uploadTotal`, `connections`, `memory`;20 条当前连接。条目字段包括 `id`, `metadata`, `upload`, `download`, `start`, `chains`, `providerChains`, `rule`, `rulePayload`, `maxUploadRate`, `maxDownloadRate`。metadata 包含 IP、端口、host、进程路径、用户名、Smart 目标等敏感字段,只采集字段名,未保存值。
 - 对自动选出的一个 Vless 节点执行 `GET /proxies/{name}/delay`,目标为 `http://www.gstatic.com/generate_204`,返回 200、486 ms。一次成功不代表其他节点均可用。
 
 ## 6. 下一步
 
-1. 继续通过命名管道只读检查 `/configs`、`/connections` 的字段结构和 Smart 权重候选接口,不保存原始流量或敏感值。
+1. 继续通过命名管道只读检查 Smart 权重候选接口,不保存原始流量或敏感值。
 2. 评估管道发现、重连、权限与安全边界;结合实际情况更新 ADR-001 的传输决策。测试组持久性及写接口行为仍未验证。
 3. 根据诊断编写 Phase 1 计划。用户无需为诊断开启 TCP 监听。
