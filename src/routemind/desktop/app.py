@@ -78,6 +78,7 @@ def launch() -> int:
     stop = threading.Event()
     pending: tuple[str, RepeatResult] | None = None
     active_kind = ''
+    last_selection = (a_var.get(), b_var.get(), target_var.get())
 
     actions = ttk.Frame(frame)
     actions.grid(row=6, column=0, columnspan=2, sticky='w', pady=(18, 4))
@@ -151,6 +152,10 @@ def launch() -> int:
     def start(kind: str, operation: Callable[[], Any]) -> None:
         nonlocal active_kind, pending
         if busy:
+            return
+        if (kind not in ('save', 'clear') and pending is not None and
+                not messagebox.askyesno(
+                    '确认丢弃未保存结果', '继续此操作会丢弃本次尚未保存的测量。确定继续吗？', parent=root)):
             return
         if kind != 'save':
             pending = None
@@ -281,7 +286,7 @@ def launch() -> int:
         root.destroy()
 
     def poll() -> None:
-        nonlocal candidates, pending
+        nonlocal candidates, pending, last_selection
         try:
             while True:
                 kind, data = events.get_nowait()
@@ -293,6 +298,7 @@ def launch() -> int:
                     select_b.configure(values=candidates)
                     a_var.set(candidates[0] if candidates else '')
                     b_var.set(candidates[1] if len(candidates) > 1 else '')
+                    last_selection = (a_var.get(), b_var.get(), target_var.get())
                     status.set(f'找到 {len(candidates)} 个候选节点。')
                     result.set('请选择操作；候选按类型初筛，不是安全认证。')
                 elif kind == 'sample':
@@ -336,11 +342,22 @@ def launch() -> int:
         root.after(100, poll)
 
     def selection_changed(_event: object) -> None:
-        nonlocal pending
+        nonlocal pending, last_selection
         if busy:
             return
+        selection = (a_var.get(), b_var.get(), target_var.get())
+        if selection == last_selection:
+            return
+        if pending is not None and not messagebox.askyesno(
+                '确认丢弃未保存结果', '更改选择会丢弃本次尚未保存的测量。确定更改吗？', parent=root):
+            a_var.set(last_selection[0])
+            b_var.set(last_selection[1])
+            target_var.set(last_selection[2])
+            status.set('已保留未保存的测量和原来的选择。')
+            return
         pending = None
-        result.set('节点选择已改变，请重新测量或查看历史。')
+        last_selection = selection
+        result.set('节点或目标已改变，请重新测量或查看历史。')
         set_busy(False)
 
     select_a.bind('<<ComboboxSelected>>', selection_changed)

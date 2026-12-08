@@ -4,6 +4,8 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from routemind.desktop import app
 from routemind.probe.repeat import RepeatResult
 
@@ -163,6 +165,8 @@ def test_gui_sample_requires_separate_save_and_clears_on_selection(monkeypatch):
         assert buttons['保存本次 A 的结果'].config['state'] == 'disabled'
         buttons['测量节点 A'].invoke()
         root.tick()
+        buttons['confirm'] = True
+        buttons['combos'][0].config['textvariable'].set('b')
         buttons['combos'][0].bindings['<<ComboboxSelected>>'](None)
         assert buttons['保存本次 A 的结果'].config['state'] == 'disabled'
         assert saved.call_count == 1
@@ -226,6 +230,8 @@ def test_gui_selection_of_target_clears_stale_results(monkeypatch):
         buttons['测量节点 A'].invoke()
         root.tick()
         assert buttons['保存本次 A 的结果'].config['state'] == 'normal'
+        buttons['confirm'] = True
+        buttons['combos'][2].config['textvariable'].set('Cloudflare 204（HTTPS）')
         buttons['combos'][2].bindings['<<ComboboxSelected>>'](None)
         assert buttons['保存本次 A 的结果'].config['state'] == 'disabled'
 
@@ -487,6 +493,89 @@ def test_result_widget_is_read_only_and_updates_with_diagnostics(monkeypatch):
         root.tick()
         assert '结果一' in output.get() and '结果二' in output.get()
         assert output.config['state'] == 'disabled'
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+@pytest.mark.parametrize('index,new_value', [
+    (0, 'b'), (1, 'a'), (2, 'Cloudflare 204（HTTPS）'),
+])
+def test_selection_change_declined_preserves_measurement_and_selection(monkeypatch, index, new_value):
+    saved = Mock()
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((10,), 0))
+    monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
+    monkeypatch.setattr(app, 'save_run', saved)
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        combo = buttons['combos'][index]
+        original = combo.config['textvariable'].get()
+        combo.config['textvariable'].set(new_value)
+        combo.bindings['<<ComboboxSelected>>'](None)
+        assert combo.config['textvariable'].get() == original
+        assert buttons['保存本次 A 的结果'].config['state'] == 'normal'
+        assert '10' in buttons['output'].get()
+        buttons['保存本次 A 的结果'].invoke()
+        root.tick()
+        saved.assert_called_once_with('local-db', 'a', RepeatResult((10,), 0))
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+@pytest.mark.parametrize('action', ['读取节点', '测量节点 A', '查看 A 的历史', '检查环境', '连接概况'])
+def test_declined_new_action_preserves_pending_and_does_not_run(monkeypatch, action):
+    candidate = Mock(return_value=['a'])
+    measured = Mock(return_value=RepeatResult((10,), 0))
+    check = Mock()
+    overview = Mock()
+    history = Mock()
+    monkeypatch.setattr(app.tasks, 'candidate_names', candidate)
+    monkeypatch.setattr(app.tasks, 'sample', measured)
+    monkeypatch.setattr(app, 'check_environment', check)
+    monkeypatch.setattr(app, 'get_overview', overview)
+    monkeypatch.setattr(app, 'summarize_node', history)
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        buttons[action].invoke()
+        assert buttons['保存本次 A 的结果'].config['state'] == 'normal'
+        assert '10' in buttons['output'].get()
+        assert candidate.call_count == 1 and measured.call_count == 1
+        check.assert_not_called()
+        overview.assert_not_called()
+        history.assert_not_called()
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+def test_confirming_new_action_discards_pending(monkeypatch):
+    from routemind.adapter.overview import Overview
+
+    checker = Mock(return_value=Overview(None, None, None, None))
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a'])
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((10,), 0))
+    monkeypatch.setattr(app, 'get_overview', checker)
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        buttons['confirm'] = True
+        buttons['连接概况'].invoke()
+        root.tick()
+        checker.assert_called_once()
+        assert buttons['保存本次 A 的结果'].config['state'] == 'disabled'
 
     prepare(monkeypatch, scenario)
     assert app.launch() == 0
