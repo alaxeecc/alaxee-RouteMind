@@ -12,7 +12,7 @@
 
 ## 边界和待办
 
-- Windows 真实内核上 CLI `version`、`nodes` 和单次 Vless 节点延迟均成功（Clash Party 2.0.5，Smart alpha-smart-6a80483，37 个条目，延迟 1506 ms），Windows pytest 8 项通过；`sample` 命令实机完成 3 次、成功 3 次、HTTP 408/504 计数 0、中位数 1478 ms。随后 `sample --save` 实机成功（3/3，中位数 1315 ms），`history` 成功读取一条汇总；超时取消及其他故障场景尚需实机验证。
+- Windows 真实内核上 CLI `version`、`nodes` 和单次 Vless 节点延迟均成功（Clash Party 2.0.5，Smart alpha-smart-6a80483，37 个条目，延迟 1506 ms），Windows pytest 8 项通过；`sample` 命令实机完成 3 次、成功 3 次、HTTP 408/504 计数 0、中位数 1478 ms。随后 `sample --save` 实机成功（3/3，中位数 1315 ms），`history` 成功读取一条汇总；`stats` 已在 Windows 读取同一批历史，正确显示 1 组、3 次、3 次成功及该组中位数。超时取消及其他故障场景尚需实机验证。
 - 多实例支持、断线重试、TCP 控制器鉴权、安全身份验证与权限模型待设计；不因动态管道不可用自动降级到未验证的 TCP。
 - 不切换任何代理组，不复用现有 `RM-测速`；不读写 Clash Party 配置。专用测试通道、流量路径与 Smart 覆写持久性留待后续验证。
 - 被动连接数据的隐私模型与采集、定时任务、排名与 UI 均尚未实现；本地汇总已完成 Windows 基础读写实测；并发 WAL 初始化冲突已增加限时重试并完成模拟压力测试；异常恢复、并发与保留清理仍需 Windows 实机验证。
