@@ -25,6 +25,7 @@ from routemind.store.local import (
     summarize_node,
     summarize_targets,
 )
+from routemind.terminal import safe_terminal_text
 
 TARGET = TARGETS[DEFAULT_TARGET]
 
@@ -83,7 +84,8 @@ def main() -> int:
                 return 1
         if args.command == 'version':
             value = client.version()
-            print(f"版本: {value.get('version', '未知')}")
+            version = value.get('version')
+            print(f"版本: {safe_terminal_text(version) if isinstance(version, str) else '未知'}")
         elif args.command == 'check':
             report = check_environment(client)
             print(format_report(report))
@@ -96,7 +98,9 @@ def main() -> int:
             if args.show_names:
                 for name, value in sorted(proxies.items()):
                     if isinstance(value, dict):
-                        print(f"{name}\t{value.get('type', '未知')}")
+                        proxy_type = value.get('type')
+                        label = safe_terminal_text(proxy_type) if isinstance(proxy_type, str) else '未知'
+                        print(f'{safe_terminal_text(name)}\t{label}')
         elif args.command == 'inventory':
             entries = classify(client.proxies())
             counts = {kind: sum(e.category == kind for e in entries)
@@ -107,7 +111,7 @@ def main() -> int:
             if args.show_names:
                 for entry in sorted(entries, key=lambda e: e.name):
                     if entry.category == 'candidate':
-                        print(f'{entry.name}\t{entry.proxy_type}')
+                        print(f'{safe_terminal_text(entry.name)}\t{safe_terminal_text(entry.proxy_type)}')
         elif args.command == 'clear-history':
             if not args.confirm:
                 raise ValueError('请确认要清空所有本地测量记录，再使用 --confirm。')
