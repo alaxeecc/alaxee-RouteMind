@@ -37,14 +37,17 @@ def compare(client: MihomoClient, a: str, b: str, stop: threading.Event,
     return result
 
 
-def sample(client: MihomoClient, name: str, stop: threading.Event) -> RepeatResult:
+def sample(client: MihomoClient, name: str, stop: threading.Event,
+           target: str = DEFAULT_TARGET) -> RepeatResult:
     if stop.is_set():
         raise Cancelled()
+    if target not in TARGETS:
+        raise ValueError('仅支持内置测试目标。')
     if name not in candidate_names(client):
         raise ValueError('节点已不存在或不再属于可测候选，请重新读取。')
     if stop.is_set():
         raise Cancelled()
-    result = repeat_delay(client, name, TARGET, wait=lambda seconds: _wait(stop, seconds))
+    result = repeat_delay(client, name, TARGETS[target], wait=lambda seconds: _wait(stop, seconds))
     if stop.is_set():
         raise Cancelled()
     return result
@@ -79,5 +82,5 @@ def format_summary(summary: NodeSummary) -> str:
         when = datetime.fromtimestamp(run.observed_at, UTC).strftime('%Y-%m-%d %H:%M')
         median = f'{run.median_ms:g} 毫秒' if run.median_ms is not None else '无成功样本'
         lines.append(f'{when}  成功 {run.successes}/{run.attempts}  中位数 {median}')
-    lines.append('每组为一次手动测量；仅含已保存的结果，不代表长期表现。')
+    lines.append('仅含已保存的完成测量；旧记录超时未知，不代表长期表现。')
     return '\n'.join(lines)

@@ -99,3 +99,17 @@ def test_cli_refuses_to_probe_groups_or_local_entries(monkeypatch, action):
     monkeypatch.setattr(cli, 'active_probe', nullcontext)
     assert cli.main() == 1
     client.delay.assert_not_called()
+
+
+def test_cli_custom_timeout_save_is_rejected_before_probing(monkeypatch, capsys):
+    import sys
+
+    from routemind import cli
+
+    client = Mock()
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'sample', '--save', '--timeout', '1000', 'node'])
+    monkeypatch.setattr(cli, 'MihomoClient', lambda: client)
+    assert cli.main() == 1
+    assert '5000' in capsys.readouterr().err
+    client.delay.assert_not_called()
+    client.proxies.assert_not_called()

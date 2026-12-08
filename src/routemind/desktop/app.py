@@ -54,7 +54,7 @@ def launch() -> int:
         'Cloudflare 204（HTTPS）': 'cloudflare-https',
     }
     target_var = tk.StringVar(value='Google 204（HTTP）')
-    ttk.Label(frame, text='对照目标（单节点测量始终使用 Google HTTP）').grid(
+    ttk.Label(frame, text='测量与历史目标（仅限内置地址）').grid(
         row=5, column=0, sticky='w', pady=(12, 4))
     target_selector = ttk.Combobox(frame, textvariable=target_var, values=list(target_map),
                                    state='readonly')
@@ -144,7 +144,11 @@ def launch() -> int:
         if name not in candidates:
             status.set('请选择候选节点 A。')
             return
-        start('sample', lambda: (name, tasks.sample(MihomoClient(), name, stop)))
+        label = target_var.get()
+        if label not in target_map:
+            status.set('请选择内置测试目标。')
+            return
+        start('sample', lambda: (name, tasks.sample(MihomoClient(), name, stop, target_map[label])))
 
     def compare() -> None:
         a, b = a_var.get(), b_var.get()
@@ -162,7 +166,11 @@ def launch() -> int:
         if name not in candidates:
             status.set('请选择候选节点 A。')
             return
-        start('history', lambda: summarize_node(default_path(), name))
+        label = target_var.get()
+        if label not in target_map:
+            status.set('请选择内置测试目标。')
+            return
+        start('history', lambda: (label, summarize_node(default_path(), name, target=target_map[label])))
 
     def save() -> None:
         if pending is None:
@@ -193,13 +201,13 @@ def launch() -> int:
                     result.set('请选择操作；候选按类型初筛，不是安全认证。')
                 elif kind == 'sample':
                     pending = data
-                    result.set(tasks.format_sample(data[1]))
+                    result.set(f'测量目标：{target_var.get()}\n' + tasks.format_sample(data[1]))
                     status.set('测量完成。可选择保存本次节点 A 的汇总。')
                 elif kind == 'compare':
                     result.set(f'对照目标：{data[0]}\n' + tasks.format_comparison(data[1]))
                     status.set('对照完成；结果仅保留在本窗口。')
                 elif kind == 'history':
-                    result.set(tasks.format_summary(data))
+                    result.set(f'历史目标：{data[0]}\n' + tasks.format_summary(data[1]))
                     status.set('本地统计读取完成。')
                 elif kind == 'save':
                     pending = None

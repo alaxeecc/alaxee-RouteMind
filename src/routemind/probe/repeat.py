@@ -13,6 +13,7 @@ class RepeatResult:
     delays_ms: tuple[int, ...]
     failures: int
     target: str = TARGETS[DEFAULT_TARGET]
+    timeout_ms: int = 5000
 
     @property
     def median_ms(self) -> float | None:
@@ -51,4 +52,4 @@ def repeat_delay(
             if exc.status not in (408, 504):
                 raise
             failures += 1
-    return RepeatResult(tuple(delays), failures, url)
+    return RepeatResult(tuple(delays), failures, url, timeout_ms)

@@ -86,7 +86,7 @@ def test_history_is_read_only_and_orders_runs(tmp_path):
     save_run(path, 'private', RepeatResult((), 1), now=11)
     rows = recent_runs(path, limit=1)
     assert len(rows) == 1
-    assert rows[0][0] == 11 and rows[0][2:] == (1, 0, 1, None)
+    assert rows[0][0] == 11 and rows[0][2:] == (1, 0, 1, None, 'gstatic-204-http-v1')
     assert 'private' not in repr(rows)
 
 
@@ -156,12 +156,10 @@ def test_wal_switch_retries_busy_but_not_other_errors(monkeypatch):
         _enable_wal(conn)
 
 
-def test_reject_nondefault_target_before_creating_database(tmp_path):
-    from routemind.probe.targets import TARGETS
-
+def test_reject_unknown_target_before_creating_database(tmp_path):
     path = tmp_path / 'data.db'
-    result = RepeatResult((10,), 0, TARGETS['cloudflare-https'])
-    with pytest.raises(StoreError, match='暂不支持'):
+    result = RepeatResult((10,), 0, 'http://unknown.invalid/')
+    with pytest.raises(StoreError, match='不支持'):
         save_run(path, 'node', result)
     assert not path.exists()
 
@@ -178,3 +176,46 @@ def test_recent_groups_are_scoped_ordered_and_limited(tmp_path):
     assert summary.runs == 5 and summary.attempts == 5
     assert [r.observed_at for r in summary.recent] == [now, now - 60, now - 120]
     assert [r.median_ms for r in summary.recent] == [10, 11, 12]
+
+
+def test_multi_target_storage_preserves_existing_default_history(tmp_path):
+    from routemind.probe.targets import TARGET_IDS, TARGETS
+    from routemind.store.local import recent_runs, summarize_node
+
+    path = tmp_path / 'existing.db'
+    now = 20_000_000
+    save_run(path, 'private-name', RepeatResult((100,), 0), now=now - 2)
+    save_run(path, 'private-name', RepeatResult((999, 1001), 0,
+                                              TARGETS['cloudflare-https']), now=now - 1)
+    save_run(path, 'private-name', RepeatResult((55,), 0,
+                                              TARGETS['gstatic-https']), now=now)
+    default = summarize_node(path, 'private-name', now=now)
+    cloud = summarize_node(path, 'private-name', target='cloudflare-https', now=now)
+    https = summarize_node(path, 'private-name', target='gstatic-https', now=now)
+    assert (default.runs, default.attempts, default.latest_median_ms) == (1, 1, 100)
+    assert (cloud.runs, cloud.attempts, cloud.latest_median_ms) == (1, 2, 1000)
+    assert (https.runs, https.attempts, https.latest_median_ms) == (1, 1, 55)
+    assert [row[-1] for row in recent_runs(path)] == [TARGET_IDS['gstatic-https'],
+                                                     TARGET_IDS['cloudflare-https'],
+                                                     TARGET_IDS['gstatic-http']]
+    for file in tmp_path.iterdir():
+        assert b'private-name' not in file.read_bytes()
+
+
+def test_summary_unknown_target_rejected_without_creating_database(tmp_path):
+    from routemind.store.local import summarize_node
+
+    path = tmp_path / 'missing.db'
+    with pytest.raises(StoreError, match='内置'):
+        summarize_node(path, 'private', target='http://localhost/')
+    assert not path.exists()
+
+
+def test_saving_custom_timeout_is_rejected_before_database_creation(tmp_path):
+    from routemind.probe.targets import TARGETS
+
+    path = tmp_path / 'never-created.db'
+    result = RepeatResult((10,), 0, TARGETS['gstatic-http'], timeout_ms=200)
+    with pytest.raises(StoreError, match='5000'):
+        save_run(path, 'private', result)
+    assert not path.exists()

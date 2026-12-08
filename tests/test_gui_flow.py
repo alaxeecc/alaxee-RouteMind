@@ -134,7 +134,7 @@ def test_gui_sample_requires_separate_save_and_clears_on_selection(monkeypatch):
 def test_gui_cancel_discards_queued_result_without_saving(monkeypatch):
     saved = Mock()
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
-    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop: RepeatResult((1, 2, 3), 0))
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((1, 2, 3), 0))
     monkeypatch.setattr(app, 'save_run', saved)
 
     def scenario(root, buttons):
@@ -155,7 +155,7 @@ def test_gui_failed_save_preserves_result_for_retry(monkeypatch):
 
     saved = Mock(side_effect=[StoreError('保存失败'), None])
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
-    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop: RepeatResult((1, 2, 3), 0))
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((1, 2, 3), 0))
     monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
     monkeypatch.setattr(app, 'save_run', saved)
 
@@ -178,7 +178,7 @@ def test_gui_failed_save_preserves_result_for_retry(monkeypatch):
 
 def test_gui_selection_of_target_clears_stale_results(monkeypatch):
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
-    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop: RepeatResult((1, 2, 3), 0))
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((1, 2, 3), 0))
 
     def scenario(root, buttons):
         buttons['读取节点'].invoke()
@@ -188,6 +188,39 @@ def test_gui_selection_of_target_clears_stale_results(monkeypatch):
         assert buttons['保存本次 A 的结果'].config['state'] == 'normal'
         buttons['combos'][2].bindings['<<ComboboxSelected>>'](None)
         assert buttons['保存本次 A 的结果'].config['state'] == 'disabled'
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+def test_gui_target_propagates_to_sample_save_and_history(monkeypatch):
+    from routemind.probe.targets import TARGETS
+    from routemind.store.local import NodeSummary
+
+    saved = Mock()
+    result = RepeatResult((1, 2, 3), 0, TARGETS['cloudflare-https'])
+    measured = Mock(return_value=result)
+    summary = Mock(return_value=NodeSummary(7, 0, 0, 0, 0, None, None))
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
+    monkeypatch.setattr(app.tasks, 'sample', measured)
+    monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
+    monkeypatch.setattr(app, 'save_run', saved)
+    monkeypatch.setattr(app, 'summarize_node', summary)
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['combos'][2].config['textvariable'].set('Cloudflare 204（HTTPS）')
+        buttons['combos'][2].bindings['<<ComboboxSelected>>'](None)
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        assert measured.call_args.args[3] == 'cloudflare-https'
+        buttons['保存本次 A 的结果'].invoke()
+        root.tick()
+        saved.assert_called_once_with('local-db', 'a', result)
+        buttons['查看 A 的历史'].invoke()
+        root.tick()
+        summary.assert_called_once_with('local-db', 'a', target='cloudflare-https')
 
     prepare(monkeypatch, scenario)
     assert app.launch() == 0

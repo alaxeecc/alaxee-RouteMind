@@ -58,5 +58,5 @@ def compare_nodes(
                     raise
                 failures[index] += 1
             count += 1
-    return Comparison(RepeatResult(tuple(delays[0]), failures[0], url),
-                      RepeatResult(tuple(delays[1]), failures[1], url))
+    return Comparison(RepeatResult(tuple(delays[0]), failures[0], url, timeout_ms),
+                      RepeatResult(tuple(delays[1]), failures[1], url, timeout_ms))

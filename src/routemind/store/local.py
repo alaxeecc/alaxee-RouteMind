@@ -10,11 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from routemind.probe.repeat import RepeatResult
-from routemind.probe.targets import DEFAULT_TARGET, TARGETS
+from routemind.probe.targets import DEFAULT_TARGET, TARGET_IDS, TARGETS
 from routemind.store.migrations import migrate
 
 RETENTION_DAYS = 30
-TARGET_ID = 'gstatic-204-http-v1'
+TARGET_ID = TARGET_IDS[DEFAULT_TARGET]
 METHOD_VERSION = 1
 
 
@@ -55,8 +55,11 @@ def save_run(path: Path, name: str, result: RepeatResult, *, now: int | None = N
     """
     if not name:
         raise StoreError('节点名不能为空。')
-    if result.target != TARGETS[DEFAULT_TARGET]:
-        raise StoreError('暂不支持保存此测试目标的结果。')
+    target_key = next((key for key, value in TARGETS.items() if value == result.target), None)
+    if target_key is None:
+        raise StoreError('不支持保存此测试目标的结果。')
+    if result.timeout_ms != 5000:
+        raise StoreError('仅支持保存超时为 5000 毫秒的测量。')
     attempted = len(result.delays_ms) + result.failures
     if not 1 <= attempted <= 10 or result.failures < 0:
         raise StoreError('测量结果无效。')
@@ -83,7 +86,7 @@ def save_run(path: Path, name: str, result: RepeatResult, *, now: int | None = N
                 conn.execute('''INSERT INTO probe_runs
                     (observed_at, node_id, target_id, method_version, attempted, successes,
                      timeout_responses, median_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
-                    (timestamp, node_id, TARGET_ID, METHOD_VERSION, attempted,
+                    (timestamp, node_id, TARGET_IDS[target_key], METHOD_VERSION, attempted,
                      len(result.delays_ms), result.failures, result.median_ms))
                 conn.execute('DELETE FROM probe_runs WHERE observed_at < ?',
                              (timestamp - RETENTION_DAYS * 86400,))
@@ -91,7 +94,7 @@ def save_run(path: Path, name: str, result: RepeatResult, *, now: int | None = N
         raise StoreError('本地样本保存失败，未输出数据库或节点详情。') from exc
 
 
-def recent_runs(path: Path, limit: int = 20) -> list[tuple[int, str, int, int, int, float | None]]:
+def recent_runs(path: Path, limit: int = 20) -> list[tuple[int, str, int, int, int, float | None, str]]:
     """Read existing summaries without creating or migrating a database."""
     from routemind.store.migrations import APPLICATION_ID, SCHEMA_VERSION
 
@@ -107,7 +110,7 @@ def recent_runs(path: Path, limit: int = 20) -> list[tuple[int, str, int, int, i
             if app_id != APPLICATION_ID or version != SCHEMA_VERSION:
                 raise StoreError('数据库不属于 RouteMind 或版本不受支持。')
             rows = conn.execute('''SELECT observed_at, node_id, attempted, successes,
-                                          timeout_responses, median_ms
+                                          timeout_responses, median_ms, target_id
                                    FROM probe_runs ORDER BY observed_at DESC, run_id DESC LIMIT ?''',
                                 (limit,)).fetchall()
             return list(rows)
@@ -136,12 +139,15 @@ class NodeSummary:
     recent: tuple[RunSummary, ...] = ()
 
 
-def summarize_node(path: Path, name: str, days: int = 7, *, now: int | None = None) -> NodeSummary:
+def summarize_node(path: Path, name: str, days: int = 7, *,
+                   target: str = DEFAULT_TARGET, now: int | None = None) -> NodeSummary:
     """Summarize matching runs, never combining targets or measurement versions."""
     from routemind.store.migrations import APPLICATION_ID, SCHEMA_VERSION
 
     if not name or isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 30:
         raise StoreError('节点名不能为空，统计天数须在 1–30 之间。')
+    if target not in TARGET_IDS:
+        raise StoreError('仅支持内置测试目标。')
     timestamp = int(time.time()) if now is None else now
     if not isinstance(timestamp, int) or isinstance(timestamp, bool) or timestamp < 0:
         raise StoreError('时间戳无效。')
@@ -170,7 +176,7 @@ def summarize_node(path: Path, name: str, days: int = 7, *, now: int | None = No
                     WHERE node_id = ? AND target_id = ? AND method_version = ?
                           AND observed_at >= ? AND observed_at <= ?
                 )
-            ''', (node_id, TARGET_ID, METHOD_VERSION, timestamp - days * 86400, timestamp)).fetchone()
+            ''', (node_id, TARGET_IDS[target], METHOD_VERSION, timestamp - days * 86400, timestamp)).fetchone()
             # Read the aggregate and displayed groups from one SQLite snapshot.
             recent_rows = conn.execute('''
                 SELECT observed_at, attempted, successes, timeout_responses, median_ms
@@ -178,7 +184,7 @@ def summarize_node(path: Path, name: str, days: int = 7, *, now: int | None = No
                 WHERE node_id = ? AND target_id = ? AND method_version = ?
                       AND observed_at >= ? AND observed_at <= ?
                 ORDER BY observed_at DESC, run_id DESC LIMIT 3
-            ''', (node_id, TARGET_ID, METHOD_VERSION, timestamp - days * 86400, timestamp)).fetchall()
+            ''', (node_id, TARGET_IDS[target], METHOD_VERSION, timestamp - days * 86400, timestamp)).fetchall()
             return NodeSummary(days, row[0], row[1], row[2], row[3], row[4], row[5],
                                tuple(RunSummary(*r) for r in recent_rows))
     except (OSError, sqlite3.Error, UnicodeError, ValueError) as exc:

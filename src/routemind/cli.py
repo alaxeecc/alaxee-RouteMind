@@ -9,7 +9,7 @@ from routemind.adapter.pipe import PipeError
 from routemind.probe.compare import compare_nodes
 from routemind.probe.guard import ProbeGuardError, active_probe
 from routemind.probe.repeat import repeat_delay
-from routemind.probe.targets import DEFAULT_TARGET, TARGETS
+from routemind.probe.targets import DEFAULT_TARGET, TARGET_IDS, TARGETS
 from routemind.store.local import StoreError, default_path, recent_runs, save_run, summarize_node
 
 TARGET = TARGETS[DEFAULT_TARGET]
@@ -27,6 +27,7 @@ def main() -> int:
     delay = sub.add_parser('delay', help='手动发起一次节点延迟测试')
     delay.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
     delay.add_argument('--timeout', type=int, default=5000, help='超时毫秒，100–30000，默认 5000')
+    delay.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET, help='固定测试目标')
     compare_parser = sub.add_parser('compare', help='手动比较两个候选节点，不保存、不切换')
     compare_parser.add_argument('node_a', help='第一个节点名称')
     compare_parser.add_argument('node_b', help='第二个节点名称')
@@ -39,12 +40,14 @@ def main() -> int:
     stats = sub.add_parser('stats', help='查看一个节点近期已保存的汇总')
     stats.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
     stats.add_argument('--days', type=int, default=7, help='统计过去 1–30 天，默认 7 天')
+    stats.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET, help='固定测试目标')
     sample = sub.add_parser('sample', help='手动对单个节点进行有限次数的顺序测量')
     sample.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
     sample.add_argument('--count', type=int, default=3, help='次数，1–10，默认 3')
     sample.add_argument('--interval', type=float, default=5, help='间隔秒，2–60，默认 5')
     sample.add_argument('--timeout', type=int, default=5000, help='单次超时毫秒，默认 5000')
     sample.add_argument('--save', action='store_true', help='保存去标识化的本次汇总到本机数据库')
+    sample.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET, help='固定测试目标')
     args = parser.parse_args()
     client = MihomoClient()
     try:
@@ -80,10 +83,11 @@ def main() -> int:
             rows = recent_runs(default_path())
             if not rows:
                 print('暂无已保存的汇总。')
-            for observed, node_id, attempted, successes, timeouts, median_ms in rows:
+            for observed, node_id, attempted, successes, timeouts, median_ms, target_id in rows:
                 when = datetime.fromtimestamp(observed, UTC).isoformat(timespec='seconds')
                 median_text = f'{median_ms:g} ms' if median_ms is not None else '无'
-                print(f'{when}  节点ID前缀 {node_id[:12]}  {successes}/{attempted} 成功  '
+                target_name = next((k for k, v in TARGET_IDS.items() if v == target_id), '未知目标')
+                print(f'{when}  目标 {target_name}  节点ID前缀 {node_id[:12]}  {successes}/{attempted} 成功  '
                       f'HTTP 408/504: {timeouts}  中位数: {median_text}')
         elif args.command == 'compare':
             print(f'手动对照目标: {args.target}；最多 10 次，顺序请求，不切换、不保存；会产生少量代理流量。',
@@ -99,8 +103,8 @@ def main() -> int:
                       f'HTTP 408/504 {result.failures} 次，中位数 {median_text}')
             print('只反映本次同目标的延迟；样本少、目标单一，不代表速度或长期排名。')
         elif args.command == 'stats':
-            summary = summarize_node(default_path(), args.name, args.days)
-            print('测试目标: gstatic generate_204；方法版本: 1')
+            summary = summarize_node(default_path(), args.name, args.days, target=args.target)
+            print(f'测试目标: {args.target}；方法版本: 1')
             print(f'过去 {summary.days} 天：{summary.runs} 组已保存测量，{summary.attempts} 次尝试')
             if summary.attempts:
                 print(f'成功: {summary.successes}/{summary.attempts} '
@@ -116,20 +120,22 @@ def main() -> int:
                     completed = datetime.fromtimestamp(run.observed_at, UTC).isoformat(timespec='seconds')
                     group_median = f'{run.median_ms:g} ms' if run.median_ms is not None else '无成功样本'
                     print(f'  {completed}  成功 {run.successes}/{run.attempts}  中位数: {group_median}')
-                print('提示：仅统计已保存的完成测量；结果不能代表长期表现或节点排名。')
+                print('提示：仅统计已保存的完成测量，旧记录未注明超时；不能代表长期表现或节点排名。')
             else:
                 print('没有符合条件的已保存测量。')
         elif args.command == 'delay':
-            print(f'测试目标: {TARGET}（会产生少量代理流量）')
+            print(f'测试目标: {args.target}（会产生少量代理流量）')
             with active_probe():
                 require_candidate(client.proxies(), args.name)
-                delay_ms = client.delay(args.name, TARGET, args.timeout)
+                delay_ms = client.delay(args.name, TARGETS[args.target], args.timeout)
             print(f'延迟: {delay_ms} ms')
         else:
-            print(f'测试目标: {TARGET}（会产生少量代理流量）', flush=True)
+            if args.save and args.timeout != 5000:
+                raise ValueError('保存测量时超时必须是 5000 毫秒；未发起测速。')
+            print(f'测试目标: {args.target}（会产生少量代理流量）', flush=True)
             with active_probe():
                 require_candidate(client.proxies(), args.name)
-                result = repeat_delay(client, args.name, TARGET, count=args.count,
+                result = repeat_delay(client, args.name, TARGETS[args.target], count=args.count,
                                       interval=args.interval, timeout_ms=args.timeout)
             print(f'完成: {len(result.delays_ms) + result.failures} 次，成功: '
                   f'{len(result.delays_ms)} 次，HTTP 408/504: {result.failures} 次')

@@ -8,3 +8,10 @@ TARGETS = MappingProxyType({
     'cloudflare-https': 'https://cp.cloudflare.com/generate_204',
 })
 DEFAULT_TARGET = 'gstatic-http'
+
+# The original HTTP identifier must remain stable for already-saved data.
+TARGET_IDS = MappingProxyType({
+    'gstatic-http': 'gstatic-204-http-v1',
+    'gstatic-https': 'gstatic-204-https-v1',
+    'cloudflare-https': 'cloudflare-204-https-v1',
+})

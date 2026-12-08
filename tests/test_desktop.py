@@ -89,3 +89,18 @@ def test_gui_compare_rejects_unknown_target_without_request():
     with pytest.raises(ValueError):
         tasks.compare(client, 'a', 'b', threading.Event(), 'http://127.0.0.1')
     client.proxies.assert_not_called()
+
+
+def test_gui_sample_uses_explicit_selected_target(monkeypatch):
+    import threading
+
+    from routemind.desktop import tasks
+    from routemind.probe.targets import TARGETS
+
+    client = Mock()
+    client.proxies.return_value = {'node': {'type': 'Vless'}}
+    result = RepeatResult((30,), 0, TARGETS['gstatic-https'])
+    probe = Mock(return_value=result)
+    monkeypatch.setattr(tasks, 'repeat_delay', probe)
+    assert tasks.sample(client, 'node', threading.Event(), 'gstatic-https') == result
+    assert probe.call_args.args[2] == TARGETS['gstatic-https']
