@@ -302,6 +302,22 @@ func (e *Engine) topHasDLBanned() bool {
 	return false
 }
 
+// topHasSlow：下载池里有没有 IDM 真下载时量出来明显慢的节点（每条不到最快的 30%）——有就马上重新挑（第 17 版）。
+func (e *Engine) topHasSlow() bool {
+	if e.dlRel == nil {
+		return false
+	}
+	for _, n := range e.st.Top {
+		if n == "" {
+			continue
+		}
+		if r, cnt := e.dlRel(n); cnt >= 2 && r < 0.3 {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) isBanned(n string) bool {
 	e.banMu.Lock()
 	defer e.banMu.Unlock()

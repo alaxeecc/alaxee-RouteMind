@@ -38,7 +38,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "16"
+const Version = "17"
 
 func main() {
 	var (
@@ -152,6 +152,7 @@ func runBackground(cfg Config, once bool) {
 			e.DLBan(n, until)
 		}
 		h.DL, h.OnDLBan, h.TopHas = dl, e.DLBan, e.TopHas
+		e.dlRel = dl.RelOf
 		go h.Run(ctx)
 		rc := NewRacer(DefaultRaceConfig(), cfg.DataDir, logger.Printf, e.RaceBackups)
 		e.statusExtra = func() string { return rc.Report() + "\r\n" + dl.Report() }
@@ -182,7 +183,7 @@ func interactive(cfg Config, self string) {
 			return
 		}
 		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
-			"这一版：修正「下载中途掉速」误判太多（上一版一天停用了 36 次、把快节点都停了）：改成按每条连接看 30 秒、只剩几十 KB 才算，同时最多停 3 个；以前的停用全部作废。网页竞速的替补节点不再给 IDM 用。测速成绩和网页体检都保留。\n\n请换上覆写 v19（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
+			"这一版：IDM 的下载池改按「真实下载时每条连接有多快」挑节点（以前按 3 秒测速成绩，测速快的不一定真下载快）；量出来明显慢的自动换掉，不关任何连接。测速成绩和网页体检都保留。\n\n请换上覆写 v19（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
 		return
 	}
 	if instanceRunning() {

@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -151,6 +152,7 @@ type Engine struct {
 	raceBackups atomic.Value                // []string：网页竞速的替补（= 均衡优选的前两名），见 race.go
 	statusExtra func() string               // 体检报告（race.go），写在 status.txt 最前面
 	raceLat     func(string) (float64, int) // 节点在真实网页上的回应时间（race.go NodeLatency）
+	dlRel       func(string) (float64, int) // 节点在 IDM 真实下载里每条连接相对最快节点的速度（dlwatch.go RelOf）
 	statusBody  string                      // 上次写的测速部分
 	statusAt    time.Time
 	lastSteer   time.Time
@@ -609,10 +611,27 @@ func (e *Engine) Steer(v *groupsView) error {
 			dlRank = append(dlRank, n)
 		}
 	}
+	// 第 17 版：按 IDM 真实下载里量到的「每条连接有多快」排序，没量过的按测速成绩估（最多算一半）。
+	// v16 的数据：测速前几名真下载时有的每条只有几十 KB，比同一下载里最快的慢 10 倍以上（一晚上 24 次）。
+	dlEst := e.dlEstimator(dlRank)
+	sort.SliceStable(dlRank, func(i, j int) bool { return dlEst(dlRank[i]) > dlEst(dlRank[j]) })
 	for _, n := range rank {
 		if !e.isDLBanned(n) && !v.alive[n] && !backup[n] {
 			dlRank = append(dlRank, n)
 		}
+	}
+	// 明显慢的不用：真下载量过、每条不到最快节点 30% 的；没量过、测速不到第 1 名 30% 的；内核判定不可用的。
+	// IDM 下到最后剩的那一段如果落在慢节点上，整个下载就拖在最后（第 15 版）。
+	weak := func(n string) bool {
+		if !v.alive[n] {
+			return true
+		}
+		if e.dlRel != nil {
+			if r, cnt := e.dlRel(n); cnt >= 2 {
+				return r < 0.3
+			}
+		}
+		return dlEst(n) < 0.15
 	}
 	want := make([]string, len(TopGroups))
 	// 第 1 名防抖：现任还在前列，且挑战者快不到 20%，就不换
@@ -622,38 +641,51 @@ func (e *Engine) Steer(v *groupsView) error {
 	}
 	if len(dlRank) > 0 {
 		want[0] = dlRank[0]
-		if cur != "" && cur != dlRank[0] && e.Score(cur) > 0 && e.Score(dlRank[0]) < e.Score(cur)*1.2 {
+		if cur != "" && cur != dlRank[0] && !weak(cur) && dlEst(cur) > 0 && dlEst(dlRank[0]) < dlEst(cur)*1.2 {
 			want[0] = cur
 		}
 	}
-	used := map[string]bool{want[0]: true}
+	used := map[string]int{}
+	if want[0] != "" {
+		used[want[0]] = 1
+	}
 	j := 1
-	for _, n := range dlRank {
+	var good []string
+	if want[0] != "" && !weak(want[0]) {
+		good = append(good, want[0])
+	}
+	for _, n := range dlRank { // 先放不慢的不同节点
 		if j >= len(want) {
 			break
 		}
-		if !used[n] {
+		if used[n] == 0 && !weak(n) {
 			want[j] = n
-			used[n] = true
+			used[n] = 1
+			good = append(good, n)
 			j++
 		}
 	}
-	// 下载池里明显慢的（不到第 1 名的 30%）不用，空位重复放前面的快节点：
-	// IDM 下到最后剩的那一段如果落在慢节点上，整个下载就拖在最后（第 15 版）。内核判定不可用的也换掉（有可用的快节点时）。
-	if want[0] != "" {
-		floor := 0.3 * e.Score(want[0])
-		var good []string
-		for _, n := range want {
-			if n != "" && e.Score(n) >= floor && v.alive[n] {
-				good = append(good, n)
-			}
+	// 不慢的不够 6 个：空位重复放不慢的（先每个最多占 2 个位置——尽量多几个不同的节点，
+	// 才能在同一个下载里比出谁快，一个节点出问题也不会拖住整个下载）
+	for k := 0; j < len(want) && k < len(good); k++ {
+		if used[good[k]] < 2 {
+			want[j] = good[k]
+			used[good[k]]++
+			j++
 		}
-		k := 0
-		for i := 1; i < len(want) && len(good) > 0; i++ {
-			if want[i] == "" || e.Score(want[i]) < floor || !v.alive[want[i]] {
-				want[i] = good[k%len(good)]
-				k++
-			}
+	}
+	for k := 0; j < len(want) && len(good) > 0; k++ { // 不慢的节点太少：再重复放它们，也不放慢的
+		want[j] = good[k%len(good)]
+		j++
+	}
+	for _, n := range dlRank { // 一个不慢的都没有：只好放慢一些的（总比交给 Smart 好）
+		if j >= len(want) {
+			break
+		}
+		if used[n] == 0 {
+			want[j] = n
+			used[n] = 1
+			j++
 		}
 	}
 	for i, g := range TopGroups {
@@ -683,6 +715,27 @@ func (e *Engine) Steer(v *groupsView) error {
 	e.saveState()
 	e.writeStatus(v, rank)
 	return nil
+}
+
+// dlEstimator：下载池排序用的分数（0～1）。IDM 真实下载里量过 2 次以上的，用量到的
+// 「每条连接 ÷ 同一下载最快节点的每条连接」；没量过的按测速成绩估：测速第 1 名算 0.5，其余按比例，
+// 这样没试过的快节点也有机会进来试（量过、确实快的排在它们前面，量过、确实慢的排在后面）。
+func (e *Engine) dlEstimator(nodes []string) func(string) float64 {
+	top := 0.0
+	for _, n := range nodes {
+		top = math.Max(top, e.Score(n))
+	}
+	return func(n string) float64 {
+		if e.dlRel != nil {
+			if v, cnt := e.dlRel(n); cnt >= 2 {
+				return v
+			}
+		}
+		if top <= 0 {
+			return 0
+		}
+		return 0.5 * e.Score(n) / top
+	}
 }
 
 // Reset：退出/卸载时把分组交还给 Smart。
@@ -878,7 +931,7 @@ func (e *Engine) Run(ctx context.Context) {
 					break
 				}
 			}
-			if e.tiersDrifted(v) || e.tiersHaveBanned(v) || e.topHasDLBanned() || e.now().Sub(e.lastSteer) > 10*time.Minute {
+			if e.tiersDrifted(v) || e.tiersHaveBanned(v) || e.topHasDLBanned() || e.topHasSlow() || e.now().Sub(e.lastSteer) > 10*time.Minute {
 				_ = e.Steer(v) // 每 10 分钟也重新挑一次（还没有下载成绩时按内核延迟挑，延迟会变）
 			}
 			for i, g := range e.browseSlots(v) {

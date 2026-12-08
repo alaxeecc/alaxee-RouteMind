@@ -243,3 +243,33 @@ func TestChooseBrowse(t *testing.T) {
 		}
 	}
 }
+
+// 第 17 版：下载池按 IDM 真实下载量到的速度排，测速成绩只用来估没量过的节点。
+func TestSteerUsesDLRel(t *testing.T) {
+	now := time.Now()
+	e := testEngine(t, now)
+	v := &groupsView{nodes: []string{"a", "b", "c", "d"}, alive: map[string]bool{"a": true, "b": true, "c": true, "d": true}, fallback: "SMART", topAll: map[string]map[string]bool{}, topNow: map[string]string{}}
+	set := func(n string, m float64) { e.st.Nodes[n] = &NodeStat{EWMA: m, Samples: 1, LastTested: now} }
+	set("a", 80) // 测速第 1，真下载每条只有最快的 10%
+	set("b", 40) // 没量过
+	set("c", 20) // 测速一般，真下载最快
+	set("d", 4)  // 没量过、测速很慢
+	rel := map[string]float64{"a": 0.1, "c": 1}
+	e.dlRel = func(n string) (float64, int) {
+		if r, ok := rel[n]; ok {
+			return r, 3
+		}
+		return 0, 0
+	}
+	if err := e.Steer(v); err != nil {
+		t.Fatal(err)
+	}
+	if e.st.Top[0] != "c" || e.st.Top[1] != "b" {
+		t.Fatalf("top=%v", e.st.Top)
+	}
+	for _, x := range e.st.Top {
+		if x == "a" || x == "d" {
+			t.Fatalf("measured-slow / unmeasured-slow nodes should not be in the pool: %v", e.st.Top)
+		}
+	}
+}

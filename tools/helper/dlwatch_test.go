@@ -312,3 +312,33 @@ func TestDLWatchDropsOldBans(t *testing.T) {
 		t.Fatalf("old bans should be dropped: %+v", w2.Bans)
 	}
 }
+
+// 第 17 版：同一个下载里各节点每条连接的速度，相对最快的记下来。
+func TestDLWatchLearnsRel(t *testing.T) {
+	s := newDLSim(t)
+	s.open("f1", "big.example", "fast")
+	s.open("f2", "big.example", "fast")
+	s.open("s1", "big.example", "slow")
+	s.open("s2", "big.example", "slow")
+	s.open("q1", "capped.example", "x") // 整个下载都慢（网站限速）：不拿来比
+	s.open("q2", "capped.example", "y")
+	for i := 0; i < 50; i++ {
+		s.step(map[string]float64{"f1": 1e6, "f2": 1e6, "s1": 100e3, "s2": 100e3, "q1": 20e3, "q2": 5e3})
+	}
+	if v, n := s.w.RelOf("fast"); n < 2 || v < 0.99 {
+		t.Fatalf("fast rel=%v n=%d", v, n)
+	}
+	if v, n := s.w.RelOf("slow"); n < 2 || v > 0.15 || v < 0.05 {
+		t.Fatalf("slow rel=%v n=%d", v, n)
+	}
+	if _, n := s.w.RelOf("x"); n != 0 {
+		t.Fatal("a download that is slow on every node says nothing about nodes")
+	}
+	if !strings.Contains(s.w.Report(), "相当于最快节点的") {
+		t.Log(s.w.Report()) // 只有下载量 > 1 MB 的节点才列出来
+	}
+	s.now = s.now.Add(13 * time.Hour)
+	if _, n := s.w.RelOf("slow"); n != 0 {
+		t.Fatal("stale measurements should be forgotten")
+	}
+}

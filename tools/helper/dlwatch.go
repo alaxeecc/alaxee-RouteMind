@@ -107,6 +107,16 @@ type dlNodeUse struct {
 	Secs  float64 `json:"secs"` // 有连接在下载的秒数
 }
 
+// dlRel：这个节点每条连接的速度 ÷ 同一个下载里最快节点每条连接的速度（1 = 最快；滑动平均）。
+// 和网站、IDM 开几条连接无关，只比「同一时刻、同一个下载」里各节点的表现，所以能直接比节点。
+type dlRel struct {
+	V  float64   `json:"v"`
+	N  int       `json:"n"`
+	At time.Time `json:"at"`
+}
+
+const relFresh = 12 * time.Hour // 超过这么久没量过，就当不知道（晚上和白天差别大）
+
 type dlPending struct {
 	ids  []string
 	node string
@@ -140,7 +150,9 @@ type DLWatch struct {
 	BusySecs  float64               `json:"busy_secs"`  // IDM 在下载的秒数
 	PeakTotal float64               `json:"peak_total"` // IDM 合计最快（字节/秒，约 6 秒平均）
 	MaxConns  int                   `json:"max_conns"`  // IDM 同时最多几条连接
-	allCum    int64                 // IDM 累计字节（不存盘，只用来算合计速度）
+	Rel       map[string]*dlRel     `json:"rel"`        // 第 17 版：每个节点在真实下载里「每条连接有多快」（相对同一下载里最快的节点）
+	relAt     time.Time
+	allCum    int64 // IDM 累计字节（不存盘，只用来算合计速度）
 	lastCum   int64
 	recent    []dlSample
 }
@@ -160,6 +172,9 @@ func NewDLWatch(cfg DLWatchConfig, dir string, logf func(string, ...any)) *DLWat
 	}
 	if w.Use == nil {
 		w.Use = map[string]*dlNodeUse{}
+	}
+	if w.Rel == nil {
+		w.Rel = map[string]*dlRel{}
 	}
 	return w
 }
@@ -349,6 +364,8 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 		hs.rescues = pruneTimes(hs.rescues, now.Add(-w.cfg.HostWindow))
 	}
 
+	learned := w.learnRel(now)
+
 	bans = map[string]time.Time{}
 	ids := make([]string, 0, len(w.keys))
 	for id := range w.keys {
@@ -454,10 +471,79 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 		}
 	}
 	w.pending = keep
-	if len(bans) > 0 || len(kill) > 0 {
+	if len(bans) > 0 || len(kill) > 0 || learned {
 		w.save()
 	}
 	return bans, kill
+}
+
+// learnRel：每 30 秒一次，同一个下载同时走了几个节点时，记下各节点每条连接的速度相对最快那个是多少（第 17 版）。
+// 测速只量 2～3 秒的爆发速度；这里量的是真实下载里持续的速度，测速助手按它给下载池排序。
+func (w *DLWatch) learnRel(now time.Time) (learned bool) {
+	if now.Sub(w.relAt) < w.cfg.Window {
+		return false
+	}
+	w.relAt = now
+	type rk struct {
+		node string
+		rc   float64
+	}
+	byHost := map[string][]rk{}
+	for _, k := range w.keys {
+		if len(k.active) == 0 || now.Sub(k.first) < w.cfg.Window {
+			continue
+		}
+		r := k.rateSince(now, w.cfg.Window)
+		if r < 0 {
+			continue
+		}
+		byHost[k.host] = append(byHost[k.host], rk{k.node, r / float64(len(k.active))})
+	}
+	hosts := make([]string, 0, len(byHost))
+	for h := range byHost {
+		hosts = append(hosts, h)
+	}
+	sort.Strings(hosts)
+	for _, h := range hosts {
+		ks := byHost[h]
+		if len(ks) < 2 {
+			continue
+		}
+		best := 0.0
+		for _, x := range ks {
+			if x.rc > best {
+				best = x.rc
+			}
+		}
+		if best < 128<<10 { // 整个下载每条都很慢：是网站或网络的限制，比不出节点的好坏
+			continue
+		}
+		for _, x := range ks {
+			v := x.rc / best
+			r := w.Rel[x.node]
+			if r == nil || now.Sub(r.At) > relFresh {
+				r = &dlRel{V: v}
+				w.Rel[x.node] = r
+			} else {
+				r.V = 0.7*r.V + 0.3*v
+			}
+			r.N++
+			r.At = now
+			learned = true
+		}
+	}
+	return learned
+}
+
+// RelOf：节点在真实下载里每条连接相对最快节点的速度（0～1）和量过几次；12 小时内没量过返回 0, 0。
+func (w *DLWatch) RelOf(n string) (float64, int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	r := w.Rel[n]
+	if r == nil || w.now().Sub(r.At) > relFresh {
+		return 0, 0
+	}
+	return r.V, r.N
 }
 
 func (w *DLWatch) pausedCount(now time.Time) int {
@@ -509,7 +595,7 @@ func (ev DLEvent) text() string {
 	t := ev.At.Format("01-02 15:04")
 	switch ev.Kind {
 	case "many":
-		return fmt.Sprintf("%s %s 也变慢了（%s），但已经有好几个节点在暂停：这么多节点都慢，多半是网站或网络的限制，不再暂停", t, ev.Node, rateLabel(ev.Now))
+		return fmt.Sprintf("%s %s 也变慢了（%s），已经有 3 个节点在暂停，没再暂停（它在下载池里自动排到后面）", t, ev.Node, rateLabel(ev.Now))
 	case "together":
 		return fmt.Sprintf("%s 同一个下载的所有节点一起变慢（%s → %s）：是网站或你自己网络的限制，换节点没用，没动", t, rateLabel(ev.Peak), rateLabel(ev.Now))
 	}
@@ -572,7 +658,11 @@ func (w *DLWatch) Report() string {
 			if x.u.Secs > 0 {
 				avg = float64(x.u.Bytes) / x.u.Secs
 			}
-			fmt.Fprintf(&b, "    %-30s %6.0f MB   平均 %s\r\n", x.n, float64(x.u.Bytes)/(1<<20), rateLabel(avg))
+			rel := ""
+			if r := w.Rel[x.n]; r != nil && r.N >= 2 && now.Sub(r.At) <= relFresh {
+				rel = fmt.Sprintf("   每条连接相当于最快节点的 %.0f%%", 100*r.V)
+			}
+			fmt.Fprintf(&b, "    %-30s %6.0f MB   平均 %s%s\r\n", x.n, float64(x.u.Bytes)/(1<<20), rateLabel(avg), rel)
 		}
 	}
 	n := 0
@@ -589,7 +679,7 @@ func (w *DLWatch) Report() string {
 		}
 	}
 	if w.Many > 0 {
-		fmt.Fprintf(&b, "  另有 %d 次是已经停了 3 个节点后又有节点变慢：多半是网站或网络的限制，没再暂停。\r\n", w.Many)
+		fmt.Fprintf(&b, "  另有 %d 次是已经停了 3 个节点后又发现节点明显慢：没再暂停，这些节点在下载池里自动排到后面。\r\n", w.Many)
 	}
 	if w.Idle > 0 {
 		fmt.Fprintf(&b, "  帮 IDM 重连「15 秒没收到数据」的连接 %d 次（可能卡住，也可能是下完一段后空着；不算节点的错）。\r\n", w.Idle)
