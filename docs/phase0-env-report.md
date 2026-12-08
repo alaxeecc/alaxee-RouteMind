@@ -23,7 +23,7 @@
 | IPv6 | 开 |
 | 允许局域网连接 | 关(✅ 符合安全约束) |
 | 启用 Smart 内核 | 是(内核版本选了「Smart 版」) |
-| 使用自动 Smart 规则覆写 | 待补(截图未覆盖该开关) |
+| 使用自动 Smart 规则覆写 | 关(用户截图确认) |
 | 使用 LightGBM | **关** |
 | 收集数据 | **开**,数据收集文件大小 100 MB |
 | 自动更新模型 | 关;模型下载地址留空 |
@@ -54,6 +54,7 @@
 - 用户尝试在本地配置模式下保存 `127.0.0.1:9090`,确认按钮无反应且切页后为空;重启应用仍如此。9090 无监听,连接 `/version` 失败。原因尚未确定,不再要求修改设置。
 - 通过动态发现的 Clash Party 命名管道,`GET /version` 返回 200,版本 `alpha-smart-6a80483`。
 - `GET /proxies` 返回 200:37 个条目,其中 26 个含 `all` 字段的组(Fallback 3、LoadBalance 1、Selector 21、Smart 1)。该统计口径不等同 UI 显示的 13 组。
+- 端口 `17891` 检查未发现 TCP 监听;不能保证未来端口可绑定。用户提供的自定义脚本声明了独立测速组与 `127.0.0.1:47890` 监听器,但尚未证实脚本生效或监听器运行;不保存脚本中的节点凭据。
 - Smart 权重候选路径 `/smart/weights`、`/smart`、`/providers/smart` 均返回 404;不代表不存在其他接口。
 - `/configs` 返回 200,包含 mixed-port、mode、ipv6、sniffing、lgbm-auto-update、smart-collector-size 等字段;只记录字段名。
 - `/connections` 返回 200,顶层字段 `downloadTotal`, `uploadTotal`, `connections`, `memory`;20 条当前连接。条目字段包括 `id`, `metadata`, `upload`, `download`, `start`, `chains`, `providerChains`, `rule`, `rulePayload`, `maxUploadRate`, `maxDownloadRate`。metadata 包含 IP、端口、host、进程路径、用户名、Smart 目标等敏感字段,只采集字段名,未保存值。
@@ -61,6 +62,6 @@
 
 ## 6. 下一步
 
-1. 检查预留端口 17891 的占用情况,确认 Smart 自动覆写开关状态;不保存原始流量或敏感值。
+1. 只读确认现有自定义测速组与监听器的实际状态;不保存原始流量或敏感值。
 2. 评估管道发现、重连、权限与安全边界;结合实际情况更新 ADR-001 的传输决策。测试组持久性及写接口行为仍未验证。
 3. 根据诊断编写 Phase 1 计划。用户无需为诊断开启 TCP 监听。
