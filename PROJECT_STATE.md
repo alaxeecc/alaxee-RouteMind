@@ -3,7 +3,7 @@
 - Project: ALAXEE RouteMind
 - Updated: 2026-12-08
 - Stage: Phase 1 initial implementation (Windows version, node count, single and repeated delay validated; failure-mode tests pending)
-- Current goal: Complete the read-only Phase 0 environment diagnosis, then start Phase 1 (read-only adapter + L1 probes).
+- Current goal: Complete and validate the Phase 1 read-only desktop preview and its privacy-preserving observations.
 - Current baseline target: Windows 11 + Clash Party 2.0.5 + Mihomo-compatible core.
 - Implementation stack: Python 3.12+ (`uv`), Windows local app; API transport under evaluation (ADR-002).
 - Repository: `alaxeecc/alaxee-RouteMind` on GitHub (private, default branch `main`).
@@ -23,7 +23,7 @@
 
 - ADR-003 records the target of one RouteMind decision authority per controlled group, with evidence-based staged migration rather than indefinite dependence on the existing helper.
 
-- Phase 1 initial GET-only named-pipe client, manual L1 CLI, and opt-in pseudonymous SQLite probe summaries implemented; Windows version, node count and a single delay validated; manual bounded repeat sampling validated on Windows (3 successful measurements); local per-node stats validated against one saved default-target run on Windows; multi-target persistence implemented but Windows validation pending; bounded multi-target measurement and storage, desktop preview, Windows build script and cooperative per-session active-probe guard implemented; new features and Windows build validation pending; Windows basic persistence verified; failure-mode, retention and locked installation verification pending. See `docs/PHASE1-PLAN.md`.
+- Phase 1 initial GET-only named-pipe client, manual L1 CLI, and opt-in pseudonymous SQLite probe summaries implemented; Windows version, node count and a single delay validated; manual bounded repeat sampling validated on Windows (3 successful measurements); local per-node stats validated against one saved default-target run on Windows; multi-target persistence implemented but Windows validation pending; bounded multi-target measurement and storage, one-shot privacy-minimized connection overview, desktop preview, Windows build script and cooperative per-session active-probe guard implemented; new features and Windows build validation pending; Windows basic persistence verified; failure-mode, retention and locked installation verification pending. See `docs/PHASE1-PLAN.md`.
 
 ## Next
 

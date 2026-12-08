@@ -39,6 +39,9 @@ class MihomoClient:
     def version(self) -> dict[str, Any]:
         return self._get('/version')
 
+    def connections(self) -> dict[str, Any]:
+        return self._get('/connections')
+
     def proxies(self) -> dict[str, Any]:
         value = self._get('/proxies').get('proxies')
         if not isinstance(value, dict):

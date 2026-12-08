@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from routemind.adapter.client import ApiError, MihomoClient
 from routemind.adapter.inventory import classify, require_candidate
+from routemind.adapter.overview import format_overview, get_overview
 from routemind.adapter.pipe import PipeError
 from routemind.probe.compare import compare_nodes
 from routemind.probe.guard import ProbeGuardError, active_probe
@@ -20,6 +21,7 @@ def main() -> int:
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('version', help='读取内核版本')
     sub.add_parser('gui', help='打开手动只读桌面预览')
+    sub.add_parser('overview', help='读取一次连接数量和汇总，不存明文')
     nodes = sub.add_parser('nodes', help='列出节点名称和类型（仅在本机显示）')
     nodes.add_argument('--show-names', action='store_true', help='明确允许在终端显示节点名')
     inventory = sub.add_parser('inventory', help='保守分类代理条目，不发起测速')
@@ -61,6 +63,8 @@ def main() -> int:
         if args.command == 'version':
             value = client.version()
             print(f"版本: {value.get('version', '未知')}")
+        elif args.command == 'overview':
+            print(format_overview(get_overview(client)))
         elif args.command == 'nodes':
             proxies = client.proxies()
             print(f'条目数: {len(proxies)}')

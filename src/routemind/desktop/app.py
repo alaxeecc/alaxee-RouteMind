@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import Any
 
 from routemind.adapter.client import ApiError, MihomoClient
+from routemind.adapter.overview import format_overview, get_overview
 from routemind.adapter.pipe import PipeError
 from routemind.desktop import tasks
 from routemind.probe.guard import ProbeGuardError, active_probe
@@ -80,12 +81,14 @@ def launch() -> int:
     save_button.grid(row=1, column=0, columnspan=2, sticky='w', padx=(0, 8))
     cancel_button = ttk.Button(actions, text='取消测量', state='disabled')
     cancel_button.grid(row=1, column=2, sticky='w')
+    overview_button = ttk.Button(actions, text='连接概况')
+    overview_button.grid(row=1, column=3, sticky='w')
     ttk.Label(frame, textvariable=status, wraplength=690).grid(
         row=7, column=0, columnspan=2, sticky='w', pady=(12, 12))
     ttk.Separator(frame).grid(row=8, column=0, columnspan=2, sticky='ew')
     ttk.Label(frame, textvariable=result, wraplength=690, justify='left').grid(
         row=9, column=0, columnspan=2, sticky='nw', pady=(16, 0))
-    ttk.Label(frame, text='保存时清理超过 30 天的记录；伪名数据库仍需保密。',
+    ttk.Label(frame, text='连接概况会在内存中读取域名和进程等信息，仅展示汇总。保存时清理超过 30 天的记录。',
               wraplength=690).grid(row=10, column=0, columnspan=2, sticky='sw', pady=(24, 0))
     frame.rowconfigure(10, weight=1)
 
@@ -93,6 +96,7 @@ def launch() -> int:
         nonlocal busy
         busy = value
         load_button.configure(state='disabled' if value else 'normal')
+        overview_button.configure(state='disabled' if value else 'normal')
         sample_button.configure(state='normal' if not value and candidates else 'disabled')
         history_button.configure(state='normal' if not value and candidates else 'disabled')
         compare_button.configure(state='normal' if not value and len(candidates) >= 2 else 'disabled')
@@ -115,7 +119,7 @@ def launch() -> int:
         set_busy(True)
         status.set({'inventory': '读取节点中…', 'sample': '正在测量，请稍候…',
                     'compare': '正在对照，请稍候…', 'history': '读取本地历史中…',
-                    'save': '保存本地汇总中…'}[kind])
+                    'save': '保存本地汇总中…', 'overview': '读取一次连接概况中…'}[kind])
         if kind != 'save':
             result.set('操作进行中，完成后显示结果。')
 
@@ -138,6 +142,9 @@ def launch() -> int:
 
     def load() -> None:
         start('inventory', lambda: tasks.candidate_names(MihomoClient()))
+
+    def overview() -> None:
+        start('overview', lambda: get_overview(MihomoClient()))
 
     def sample() -> None:
         name = a_var.get()
@@ -206,6 +213,9 @@ def launch() -> int:
                 elif kind == 'compare':
                     result.set(f'对照目标：{data[0]}\n' + tasks.format_comparison(data[1]))
                     status.set('对照完成；结果仅保留在本窗口。')
+                elif kind == 'overview':
+                    result.set(format_overview(data))
+                    status.set('本次连接概况已读取；不保存原始连接信息。')
                 elif kind == 'history':
                     result.set(f'历史目标：{data[0]}\n' + tasks.format_summary(data[1]))
                     status.set('本地统计读取完成。')
@@ -236,6 +246,7 @@ def launch() -> int:
     select_b.bind('<<ComboboxSelected>>', selection_changed)
     target_selector.bind('<<ComboboxSelected>>', selection_changed)
     load_button.configure(command=load)
+    overview_button.configure(command=overview)
     sample_button.configure(command=sample)
     compare_button.configure(command=compare)
     history_button.configure(command=history)

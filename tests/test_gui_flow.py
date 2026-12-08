@@ -28,6 +28,8 @@ class FakeWidget:
             registry[kwargs['text']] = self
         if kind == 'Combobox':
             registry.setdefault('combos', []).append(self)
+        if kind == 'Label' and 'textvariable' in kwargs:
+            registry.setdefault('text_labels', []).append(self)
 
     def grid(self, **kwargs):
         pass
@@ -223,4 +225,27 @@ def test_gui_target_propagates_to_sample_save_and_history(monkeypatch):
         summary.assert_called_once_with('local-db', 'a', target='cloudflare-https')
 
     prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+def test_gui_overview_is_explicit_and_displays_only_aggregates(monkeypatch):
+    client = Mock()
+    client.connections.return_value = {
+        'connections': [{'metadata': {'host': 'private.invalid'}}], 'downloadTotal': 1024,
+    }
+    save = Mock()
+    monkeypatch.setattr(app, 'save_run', save)
+
+    def scenario(root, buttons):
+        client.connections.assert_not_called()
+        buttons['连接概况'].invoke()
+        root.tick()
+        client.connections.assert_called_once()
+        texts = [w.config['textvariable'].get() for w in buttons['text_labels']]
+        assert any('当前连接数：1' in text for text in texts)
+        assert all('private.invalid' not in text for text in texts)
+        save.assert_not_called()
+
+    prepare(monkeypatch, scenario)
+    monkeypatch.setattr(app, 'MihomoClient', lambda: client)
     assert app.launch() == 0
