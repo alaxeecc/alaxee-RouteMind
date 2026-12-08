@@ -32,3 +32,5 @@
 - Windows CI run [48180723134](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48180723134) at `347154b` passed after result wording changes; actual environment still needs validation.
 
 - CI run [48180961409](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48180961409) at `2601ac1` failed in the Windows Python 3.13 test step; the failure detail could not be retrieved in this environment, so its cause is unknown. The subsequent run [48182023234](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48182023234) at `5651a39` passed both versions, including high-scaling scroll checks. A later success does not explain the earlier failure; CI now emits bounded failed-test annotations for diagnosis if it recurs.
+
+- Run [48183097099](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48183097099) at `8519d27`: Windows 3.13 passed the normal suite plus four additional consecutive runs; 3.12 suite and packaged startup also passed. The original one-off failure still has no known cause. Further four-pass stress is opt-in to limit CI usage.
