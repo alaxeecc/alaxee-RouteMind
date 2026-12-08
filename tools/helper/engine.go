@@ -32,7 +32,8 @@ const (
 	GroupTop3  = "RM-第3名"
 )
 
-var TopGroups = []string{GroupTop1, GroupTop2, GroupTop3}
+// 覆写 v19 起下载池有 6 个位置；旧覆写只有前 3 个，没有的分组自动跳过。
+var TopGroups = []string{GroupTop1, GroupTop2, GroupTop3, "RM-第4名", "RM-第5名", "RM-第6名"}
 
 type Config struct {
 	DataDir      string
@@ -95,7 +96,7 @@ func DefaultConfig() Config {
 		YieldBytes:   16 << 10,
 		StartupDelay: 3 * time.Minute,
 		Tick:         time.Minute,
-		TopK:         5,
+		TopK:         6,
 		Explore:      2,
 
 		LatencyURL:        "https://www.gstatic.com/generate_204",
@@ -626,6 +627,24 @@ func (e *Engine) Steer(v *groupsView) error {
 			j++
 		}
 	}
+	// 下载池里明显慢的（不到第 1 名的 30%）不用，空位重复放前面的快节点：
+	// IDM 下到最后剩的那一段如果落在慢节点上，整个下载就拖在最后（第 15 版）。内核判定不可用的也换掉（有可用的快节点时）。
+	if want[0] != "" {
+		floor := 0.3 * e.Score(want[0])
+		var good []string
+		for _, n := range want {
+			if n != "" && e.Score(n) >= floor && v.alive[n] {
+				good = append(good, n)
+			}
+		}
+		k := 0
+		for i := 1; i < len(want) && len(good) > 0; i++ {
+			if want[i] == "" || e.Score(want[i]) < floor || !v.alive[want[i]] {
+				want[i] = good[k%len(good)]
+				k++
+			}
+		}
+	}
 	for i, g := range TopGroups {
 		target := want[i]
 		if target == "" {
@@ -837,6 +856,9 @@ func (e *Engine) Run(ctx context.Context) {
 		// 分组被重置（比如 Clash Party 重新加载了配置）时，补回上次的选择
 		if v, err := e.view(); err == nil {
 			for i, g := range TopGroups {
+				if _, ok := v.topAll[g]; !ok {
+					continue // 旧覆写没有这个位置
+				}
 				if i < len(e.st.Top) && e.st.Top[i] != "" && v.topNow[g] != e.st.Top[i] {
 					_ = e.Steer(v)
 					break

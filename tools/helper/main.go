@@ -38,7 +38,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "14"
+const Version = "15"
 
 func main() {
 	var (
@@ -182,7 +182,7 @@ func interactive(cfg Config, self string) {
 			return
 		}
 		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
-			"这一版：修复上一版 IDM 下载失败——助手不再关闭 IDM 的任何连接（有的下载链接只能用一次，被关后重连会失败），发现掉速的节点只是不再分给新连接。测速成绩和网页体检都保留。\n\n请确认覆写是 v18（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
+			"这一版：IDM 下载池从 3 个节点扩到 6 个（需要覆写 v19），明显慢的节点不放进去；status.txt 写出 IDM 合计下载速度。助手不会关闭 IDM 的任何连接。测速成绩和网页体检都保留。\n\n请换上覆写 v19（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
 		return
 	}
 	if instanceRunning() {
@@ -199,7 +199,7 @@ func interactive(cfg Config, self string) {
 	px, err := ctl.Proxies()
 	if err == nil {
 		if _, ok := px[GroupProbe]; !ok {
-			messageBox(title, "Clash Party 里还没有测速用的分组。\n\n请先把覆写换成新版（v18），确认执行日志里有「测速助手分组已就绪」，然后再双击一次这个程序。", false)
+			messageBox(title, "Clash Party 里还没有测速用的分组。\n\n请先把覆写换成新版（v19），确认执行日志里有「测速助手分组已就绪」，然后再双击一次这个程序。", false)
 			return
 		}
 	}

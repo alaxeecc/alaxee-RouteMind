@@ -124,12 +124,19 @@ type DLWatch struct {
 	lastAt  time.Time
 	stalls  map[string][]time.Time // 节点 → 最近「收到过数据后 15 秒没动静」的时间
 
-	Bans     map[string]*dlBan     `json:"bans"`
-	Events   []DLEvent             `json:"events"`
-	Use      map[string]*dlNodeUse `json:"use"` // 过去这段时间每个节点实际帮 IDM 下了多少
-	UseDay   time.Time             `json:"use_day"`
-	ViaSmart int64                 `json:"via_smart"` // 没走下载池（下载池暂时不可用、退回 Smart）的字节
-	Idle     int                   `json:"idle"`      // 帮 IDM 重连「卡住或空着」的连接的次数
+	Bans      map[string]*dlBan     `json:"bans"`
+	Events    []DLEvent             `json:"events"`
+	Use       map[string]*dlNodeUse `json:"use"` // 过去这段时间每个节点实际帮 IDM 下了多少
+	UseDay    time.Time             `json:"use_day"`
+	ViaSmart  int64                 `json:"via_smart"`  // 没走下载池（下载池暂时不可用、退回 Smart）的字节
+	Idle      int                   `json:"idle"`       // 帮 IDM 重连「卡住或空着」的连接的次数
+	BusyBytes int64                 `json:"busy_bytes"` // IDM 在下载的时候一共下了多少
+	BusySecs  float64               `json:"busy_secs"`  // IDM 在下载的秒数
+	PeakTotal float64               `json:"peak_total"` // IDM 合计最快（字节/秒，约 6 秒平均）
+	MaxConns  int                   `json:"max_conns"`  // IDM 同时最多几条连接
+	allCum    int64                 // IDM 累计字节（不存盘，只用来算合计速度）
+	lastCum   int64
+	recent    []dlSample
 }
 
 func NewDLWatch(cfg DLWatchConfig, dir string, logf func(string, ...any)) *DLWatch {
@@ -224,12 +231,14 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 	w.lastAt = now
 	if now.Sub(w.UseDay) > 24*time.Hour {
 		w.Use, w.UseDay, w.ViaSmart, w.Idle = map[string]*dlNodeUse{}, now, 0, 0
+		w.BusyBytes, w.BusySecs, w.PeakTotal, w.MaxConns = 0, 0, 0, 0
 	}
 
 	next := map[string]int64{}
 	for _, k := range w.keys {
 		k.active = k.active[:0]
 	}
+	nconn := 0
 	seenNode := map[string]bool{}
 	hostConns := map[string]int{}
 	for _, c := range conns {
@@ -261,6 +270,8 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 			w.Use[node] = u
 		}
 		u.Bytes += d
+		w.allCum += d
+		nconn++
 		if !hasChain(c, "RM-下载池") {
 			w.ViaSmart += d
 		}
@@ -270,6 +281,26 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 		}
 	}
 	w.prev = next
+	// IDM 合计速度、同时几条连接
+	if nconn > w.MaxConns {
+		w.MaxConns = nconn
+	}
+	if nconn > 0 && dt > 0 && dt < 10 {
+		w.BusySecs += dt
+		w.BusyBytes += w.allCum - w.lastCum
+	}
+	w.lastCum = w.allCum
+	w.recent = append(w.recent, dlSample{now, w.allCum})
+	for len(w.recent) > 0 && now.Sub(w.recent[0].at) > 6*time.Second {
+		w.recent = w.recent[1:]
+	}
+	if n := len(w.recent); n >= 2 {
+		if sec := w.recent[n-1].at.Sub(w.recent[0].at).Seconds(); sec >= 4 {
+			if r := float64(w.recent[n-1].cum-w.recent[0].cum) / sec; r > w.PeakTotal {
+				w.PeakTotal = r
+			}
+		}
+	}
 	for h, n := range hostConns {
 		hs := w.hosts[h]
 		if hs == nil {
@@ -520,6 +551,13 @@ func (w *DLWatch) Report() string {
 	for _, ev := range w.Events {
 		if now.Sub(ev.At) <= 24*time.Hour && !ev.Again {
 			n++
+		}
+	}
+	if w.BusySecs > 10 {
+		avg := float64(w.BusyBytes) / w.BusySecs
+		fmt.Fprintf(&b, "  IDM 合计：下载时平均 %s，最快 %s；同时最多 %d 条连接。\r\n", rateLabel(avg), rateLabel(w.PeakTotal), w.MaxConns)
+		if w.MaxConns > 0 && w.MaxConns <= 8 {
+			b.WriteString("  （IDM 同时只开了 8 条以内的连接。这些节点大多单条连接的速度有上限，把 IDM 的「默认最大连接数」调到 16 通常更快。）\r\n")
 		}
 	}
 	if w.Idle > 0 {

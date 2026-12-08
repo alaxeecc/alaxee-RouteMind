@@ -1,4 +1,4 @@
-// RouteMind 优化覆写 v18 —— v17 网页竞速 + 按本机两周实测给「电信优选」类节点降权（不是禁用）
+// RouteMind 优化覆写 v19 —— v18 + IDM 下载池从 3 个节点扩到 6 个、下载路径不再用内核健康检查自动切走
 //
 // 前提：
 //   - 关掉 Clash Party「内核设置 → 使用自动 Smart 规则覆写」，覆写页只开本项。
@@ -17,7 +17,11 @@
 //        别的节点都不行时照样会用，不会断网。名字里没有这几个字时这一条不起作用。
 //   2. 测速助手用的分组：
 //        RM-测速（隐藏）+ 测速入口 listener 127.0.0.1:47890：助手经过这里量每个节点的真实下载速度。
-//        测速第1名 / RM-第2名 / RM-第3名 → RM-下载池（轮流）→ 下载优选 = fallback [RM-下载池, SMART-NEXUS]：给 IDM。
+//        测速第1名 / RM-第2名 … RM-第6名 → RM-下载池（轮流）→ 下载优选 = select [RM-下载池, SMART-NEXUS]：给 IDM。
+//        v19：下载池 3 → 6 个节点（多数节点是 Cloudflare Workers，单个节点能撑住的持续速度有限，IDM 的多条连接分到更多节点上，合计更快）；
+//        下载优选由 fallback 改成 select、下载池不做健康检查：IDM 把网络跑满时，内核 5 秒的健康检查容易超时，
+//        以前会因此把 IDM 整个切到 Smart 选的节点上（Smart 按网页延迟挑，下载可能只有几百 KB/s），5 分钟后才切回。
+//        节点能不能用、快不快由测速助手判断（内核判定不可用的、下载时中途掉速的都不放进下载池）。
 //   2b. 两个按「预计等多久」挑节点的档（预计时间 = 新连接延迟 + 典型大小 ÷ 下载速度，助手计算并填位置）：
 //        均衡优选   = fallback [RM-均衡1..3, SMART-NEXUS]，典型大小 1 MB：延迟为主、兼顾速度（图片多的网站、大网页）。
 //        大流量优选 = fallback [RM-大流量1..3, SMART-NEXUS]，典型大小 16 MB：速度为主、兼顾延迟（视频、大文件）。
@@ -44,7 +48,8 @@
 //          v15 不再一个个网站手动加：测速助手自动发现大流量网站（规则集 rm-heavy）；
 //          v16 不再只看速度或只看延迟：按预计等多久选，新增「均衡」档（图片类网站）；
 //          v17 网页竞速：卡住不再干等，替补节点顶上；
-//          v18 按本机收集数据：同网站同时段明显偏慢的「电信优选」类节点降权（六折，不禁用）。
+//          v18 按本机收集数据：同网站同时段明显偏慢的「电信优选」类节点降权（六折，不禁用）；
+//          v19 IDM 下载池 6 个节点轮流、不再被内核健康检查切到 Smart。
 
 function main(config) {
   const log = (s) => console.log('[RM] ' + s)
@@ -101,7 +106,7 @@ function main(config) {
 
   // ---- 测速助手分组 ----
   const PROBE = 'RM-测速'
-  const TOP = ['测速第1名', 'RM-第2名', 'RM-第3名']
+  const TOP = ['测速第1名', 'RM-第2名', 'RM-第3名', 'RM-第4名', 'RM-第5名', 'RM-第6名']
   const POOL = 'RM-下载池'
   const DL = '下载优选'
   const TIERS = [
@@ -126,8 +131,8 @@ function main(config) {
   if (nexus && !helperReady) {
     add(Object.assign({ name: PROBE, type: 'select', hidden: true }, members([])))
     TOP.forEach((n, i) => add(Object.assign({ name: n, type: 'select', hidden: i > 0 }, members([nexus.name]))))
-    add({ name: POOL, type: 'load-balance', strategy: 'round-robin', proxies: TOP.slice(), hidden: true, lazy: true, interval: 300 })
-    add({ name: DL, type: 'fallback', proxies: [POOL, nexus.name], lazy: true, interval: 300 })
+    add({ name: POOL, type: 'load-balance', strategy: 'round-robin', proxies: TOP.slice(), hidden: true })
+    add({ name: DL, type: 'select', proxies: [POOL, nexus.name] })
 
     config.listeners = Array.isArray(config.listeners) ? config.listeners : []
     if (!config.listeners.some((l) => l && l.name === 'rm-probe')) {
@@ -243,6 +248,6 @@ function main(config) {
   }
   if (slowed) log('订阅源测速间隔改为 900 秒：' + slowed + ' 个')
 
-  log('完成（v18）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
+  log('完成（v19）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
   return config
 }

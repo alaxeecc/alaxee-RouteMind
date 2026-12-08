@@ -100,6 +100,7 @@ func TestChooseTargetsExplores(t *testing.T) {
 	for i, n := range []string{"n1", "n2", "n3", "n4", "n5", "n6"} {
 		e.st.Nodes[n] = &NodeStat{EWMA: float64(60 - i*10), Samples: 1, LastTested: now.Add(-time.Duration(i) * time.Minute)}
 	}
+	e.cfg.TopK = 5
 	got := e.chooseTargets(v, false)
 	want := []string{"n1", "n2", "n3", "n4", "n5", "n7", "n8"} // 前 5 + 2 个从没测过的
 	if len(got) != len(want) {
@@ -149,6 +150,19 @@ func TestSteerHysteresis(t *testing.T) {
 	_ = e.Steer(v)
 	if e.st.Top[0] != "a" || e.st.Top[1] != "b" || e.st.Top[2] != "c" {
 		t.Fatalf("kernel-dead node should not be in the download pool: %v", e.st.Top)
+	}
+	// 第 15 版：6 个位置；不到第 1 名 30% 的（d 不可用，后面没有了）→ 空位重复放快节点
+	for _, x := range e.st.Top[3:] {
+		if x != "a" && x != "b" && x != "c" {
+			t.Fatalf("slow/empty slots should reuse fast nodes: %v", e.st.Top)
+		}
+	}
+	set("c", 5) // 不到 a 的 30%
+	_ = e.Steer(v)
+	for _, x := range e.st.Top {
+		if x == "c" {
+			t.Fatalf("slow node should not be in the pool: %v", e.st.Top)
+		}
 	}
 }
 

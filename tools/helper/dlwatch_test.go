@@ -245,3 +245,20 @@ func TestDLWatchNeverReceivedIsNodeFault(t *testing.T) {
 	}
 	t.Fatal("a node that never delivers while others do should be paused")
 }
+
+func TestDLWatchTotals(t *testing.T) {
+	s := newDLSim(t)
+	for i := 0; i < 4; i++ {
+		s.open(string(rune('a'+i)), "t.example", "n"+string(rune('1'+i%2)))
+	}
+	for i := 0; i < 10; i++ {
+		s.step(map[string]float64{"a": 1e6, "b": 1e6, "c": 1e6, "d": 1e6})
+	}
+	r := s.w.Report()
+	if s.w.MaxConns != 4 || s.w.PeakTotal < 3.5e6 || s.w.PeakTotal > 4.5e6 {
+		t.Fatalf("max=%d peak=%.0f", s.w.MaxConns, s.w.PeakTotal)
+	}
+	if !strings.Contains(r, "IDM 合计") || !strings.Contains(r, "调到 16") {
+		t.Fatal(r)
+	}
+}
