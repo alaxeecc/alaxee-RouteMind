@@ -97,7 +97,7 @@ def get(path: str, timeout: float = 10.0) -> tuple[int, bytes]:
                         wait_ms = 0
                     if win32event.WaitForSingleObject(event, wait_ms) != win32event.WAIT_OBJECT_0:
                         try:
-                            win32file.CancelIoEx(handle, overlapped)
+                            win32file.CancelIo(handle)  # same thread issued the overlapped operation
                         finally:
                             win32event.WaitForSingleObject(event, win32event.INFINITE)
                         raise PipeError("请求超时。")

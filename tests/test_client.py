@@ -68,3 +68,12 @@ def test_migration_does_not_create_tables():
     conn.execute('PRAGMA user_version=1')
     with pytest.raises(RuntimeError):
         migrate(conn)
+
+
+def test_pipe_name_pattern():
+    from routemind.adapter.pipe import PIPE_PATTERN
+
+    assert PIPE_PATTERN.fullmatch(r'MihomoParty\mihomo-user-Console-1234')
+    assert PIPE_PATTERN.fullmatch(r'MihomoParty\mihomo-admin-user-name-345')
+    assert not PIPE_PATTERN.fullmatch(r'MihomoParty\mihomo-other-Console-1234')
+    assert not PIPE_PATTERN.fullmatch(r'MihomoParty\mihomo-user-Console-notpid')
