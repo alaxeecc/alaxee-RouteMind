@@ -19,3 +19,16 @@ def test_conservative_classification():
 def test_unknown_types_and_malformed_are_not_candidates():
     result = classify({'x': {'type': None}, 'y': {'type': 'Vless', 'all': []}})
     assert [e.category for e in result] == ['other', 'group']
+
+
+def test_require_candidate_rejects_groups_and_unknowns():
+    import pytest
+
+    from routemind.adapter.inventory import require_candidate
+
+    data = {'node': {'type': 'Vless'}, 'group': {'type': 'Selector', 'all': ['node']},
+            'entry': {'type': 'Http'}}
+    require_candidate(data, 'node')
+    for name in ('group', 'entry', 'missing', ''):
+        with pytest.raises(ValueError):
+            require_candidate(data, name)

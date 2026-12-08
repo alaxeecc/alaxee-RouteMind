@@ -4,7 +4,7 @@ import sys
 from datetime import UTC, datetime
 
 from routemind.adapter.client import ApiError, MihomoClient
-from routemind.adapter.inventory import classify
+from routemind.adapter.inventory import classify, require_candidate
 from routemind.adapter.pipe import PipeError
 from routemind.probe.compare import compare_nodes
 from routemind.probe.guard import ProbeGuardError, active_probe
@@ -122,11 +122,13 @@ def main() -> int:
         elif args.command == 'delay':
             print(f'测试目标: {TARGET}（会产生少量代理流量）')
             with active_probe():
+                require_candidate(client.proxies(), args.name)
                 delay_ms = client.delay(args.name, TARGET, args.timeout)
             print(f'延迟: {delay_ms} ms')
         else:
             print(f'测试目标: {TARGET}（会产生少量代理流量）', flush=True)
             with active_probe():
+                require_candidate(client.proxies(), args.name)
                 result = repeat_delay(client, args.name, TARGET, count=args.count,
                                       interval=args.interval, timeout_ms=args.timeout)
             print(f'完成: {len(result.delays_ms) + result.failures} 次，成功: '

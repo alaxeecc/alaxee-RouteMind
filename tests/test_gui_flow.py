@@ -1,0 +1,193 @@
+"""Exercise Tk orchestration with fake widgets; not a Windows visual/integration test."""
+import sys
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from routemind.desktop import app
+from routemind.probe.repeat import RepeatResult
+
+
+class FakeVar:
+    def __init__(self, value=''):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+class FakeWidget:
+    def __init__(self, registry, kind, *args, **kwargs):
+        self.kind = kind
+        self.config = dict(kwargs)
+        self.bindings = {}
+        if kind == 'Button':
+            registry[kwargs['text']] = self
+        if kind == 'Combobox':
+            registry.setdefault('combos', []).append(self)
+
+    def grid(self, **kwargs):
+        pass
+
+    def columnconfigure(self, *args, **kwargs):
+        pass
+
+    def rowconfigure(self, *args, **kwargs):
+        pass
+
+    def configure(self, **kwargs):
+        self.config.update(kwargs)
+
+    def bind(self, event, callback):
+        self.bindings[event] = callback
+
+    def invoke(self):
+        assert self.config.get('state') != 'disabled'
+        self.config['command']()
+
+
+class FakeRoot:
+    def __init__(self, scenario):
+        self.scheduled = []
+        self.scenario = scenario
+
+    def title(self, *args):
+        pass
+
+    def geometry(self, *args):
+        pass
+
+    def minsize(self, *args):
+        pass
+
+    def columnconfigure(self, *args, **kwargs):
+        pass
+
+    def rowconfigure(self, *args, **kwargs):
+        pass
+
+    def after(self, _delay, callback):
+        self.scheduled.append(callback)
+
+    def tick(self):
+        self.scheduled.pop(0)()
+
+    def mainloop(self):
+        self.scenario(self)
+
+
+class ImmediateThread:
+    def __init__(self, target, daemon):
+        self.target = target
+        assert daemon
+
+    def start(self):
+        self.target()
+
+
+def prepare(monkeypatch, scenario):
+    registry = {}
+    root = FakeRoot(lambda r: scenario(r, registry))
+    ttk = SimpleNamespace(**{kind: (lambda *a, _kind=kind, **kw: FakeWidget(registry, _kind, *a, **kw))
+                             for kind in ('Frame', 'Label', 'Combobox', 'Button', 'Separator')})
+    tk = SimpleNamespace(Tk=lambda: root, StringVar=FakeVar, ttk=ttk)
+    monkeypatch.setitem(sys.modules, 'tkinter', tk)
+    monkeypatch.setattr(app.threading, 'Thread', ImmediateThread)
+    monkeypatch.setattr(app, 'active_probe', nullcontext)
+    monkeypatch.setattr(app, 'MihomoClient', Mock())
+    return registry
+
+
+def test_gui_sample_requires_separate_save_and_clears_on_selection(monkeypatch):
+    saved = Mock()
+    measured = Mock(return_value=RepeatResult((10, 20, 30), 0))
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
+    monkeypatch.setattr(app.tasks, 'sample', measured)
+    monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
+    monkeypatch.setattr(app, 'save_run', saved)
+
+    def scenario(root, buttons):
+        measured.assert_not_called()
+        saved.assert_not_called()
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        saved.assert_not_called()
+        buttons['保存本次 A 的结果'].invoke()
+        root.tick()
+        saved.assert_called_once_with('local-db', 'a', RepeatResult((10, 20, 30), 0))
+        assert buttons['保存本次 A 的结果'].config['state'] == 'disabled'
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        buttons['combos'][0].bindings['<<ComboboxSelected>>'](None)
+        assert buttons['保存本次 A 的结果'].config['state'] == 'disabled'
+        assert saved.call_count == 1
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+def test_gui_cancel_discards_queued_result_without_saving(monkeypatch):
+    saved = Mock()
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop: RepeatResult((1, 2, 3), 0))
+    monkeypatch.setattr(app, 'save_run', saved)
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        buttons['取消测量'].invoke()
+        root.tick()
+        assert buttons['保存本次 A 的结果'].config['state'] == 'disabled'
+        saved.assert_not_called()
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+def test_gui_failed_save_preserves_result_for_retry(monkeypatch):
+    from routemind.store.local import StoreError
+
+    saved = Mock(side_effect=[StoreError('保存失败'), None])
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop: RepeatResult((1, 2, 3), 0))
+    monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
+    monkeypatch.setattr(app, 'save_run', saved)
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        buttons['保存本次 A 的结果'].invoke()
+        root.tick()
+        assert buttons['保存本次 A 的结果'].config['state'] == 'normal'
+        buttons['保存本次 A 的结果'].invoke()
+        root.tick()
+        assert saved.call_count == 2
+        assert buttons['保存本次 A 的结果'].config['state'] == 'disabled'
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+def test_gui_selection_of_target_clears_stale_results(monkeypatch):
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop: RepeatResult((1, 2, 3), 0))
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        assert buttons['保存本次 A 的结果'].config['state'] == 'normal'
+        buttons['combos'][2].bindings['<<ComboboxSelected>>'](None)
+        assert buttons['保存本次 A 的结果'].config['state'] == 'disabled'
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0

@@ -83,3 +83,19 @@ def test_release_error_is_sanitized_and_handle_closed(monkeypatch):
         pass
     assert 'private details' not in str(exc.value)
     handle.Close.assert_called_once()
+
+
+@pytest.mark.parametrize('action', ['delay', 'sample'])
+def test_cli_refuses_to_probe_groups_or_local_entries(monkeypatch, action):
+    import sys
+    from contextlib import nullcontext
+
+    from routemind import cli
+
+    client = Mock()
+    client.proxies.return_value = {'hidden-group': {'type': 'Selector', 'all': []}}
+    monkeypatch.setattr(sys, 'argv', ['routemind', action, 'hidden-group'])
+    monkeypatch.setattr(cli, 'MihomoClient', lambda: client)
+    monkeypatch.setattr(cli, 'active_probe', nullcontext)
+    assert cli.main() == 1
+    client.delay.assert_not_called()

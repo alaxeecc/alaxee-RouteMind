@@ -34,3 +34,10 @@ def classify(proxies: dict[str, Any]) -> list[Entry]:
             category = 'other'
         entries.append(Entry(name, type_name or '未知', category))
     return entries
+
+
+def require_candidate(proxies: dict[str, Any], name: str) -> None:
+    """Fail closed for unknown types, built-ins, groups, and local helper entries."""
+    if not name or not any(entry.name == name and entry.category == 'candidate'
+                           for entry in classify(proxies)):
+        raise ValueError('节点不存在或类型未列入候选；不会对组或未识别入口测速。')
