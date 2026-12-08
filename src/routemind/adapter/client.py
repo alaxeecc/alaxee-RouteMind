@@ -13,6 +13,12 @@ class ApiError(Exception):
     pass
 
 
+class HTTPStatusError(ApiError):
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"控制器返回 HTTP {status}。")
+
+
 class MihomoClient:
     def __init__(self, transport: Transport = pipe.get):
         self._transport = transport
@@ -20,7 +26,7 @@ class MihomoClient:
     def _get(self, path: str, timeout: float = 10.0) -> dict[str, Any]:
         status, body = self._transport(path, timeout)
         if status != 200:
-            raise ApiError(f"控制器返回 HTTP {status}。")
+            raise HTTPStatusError(status)
         try:
             value = json.loads(body)
         except (ValueError, UnicodeDecodeError) as exc:
