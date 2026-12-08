@@ -219,3 +219,40 @@ def test_saving_custom_timeout_is_rejected_before_database_creation(tmp_path):
     with pytest.raises(StoreError, match='5000'):
         save_run(path, 'private', result)
     assert not path.exists()
+
+
+def test_clear_history_deletes_all_runs_but_preserves_pseudonym_key(tmp_path):
+    from routemind.probe.targets import TARGETS
+    from routemind.store.local import clear_history, recent_runs, summarize_node
+
+    path = tmp_path / 'data.db'
+    save_run(path, 'one', RepeatResult((3,), 0), now=100)
+    save_run(path, 'two', RepeatResult((4,), 0, TARGETS['cloudflare-https']), now=101)
+    with sqlite3.connect(path) as conn:
+        key = conn.execute('SELECT value FROM metadata WHERE key = ?', ('node_id_key',)).fetchone()[0]
+        original_id = conn.execute('SELECT node_id FROM probe_runs WHERE observed_at=100').fetchone()[0]
+    assert clear_history(path) == 2
+    assert recent_runs(path) == []
+    assert summarize_node(path, 'one', now=102).attempts == 0
+    with sqlite3.connect(path) as conn:
+        assert conn.execute('SELECT value FROM metadata WHERE key = ?', ('node_id_key',)).fetchone()[0] == key
+    save_run(path, 'one', RepeatResult((5,), 0), now=103)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute('SELECT node_id FROM probe_runs').fetchone()[0] == original_id
+
+
+def test_clear_history_never_creates_or_deletes_foreign_database(tmp_path):
+    from routemind.store.local import clear_history
+
+    missing = tmp_path / 'missing.sqlite3'
+    with pytest.raises(StoreError):
+        clear_history(missing)
+    assert not missing.exists()
+    foreign = tmp_path / 'foreign.sqlite3'
+    with sqlite3.connect(foreign) as conn:
+        conn.execute('CREATE TABLE things (value TEXT)')
+        conn.execute("INSERT INTO things VALUES ('safe')")
+    with pytest.raises(StoreError):
+        clear_history(foreign)
+    with sqlite3.connect(foreign) as conn:
+        assert conn.execute('SELECT value FROM things').fetchone() == ('safe',)

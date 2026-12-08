@@ -11,7 +11,7 @@ from routemind.desktop import tasks
 from routemind.probe.activity import ActivityError
 from routemind.probe.guard import ProbeGuardError, active_probe
 from routemind.probe.repeat import RepeatResult
-from routemind.store.local import StoreError, default_path, save_run, summarize_node
+from routemind.store.local import StoreError, clear_history, default_path, save_run, summarize_node
 
 
 class GuiError(Exception):
@@ -21,7 +21,7 @@ class GuiError(Exception):
 def launch() -> int:
     try:
         import tkinter as tk
-        from tkinter import ttk
+        from tkinter import messagebox, ttk
         root = tk.Tk()
     except (ImportError, RuntimeError) as exc:
         raise GuiError('无法启动桌面界面，请确认 Python 安装了 Tk 支持。') from exc
@@ -84,6 +84,8 @@ def launch() -> int:
     cancel_button.grid(row=1, column=2, sticky='w')
     overview_button = ttk.Button(actions, text='连接概况')
     overview_button.grid(row=1, column=3, sticky='w')
+    clear_button = ttk.Button(actions, text='清空本地历史')
+    clear_button.grid(row=2, column=0, columnspan=2, sticky='w', pady=(8, 0))
     ttk.Label(frame, textvariable=status, wraplength=690).grid(
         row=7, column=0, columnspan=2, sticky='w', pady=(12, 12))
     ttk.Separator(frame).grid(row=8, column=0, columnspan=2, sticky='ew')
@@ -98,6 +100,7 @@ def launch() -> int:
         busy = value
         load_button.configure(state='disabled' if value else 'normal')
         overview_button.configure(state='disabled' if value else 'normal')
+        clear_button.configure(state='disabled' if value else 'normal')
         sample_button.configure(state='normal' if not value and candidates else 'disabled')
         history_button.configure(state='normal' if not value and candidates else 'disabled')
         compare_button.configure(state='normal' if not value and len(candidates) >= 2 else 'disabled')
@@ -120,7 +123,8 @@ def launch() -> int:
         set_busy(True)
         status.set({'inventory': '读取节点中…', 'sample': '正在测量，请稍候…',
                     'compare': '正在对照，请稍候…', 'history': '读取本地历史中…',
-                    'save': '保存本地汇总中…', 'overview': '读取一次连接概况中…'}[kind])
+                    'save': '保存本地汇总中…', 'overview': '读取一次连接概况中…',
+                    'clear': '清空本地历史中…'}[kind])
         if kind != 'save':
             result.set('操作进行中，完成后显示结果。')
 
@@ -186,6 +190,15 @@ def launch() -> int:
         name, sample_result = pending
         start('save', lambda: save_run(default_path(), name, sample_result))
 
+    def clear() -> None:
+        confirmed = messagebox.askyesno(
+            '确认清空本地历史',
+            '将删除所有节点和目标的本地测量记录，无法在程序内撤销。\n'
+            '伪名密钥会保留；磁盘残留和备份可能仍存在。其他程序仍可能再次保存。\n'
+            '当前未保存的结果也将清除。确定继续吗？', parent=root)
+        if confirmed:
+            start('clear', lambda: clear_history(default_path()))
+
     def cancel() -> None:
         if busy and active_kind in ('sample', 'compare'):
             stop.set()
@@ -220,6 +233,9 @@ def launch() -> int:
                 elif kind == 'history':
                     result.set(f'历史目标：{data[0]}\n' + tasks.format_summary(data[1]))
                     status.set('本地统计读取完成。')
+                elif kind == 'clear':
+                    status.set(f'已删除 {data} 条本地测量记录。')
+                    result.set('历史已清空；磁盘残留或备份可能仍存在。')
                 elif kind == 'save':
                     pending = None
                     status.set('已保存本次汇总到本机。')
@@ -248,6 +264,7 @@ def launch() -> int:
     target_selector.bind('<<ComboboxSelected>>', selection_changed)
     load_button.configure(command=load)
     overview_button.configure(command=overview)
+    clear_button.configure(command=clear)
     sample_button.configure(command=sample)
     compare_button.configure(command=compare)
     history_button.configure(command=history)

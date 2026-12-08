@@ -60,3 +60,26 @@ def test_stats_filters_requested_target(monkeypatch, capsys):
     assert cli.main() == 0
     assert seen == ['gstatic-https']
     assert 'gstatic-https' in capsys.readouterr().out
+
+
+def test_clear_history_requires_explicit_confirmation(monkeypatch, capsys):
+    from unittest.mock import Mock
+
+    clear = Mock()
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'clear-history'])
+    monkeypatch.setattr(cli, 'clear_history', clear)
+    assert cli.main() == 1
+    clear.assert_not_called()
+    assert '--confirm' in capsys.readouterr().err
+
+
+def test_clear_history_confirmed_uses_local_database(monkeypatch, capsys):
+    from unittest.mock import Mock
+
+    clear = Mock(return_value=2)
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'clear-history', '--confirm'])
+    monkeypatch.setattr(cli, 'default_path', lambda: 'local-db')
+    monkeypatch.setattr(cli, 'clear_history', clear)
+    assert cli.main() == 0
+    clear.assert_called_once_with('local-db')
+    assert '2 条' in capsys.readouterr().out

@@ -95,7 +95,8 @@ def prepare(monkeypatch, scenario):
     root = FakeRoot(lambda r: scenario(r, registry))
     ttk = SimpleNamespace(**{kind: (lambda *a, _kind=kind, **kw: FakeWidget(registry, _kind, *a, **kw))
                              for kind in ('Frame', 'Label', 'Combobox', 'Button', 'Separator')})
-    tk = SimpleNamespace(Tk=lambda: root, StringVar=FakeVar, ttk=ttk)
+    tk = SimpleNamespace(Tk=lambda: root, StringVar=FakeVar, ttk=ttk,
+                         messagebox=SimpleNamespace(askyesno=lambda *a, **kw: registry.get('confirm', False)))
     monkeypatch.setitem(sys.modules, 'tkinter', tk)
     monkeypatch.setattr(app.threading, 'Thread', ImmediateThread)
     monkeypatch.setattr(app, 'active_probe', nullcontext)
@@ -248,4 +249,24 @@ def test_gui_overview_is_explicit_and_displays_only_aggregates(monkeypatch):
 
     prepare(monkeypatch, scenario)
     monkeypatch.setattr(app, 'MihomoClient', lambda: client)
+    assert app.launch() == 0
+
+
+def test_gui_clear_history_requires_confirmation(monkeypatch):
+    clear = Mock(return_value=2)
+    monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
+    monkeypatch.setattr(app, 'clear_history', clear)
+
+    def scenario(root, buttons):
+        buttons['清空本地历史'].invoke()
+        clear.assert_not_called()
+        buttons['confirm'] = True
+        buttons['清空本地历史'].invoke()
+        root.tick()
+        clear.assert_called_once_with('local-db')
+        texts = [w.config['textvariable'].get() for w in buttons['text_labels']]
+        assert any('2 条' in text for text in texts)
+        assert any('备份可能仍存在' in text for text in texts)
+
+    prepare(monkeypatch, scenario)
     assert app.launch() == 0

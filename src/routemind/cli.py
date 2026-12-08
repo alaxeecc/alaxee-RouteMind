@@ -12,7 +12,14 @@ from routemind.probe.compare import compare_nodes
 from routemind.probe.guard import ProbeGuardError, active_probe
 from routemind.probe.repeat import repeat_delay
 from routemind.probe.targets import DEFAULT_TARGET, TARGET_IDS, TARGETS
-from routemind.store.local import StoreError, default_path, recent_runs, save_run, summarize_node
+from routemind.store.local import (
+    StoreError,
+    clear_history,
+    default_path,
+    recent_runs,
+    save_run,
+    summarize_node,
+)
 
 TARGET = TARGETS[DEFAULT_TARGET]
 
@@ -40,6 +47,8 @@ def main() -> int:
     compare_parser.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET,
                                 help='固定测试目标，默认 gstatic-http')
     sub.add_parser('history', help='读取本机最近的去标识化样本汇总')
+    clear = sub.add_parser('clear-history', help='删除本地测量记录（不保证物理擦除）')
+    clear.add_argument('--confirm', action='store_true', help='确认清空所有本地测量记录')
     stats = sub.add_parser('stats', help='查看一个节点近期已保存的汇总')
     stats.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
     stats.add_argument('--days', type=int, default=7, help='统计过去 1–30 天，默认 7 天')
@@ -84,6 +93,11 @@ def main() -> int:
                 for entry in sorted(entries, key=lambda e: e.name):
                     if entry.category == 'candidate':
                         print(f'{entry.name}\t{entry.proxy_type}')
+        elif args.command == 'clear-history':
+            if not args.confirm:
+                raise ValueError('请确认要清空所有本地测量记录，再使用 --confirm。')
+            count = clear_history(default_path())
+            print(f'已删除 {count} 条本地测量记录；磁盘残留或备份可能仍存在。')
         elif args.command == 'history':
             rows = recent_runs(default_path())
             if not rows:

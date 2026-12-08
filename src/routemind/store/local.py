@@ -189,3 +189,33 @@ def summarize_node(path: Path, name: str, days: int = 7, *,
                                tuple(RunSummary(*r) for r in recent_rows))
     except (OSError, sqlite3.Error, UnicodeError, ValueError) as exc:
         raise StoreError('读取本地统计失败，未输出数据库或节点详情。') from exc
+
+
+def clear_history(path: Path) -> int:
+    """Logically delete all saved runs, preserving metadata and the pseudonym key.
+
+    Does not create or migrate a database, securely erase old pages, delete backups,
+    or prevent another process from writing future data.
+    """
+    from routemind.store.migrations import APPLICATION_ID, SCHEMA_VERSION
+
+    if not path.is_file():
+        raise StoreError('尚无本地样本数据库。')
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=rw', uri=True,
+                                     timeout=5)) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                app_id = conn.execute('PRAGMA application_id').fetchone()[0]
+                version = conn.execute('PRAGMA user_version').fetchone()[0]
+                if app_id != APPLICATION_ID or version != SCHEMA_VERSION:
+                    raise StoreError('数据库不属于 RouteMind 或版本不受支持。')
+                cursor = conn.execute('DELETE FROM probe_runs')
+                count = cursor.rowcount
+                conn.commit()
+                return count
+            except BaseException:
+                conn.rollback()
+                raise
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise StoreError('清空本地历史失败，未输出数据库详情。') from exc
