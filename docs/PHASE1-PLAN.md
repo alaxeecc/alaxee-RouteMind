@@ -87,3 +87,5 @@ uv run routemind stats --target gstatic-https -- '节点名称'
 
 #### Windows 自动化验证
 仓库配置了 Windows CI：Python 3.12/3.13 运行测试、静态检查；3.12 额外尝试 PyInstaller 文件夹构建但不运行或上传 EXE。新增仅在 Windows 运行的真实跨进程命名互斥测试和自建临时命名管道通信测试，不连接 Clash Party，不访问网络，不主动测速。CI 是否运行、构建是否成功以实际运行记录为准；即使成功，也不能替代用户 Windows 11、Clash Party/Mihomo Smart 的界面和集成实测。
+
+Windows CI 另有自建管道的无响应超时测试（在可限时终止的子进程内运行），以及不连接内核的 Tk 启动/关闭测试。3.12 构建后尝试打开打包窗口、检查标题并正常关闭；这仍不是界面视觉验收或真实 Clash Party 联调，结果以具体 CI 运行记录为准。

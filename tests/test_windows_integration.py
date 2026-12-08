@@ -104,3 +104,81 @@ def test_named_pipe_real_round_trip(monkeypatch):
     assert not thread.is_alive()
     assert not errors
     assert received == [b'GET /version HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n']
+
+
+def test_named_pipe_stall_times_out_and_cancels():
+    import pywintypes
+    import win32file
+    import win32pipe
+
+    path = rf'\\.\pipe\RouteMind-stall-{uuid.uuid4().hex}'
+    ready, release = threading.Event(), threading.Event()
+    errors = []
+
+    def server():
+        handle = None
+        try:
+            handle = win32pipe.CreateNamedPipe(
+                path, win32pipe.PIPE_ACCESS_DUPLEX,
+                win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_READMODE_BYTE | win32pipe.PIPE_WAIT,
+                1, 65536, 65536, 0, None,
+            )
+            ready.set()
+            try:
+                win32pipe.ConnectNamedPipe(handle, None)
+            except pywintypes.error as exc:
+                if exc.winerror != 535:
+                    raise
+            win32file.ReadFile(handle, 4096)
+            release.wait(15)  # No response until the client has timed out.
+        except Exception as exc:  # noqa: BLE001 - surface test server failures
+            errors.append(exc)
+            ready.set()
+        finally:
+            if handle is not None:
+                handle.Close()
+
+    thread = threading.Thread(target=server, daemon=True)
+    thread.start()
+    assert ready.wait(15) and not errors
+    env = dict(os.environ)
+    src = str(Path(__file__).resolve().parents[1] / 'src')
+    env['PYTHONPATH'] = src + os.pathsep + env.get('PYTHONPATH', '')
+    script = (
+        'import sys, time\n'
+        'from routemind.adapter import pipe\n'
+        'pipe.discover_pipe = lambda: sys.argv[1]\n'
+        'start = time.monotonic()\n'
+        'try:\n'
+        ' pipe.get("/version", timeout=0.5)\n'
+        'except pipe.PipeError:\n'
+        ' assert time.monotonic() - start < 5\n'
+        'else:\n'
+        ' raise AssertionError("stalled request did not fail")\n'
+    )
+    try:
+        # An isolated child ensures a broken cancellation cannot hang the test runner.
+        child = subprocess.run([sys.executable, '-c', script, path], env=env,
+                               capture_output=True, text=True, timeout=10, check=False)
+        assert child.returncode == 0, child.stderr
+    finally:
+        release.set()
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert not errors
+
+
+def test_native_tk_window_starts_and_closes_without_core(monkeypatch):
+    import tkinter
+
+    from routemind.desktop import app
+
+    real_tk = tkinter.Tk
+    root = real_tk()
+    root.withdraw()  # Smoke-test widget construction and event loop, not visual layout.
+    root.after(250, root.destroy)
+    monkeypatch.setattr(tkinter, 'Tk', lambda: root)
+    core = []
+    monkeypatch.setattr(app, 'MihomoClient', lambda: core.append('unexpected connection'))
+    assert app.launch() == 0
+    assert core == []
