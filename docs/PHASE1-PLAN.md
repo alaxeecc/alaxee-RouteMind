@@ -9,7 +9,7 @@
 
 ## 边界和待办
 
-- Windows 真实内核上已验证 CLI `version`（Clash Party 2.0.5，Smart alpha-smart-6a80483）；节点列表、延迟、超时取消及其他故障场景尚需实机验证。
+- Windows 真实内核上 CLI `version`、`nodes` 已成功（Clash Party 2.0.5，Smart alpha-smart-6a80483，37 个条目），Windows pytest 8 项通过；CLI 延迟、超时取消及其他故障场景尚需实机验证。
 - 多实例支持、断线重试、TCP 控制器鉴权、安全身份验证与权限模型待设计；不因动态管道不可用自动降级到未验证的 TCP。
 - 不切换任何代理组，不复用现有 `RM-测速`；不读写 Clash Party 配置。专用测试通道、流量路径与 Smart 覆写持久性留待后续验证。
 - 连接隐私模型、采集、存储、定时任务、排名与 UI 均尚未实现。

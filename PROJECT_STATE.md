@@ -2,7 +2,7 @@
 
 - Project: ALAXEE RouteMind
 - Updated: 2026-12-08
-- Stage: Phase 1 initial implementation (Windows version command validated; remaining integration tests pending)
+- Stage: Phase 1 initial implementation (Windows version and node count validated; remaining integration tests pending)
 - Current goal: Complete the read-only Phase 0 environment diagnosis, then start Phase 1 (read-only adapter + L1 probes).
 - Current baseline target: Windows 11 + Clash Party 2.0.5 + Mihomo-compatible core.
 - Implementation stack: Python 3.12+ (`uv`), Windows local app; API transport under evaluation (ADR-002).
@@ -21,7 +21,7 @@
 
 - Phase 0: Windows named pipe GET /version and /proxies succeeded; one Vless delay probe succeeded. TCP controller setting did not persist; transport decision needs reassessment.
 
-- Phase 1 initial GET-only named-pipe client, manual L1 CLI, and SQLite migration skeleton implemented; Windows version command validated; remaining Windows integration tests and repository uv lock pending. See `docs/PHASE1-PLAN.md`.
+- Phase 1 initial GET-only named-pipe client, manual L1 CLI, and SQLite migration skeleton implemented; Windows version and node count validated; Windows delay and failure-mode tests and repository uv lock pending. See `docs/PHASE1-PLAN.md`.
 
 ## Next
 
