@@ -6,6 +6,7 @@ from routemind.adapter.client import MihomoClient
 from routemind.adapter.inventory import classify
 from routemind.probe.activity import ActivityGate
 from routemind.probe.compare import Comparison, compare_nodes
+from routemind.probe.matrix import TargetMatrix, check_targets
 from routemind.probe.repeat import RepeatResult, repeat_delay
 from routemind.probe.targets import DEFAULT_TARGET, TARGETS
 from routemind.store.local import NodeSummary
@@ -65,6 +66,35 @@ def sample(client: MihomoClient, name: str, stop: threading.Event,
         raise Cancelled()
     return result
 
+
+
+def matrix(client: MihomoClient, name: str, stop: threading.Event) -> TargetMatrix:
+    if stop.is_set():
+        raise Cancelled()
+    gate = ActivityGate(client, wait=lambda seconds: _wait(stop, seconds))
+    def before_each() -> None:
+        gate.check()
+        if stop.is_set():
+            raise Cancelled()
+    result = check_targets(client, name, wait=lambda seconds: _wait(stop, seconds),
+                           before_each=before_each)
+    if stop.is_set():
+        raise Cancelled()
+    return result
+
+
+def format_matrix(matrix_result: TargetMatrix) -> str:
+    labels = {'gstatic-http': 'Google HTTP', 'gstatic-https': 'Google HTTPS',
+              'cloudflare-https': 'Cloudflare HTTPS'}
+    lines = []
+    for item in matrix_result.results:
+        result = item.result
+        attempted = len(result.delays_ms) + result.failures
+        median = f'{result.median_ms:g} 毫秒' if result.median_ms is not None else '无成功样本'
+        lines.append(f"{labels.get(item.target_key, '未知目标')}：成功 {len(result.delays_ms)}/{attempted}，"
+                     f'HTTP 408/504 {result.failures} 次，中位数 {median}')
+    lines.append('目标不同不可混成统一分数；不能代表下载速度或长期表现。')
+    return '\n'.join(lines)
 
 def format_sample(result: RepeatResult) -> str:
     attempted = len(result.delays_ms) + result.failures

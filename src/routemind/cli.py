@@ -11,6 +11,7 @@ from routemind.diagnostics.selftest import check_environment, format_report
 from routemind.probe.activity import ActivityError, ActivityGate
 from routemind.probe.compare import compare_nodes
 from routemind.probe.guard import ProbeGuardError, active_probe
+from routemind.probe.matrix import ROUNDS, check_targets
 from routemind.probe.repeat import repeat_delay
 from routemind.probe.targets import DEFAULT_TARGET, TARGET_IDS, TARGETS
 from routemind.store.local import (
@@ -48,6 +49,8 @@ def main() -> int:
     compare_parser.add_argument('--timeout', type=int, default=5000, help='单次超时毫秒，默认 5000')
     compare_parser.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET,
                                 help='固定测试目标，默认 gstatic-http')
+    matrix = sub.add_parser('check-targets', help='手动检查同一节点对三个固定目标的延迟')
+    matrix.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
     sub.add_parser('history', help='读取本机最近的去标识化样本汇总')
     clear = sub.add_parser('clear-history', help='删除本地测量记录（不保证物理擦除）')
     clear.add_argument('--confirm', action='store_true', help='确认清空所有本地测量记录')
@@ -128,6 +131,18 @@ def main() -> int:
                 print(f'{label}: 成功 {len(result.delays_ms)}/{args.rounds}，'
                       f'HTTP 408/504 {result.failures} 次，中位数 {median_text}')
             print('只反映本次同目标的延迟；样本少、目标单一，不代表速度或长期排名。')
+        elif args.command == 'check-targets':
+            print('将顺序访问三个固定目标各两次，约半分钟以上；每次测前读取连接信息，不切换、不保存。',
+                  flush=True)
+            with active_probe():
+                matrix_result = check_targets(client, args.name, before_each=ActivityGate(client).check)
+            for item in matrix_result.results:
+                sample_result = item.result
+                median_text = (f'{sample_result.median_ms:g} ms'
+                               if sample_result.median_ms is not None else '无成功样本')
+                print(f'{item.target_key}: 成功 {len(sample_result.delays_ms)}/{ROUNDS}，'
+                      f'HTTP 408/504 {sample_result.failures} 次，中位数 {median_text}')
+            print('不同目标不可混为统一分数；结果不能代表下载速度或长期表现。')
         elif args.command == 'stats':
             summary = summarize_node(default_path(), args.name, args.days, target=args.target)
             print(f'测试目标: {args.target}；方法版本: 1')

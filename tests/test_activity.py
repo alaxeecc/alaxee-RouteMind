@@ -77,7 +77,7 @@ def test_compare_aborts_without_partial_results_when_busy():
     assert client.delay.call_count == 1
 
 
-@pytest.mark.parametrize('action', ['delay', 'sample', 'compare'])
+@pytest.mark.parametrize('action', ['delay', 'sample', 'compare', 'check-targets'])
 def test_cli_traffic_gate_blocks_active_probe(monkeypatch, capsys, action):
     import sys
     from contextlib import nullcontext

@@ -30,8 +30,8 @@ def launch() -> int:
         raise GuiError('无法打开桌面界面，请确认图形桌面可用。') from exc
 
     root.title('RouteMind · 手动测量预览')
-    root.geometry('760x660')
-    root.minsize(660, 610)
+    root.geometry('760x700')
+    root.minsize(660, 640)
     root.columnconfigure(0, weight=1)
     root.rowconfigure(0, weight=1)
     frame = ttk.Frame(root, padding=24)
@@ -89,6 +89,8 @@ def launch() -> int:
     clear_button.grid(row=2, column=0, columnspan=2, sticky='w', pady=(8, 0))
     check_button = ttk.Button(actions, text='检查环境')
     check_button.grid(row=2, column=2, columnspan=2, sticky='w', pady=(8, 0))
+    matrix_button = ttk.Button(actions, text='多目标检查 A', state='disabled')
+    matrix_button.grid(row=3, column=0, columnspan=2, sticky='w', pady=(8, 0))
     ttk.Label(frame, textvariable=status, wraplength=690).grid(
         row=7, column=0, columnspan=2, sticky='w', pady=(12, 12))
     ttk.Separator(frame).grid(row=8, column=0, columnspan=2, sticky='ew')
@@ -108,8 +110,9 @@ def launch() -> int:
         sample_button.configure(state='normal' if not value and candidates else 'disabled')
         history_button.configure(state='normal' if not value and candidates else 'disabled')
         compare_button.configure(state='normal' if not value and len(candidates) >= 2 else 'disabled')
+        matrix_button.configure(state='normal' if not value and candidates else 'disabled')
         save_button.configure(state='normal' if not value and pending else 'disabled')
-        cancel_button.configure(state='normal' if value and active_kind in ('sample', 'compare')
+        cancel_button.configure(state='normal' if value and active_kind in ('sample', 'compare', 'matrix')
                                 else 'disabled')
         state = 'readonly' if not value and candidates else 'disabled'
         select_a.configure(state=state)
@@ -128,18 +131,19 @@ def launch() -> int:
         status.set({'inventory': '读取节点中…', 'sample': '正在测量，请稍候…',
                     'compare': '正在对照，请稍候…', 'history': '读取本地历史中…',
                     'save': '保存本地汇总中…', 'overview': '读取一次连接概况中…',
-                    'clear': '清空本地历史中…', 'check': '正在只读检查环境…'}[kind])
+                    'clear': '清空本地历史中…', 'check': '正在只读检查环境…',
+                    'matrix': '正在逐一检查三个目标，约半分钟以上…'}[kind])
         if kind != 'save':
             result.set('操作进行中，完成后显示结果。')
 
         def worker() -> None:
             try:
-                if kind in ('sample', 'compare'):
+                if kind in ('sample', 'compare', 'matrix'):
                     with active_probe():
                         data = operation()
                 else:
                     data = operation()
-                events.put(('cancelled', None) if stop.is_set() and kind in ('sample', 'compare')
+                events.put(('cancelled', None) if stop.is_set() and kind in ('sample', 'compare', 'matrix')
                            else (kind, data))
             except tasks.Cancelled:
                 events.put(('cancelled', None))
@@ -180,6 +184,20 @@ def launch() -> int:
             return
         start('compare', lambda: (label, tasks.compare(MihomoClient(), a, b, stop, target_map[label])))
 
+    def matrix() -> None:
+        name = a_var.get()
+        if name not in candidates:
+            status.set('请选择候选节点 A。')
+            return
+        confirmed = messagebox.askyesno(
+            '确认多目标检查',
+            '将通过节点 A 访问 Google HTTP、Google HTTPS 和 Cloudflare HTTPS，'
+            '每个地址各两次，约半分钟以上，会产生少量代理流量。\n'
+            '测速前会在内存读取连接信息以判断流量是否忙碌。\n'
+            '本次不切换代理组，也不保存结果。继续吗？', parent=root)
+        if confirmed:
+            start('matrix', lambda: tasks.matrix(MihomoClient(), name, stop))
+
     def history() -> None:
         name = a_var.get()
         if name not in candidates:
@@ -207,7 +225,7 @@ def launch() -> int:
             start('clear', lambda: clear_history(default_path()))
 
     def cancel() -> None:
-        if busy and active_kind in ('sample', 'compare'):
+        if busy and active_kind in ('sample', 'compare', 'matrix'):
             stop.set()
             cancel_button.configure(state='disabled')
             status.set('已请求取消：正在等待当前请求结束，不会再开始下一次。')
@@ -217,7 +235,7 @@ def launch() -> int:
         try:
             while True:
                 kind, data = events.get_nowait()
-                if stop.is_set() and active_kind in ('sample', 'compare'):
+                if stop.is_set() and active_kind in ('sample', 'compare', 'matrix'):
                     kind = 'cancelled'
                 if kind == 'inventory':
                     candidates = data
@@ -240,6 +258,9 @@ def launch() -> int:
                 elif kind == 'overview':
                     result.set(format_overview(data))
                     status.set('本次连接概况已读取；不保存原始连接信息。')
+                elif kind == 'matrix':
+                    result.set(tasks.format_matrix(data))
+                    status.set('多目标检查完成；结果仅保留在本窗口。')
                 elif kind == 'history':
                     result.set(f'历史目标：{data[0]}\n' + tasks.format_summary(data[1]))
                     status.set('本地统计读取完成。')
@@ -278,6 +299,7 @@ def launch() -> int:
     clear_button.configure(command=clear)
     sample_button.configure(command=sample)
     compare_button.configure(command=compare)
+    matrix_button.configure(command=matrix)
     history_button.configure(command=history)
     save_button.configure(command=save)
     cancel_button.configure(command=cancel)

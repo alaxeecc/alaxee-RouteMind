@@ -287,3 +287,28 @@ def test_gui_check_runs_only_when_requested_and_does_not_expose_names(monkeypatc
     prepare(monkeypatch, scenario)
     monkeypatch.setattr(app, 'check_environment', checker)
     assert app.launch() == 0
+
+
+def test_matrix_requires_confirmation_and_never_saves(monkeypatch):
+    from routemind.probe.matrix import TargetMatrix
+
+    matrix = Mock(return_value=TargetMatrix(()))
+    saved = Mock()
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
+    monkeypatch.setattr(app.tasks, 'matrix', matrix)
+    monkeypatch.setattr(app, 'save_run', saved)
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['多目标检查 A'].invoke()
+        matrix.assert_not_called()
+        buttons['confirm'] = True
+        buttons['多目标检查 A'].invoke()
+        root.tick()
+        matrix.assert_called_once()
+        saved.assert_not_called()
+        assert buttons['保存本次 A 的结果'].config['state'] == 'disabled'
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
