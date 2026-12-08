@@ -107,3 +107,13 @@ def test_discovery_returns_only_matching_pipe(monkeypatch):
     fake_os = SimpleNamespace(name='nt', scandir=lambda path: [SimpleNamespace(name=n) for n in names])
     monkeypatch.setattr(pipe, 'os', fake_os)
     assert pipe.discover_pipe() == r'\\.\pipe\MihomoParty\mihomo-user-a-12'
+
+
+def test_synchronous_operations_cannot_bypass_deadline(monkeypatch):
+    handle, events, _, _ = setup_windows(monkeypatch)
+    # Initial deadline, pipe wait, before write, after write: deadline reached.
+    clock = iter([0.0, 0.0, 0.0, 11.0])
+    monkeypatch.setattr(pipe.time, 'monotonic', lambda: next(clock))
+    with pytest.raises(pipe.PipeError, match='超时'):
+        pipe.get('/version', timeout=10)
+    assert handle.closed and all(event.closed for event in events)

@@ -82,6 +82,7 @@ def get(path: str, timeout: float = 10.0) -> tuple[int, bytes]:
         )
 
         def perform(operation: str, payload: object) -> bytes:
+            remaining_ms()  # Also enforce deadline when I/O completes synchronously.
             event = win32event.CreateEvent(None, True, False, None)
             overlapped = pywintypes.OVERLAPPED()
             overlapped.hEvent = event
@@ -106,6 +107,7 @@ def get(path: str, timeout: float = 10.0) -> tuple[int, bytes]:
                     size = win32file.GetOverlappedResult(handle, overlapped, True)
                 else:
                     raise PipeError("管道读写失败。")
+                remaining_ms()
                 if operation == "write" and size != len(payload):  # type: ignore[arg-type]
                     raise PipeError("请求写入不完整。")
                 return bytes(buffer[:size]) if operation == "read" else b""
