@@ -118,7 +118,7 @@ func TestChooseTargetsExplores(t *testing.T) {
 func TestSteerHysteresis(t *testing.T) {
 	now := time.Now()
 	e := testEngine(t, now)
-	v := &groupsView{nodes: []string{"a", "b", "c", "d"}, alive: map[string]bool{}, fallback: "SMART", topAll: map[string]map[string]bool{}, topNow: map[string]string{}}
+	v := &groupsView{nodes: []string{"a", "b", "c", "d"}, alive: map[string]bool{"a": true, "b": true, "c": true, "d": true}, fallback: "SMART", topAll: map[string]map[string]bool{}, topNow: map[string]string{}}
 	set := func(n string, m float64) { e.st.Nodes[n] = &NodeStat{EWMA: m, Samples: 1, LastTested: now} }
 	set("a", 30)
 	set("b", 20)
@@ -143,6 +143,12 @@ func TestSteerHysteresis(t *testing.T) {
 	_ = e.Steer(v)
 	if e.st.Top[0] != "a" {
 		t.Fatalf("dead incumbent must be replaced: %v", e.st.Top)
+	}
+	e.st.Nodes["d"].Fails = 0
+	v.alive["d"] = false // 内核判定不可用：只用来补空位（第 13 版）
+	_ = e.Steer(v)
+	if e.st.Top[0] != "a" || e.st.Top[1] != "b" || e.st.Top[2] != "c" {
+		t.Fatalf("kernel-dead node should not be in the download pool: %v", e.st.Top)
 	}
 }
 

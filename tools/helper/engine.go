@@ -592,15 +592,20 @@ func (e *Engine) Steer(v *groupsView) error {
 	}
 	rank := e.Ranking(v.nodes)
 	dlRank := make([]string, 0, len(rank)) // 下载池：去掉下载中途掉速、暂停中的节点
+	for _, n := range rank {               // 内核判定可用的排前面，不可用的只用来补空位（第 13 版）
+		if !e.isDLBanned(n) && v.alive[n] {
+			dlRank = append(dlRank, n)
+		}
+	}
 	for _, n := range rank {
-		if !e.isDLBanned(n) {
+		if !e.isDLBanned(n) && !v.alive[n] {
 			dlRank = append(dlRank, n)
 		}
 	}
 	want := make([]string, len(TopGroups))
 	// 第 1 名防抖：现任还在前列，且挑战者快不到 20%，就不换
 	cur := ""
-	if len(e.st.Top) > 0 && e.st.Top[0] != v.fallback && !e.isDLBanned(e.st.Top[0]) {
+	if len(e.st.Top) > 0 && e.st.Top[0] != v.fallback && !e.isDLBanned(e.st.Top[0]) && v.alive[e.st.Top[0]] {
 		cur = e.st.Top[0]
 	}
 	if len(dlRank) > 0 {

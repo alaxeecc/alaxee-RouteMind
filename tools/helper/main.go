@@ -38,7 +38,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "12"
+const Version = "13"
 
 func main() {
 	var (
@@ -182,7 +182,7 @@ func interactive(cfg Config, self string) {
 			return
 		}
 		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
-			"这一版：盯着 IDM 的真实下载，发现某个节点下载到一半掉速（一开始快、后面几十 KB），就把它暂时移出下载池、换上下一个，并让 IDM 重连接着下。测速成绩和网页体检都保留。\n\n请确认覆写是 v18（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
+			"这一版：下载监护更稳——连接只是暂时没数据（可能是 IDM 下完一段后空着）时只帮它重连、不再暂停节点；同一次掉速不重复加重；下载池优先用内核判定可用的节点。测速成绩和网页体检都保留。\n\n请确认覆写是 v18（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
 		return
 	}
 	if instanceRunning() {

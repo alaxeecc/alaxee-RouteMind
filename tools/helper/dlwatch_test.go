@@ -183,3 +183,75 @@ func TestSteerSkipsDLBanned(t *testing.T) {
 		t.Fatal("medium tier (web pages) is unaffected")
 	}
 }
+
+// 第 13 版：收到过数据后 15 秒没动静 → 只重连，不暂停节点；30 分钟里第 3 次才暂停。
+func TestDLWatchZeroAfterDataOnlyReconnects(t *testing.T) {
+	s := newDLSim(t)
+	s.open("h1", "z.example", "hk")
+	s.open("j1", "z.example", "jp")
+	killed := 0
+	for round := 0; round < 3; round++ {
+		var bans map[string]time.Time
+		for i := 0; i < 40; i++ {
+			r := 3e6
+			if i >= 4 {
+				r = 0 // hk 的连接下完一段后空着（或卡住）
+			}
+			b, k := s.step(map[string]float64{"h1": r, "j1": 5e6})
+			if len(b) > 0 {
+				bans = b
+			}
+			if len(k) > 0 {
+				killed++
+				for _, id := range k {
+					delete(s.conns, id)
+				}
+				break
+			}
+		}
+		if round < 2 && len(bans) > 0 {
+			t.Fatalf("round %d: idle/stalled connection must not pause the node: %v", round, bans)
+		}
+		if round == 2 && bans["hk"].IsZero() {
+			t.Fatal("third stall within 30 min should pause the node")
+		}
+		s.open("h1", "z.example", "hk") // IDM 重连
+		s.w.keys = map[string]*dlKey{}
+		s.w.hosts["z.example"].rescues = nil
+	}
+	if killed < 2 {
+		t.Fatalf("should reconnect, killed=%d", killed)
+	}
+}
+
+func TestDLWatchNoEscalationWhileBanned(t *testing.T) {
+	s := newDLSim(t)
+	s.open("a", "q.example", "fast")
+	s.open("b", "q.example", "slow")
+	s.top["slow"] = true
+	var first time.Time
+	for i := 0; i < 90; i++ {
+		b, _ := s.step(map[string]float64{"a": 4e6, "b": 100e3})
+		if u := b["slow"]; !u.IsZero() {
+			if !first.IsZero() {
+				t.Fatalf("banned again while already paused (%v then %v)", first, u)
+			}
+			first = u
+		}
+	}
+	if first.IsZero() || s.w.Bans["slow"].Strikes != 1 {
+		t.Fatalf("strikes = %+v", s.w.Bans["slow"])
+	}
+}
+
+func TestDLWatchNeverReceivedIsNodeFault(t *testing.T) {
+	s := newDLSim(t)
+	s.open("a", "cf.example", "ok")
+	s.open("b", "cf.example", "cfbad") // 连不上这个网站：一个字节都没收到
+	for i := 0; i < 20; i++ {
+		if b, _ := s.step(map[string]float64{"a": 4e6}); !b["cfbad"].IsZero() {
+			return
+		}
+	}
+	t.Fatal("a node that never delivers while others do should be paused")
+}

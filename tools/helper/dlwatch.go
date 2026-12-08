@@ -29,6 +29,8 @@ import (
 
 const GroupDL = "下载优选"
 
+const zeroRate = 1 << 10 // 低于 1 KB/s 当作「一个字节都没有」
+
 type DLWatchConfig struct {
 	Window      time.Duration // 量「现在的速度」的窗口
 	MinAge      time.Duration // 这个节点上的下载至少进行了这么久才判断
@@ -86,6 +88,7 @@ type DLEvent struct {
 	Sib    float64   `json:"sib,omitempty"`
 	Killed int       `json:"killed,omitempty"`
 	Hours  float64   `json:"hours,omitempty"`
+	Again  bool      `json:"again,omitempty"` // 节点已经在暂停期
 }
 
 type dlBan struct {
@@ -118,15 +121,18 @@ type DLWatch struct {
 	hosts   map[string]*dlHost
 	pending []dlPending
 	lastAt  time.Time
+	stalls  map[string][]time.Time // 节点 → 最近「收到过数据后 15 秒没动静」的时间
 
-	Bans   map[string]*dlBan     `json:"bans"`
-	Events []DLEvent             `json:"events"`
-	Use    map[string]*dlNodeUse `json:"use"` // 过去这段时间每个节点实际帮 IDM 下了多少
-	UseDay time.Time             `json:"use_day"`
+	Bans     map[string]*dlBan     `json:"bans"`
+	Events   []DLEvent             `json:"events"`
+	Use      map[string]*dlNodeUse `json:"use"` // 过去这段时间每个节点实际帮 IDM 下了多少
+	UseDay   time.Time             `json:"use_day"`
+	ViaSmart int64                 `json:"via_smart"` // 没走下载池（下载池暂时不可用、退回 Smart）的字节
+	Idle     int                   `json:"idle"`      // 帮 IDM 重连「卡住或空着」的连接的次数
 }
 
 func NewDLWatch(cfg DLWatchConfig, dir string, logf func(string, ...any)) *DLWatch {
-	w := &DLWatch{cfg: cfg, dir: dir, now: time.Now, logf: logf, prev: map[string]int64{}, keys: map[string]*dlKey{}, hosts: map[string]*dlHost{}}
+	w := &DLWatch{cfg: cfg, dir: dir, now: time.Now, logf: logf, prev: map[string]int64{}, keys: map[string]*dlKey{}, hosts: map[string]*dlHost{}, stalls: map[string][]time.Time{}}
 	if dir != "" {
 		if b, err := os.ReadFile(w.path()); err == nil {
 			_ = json.Unmarshal(b, w)
@@ -164,9 +170,11 @@ func (w *DLWatch) ActiveBans() map[string]time.Time {
 	return out
 }
 
-func isDLConn(c ConnInfo) bool {
+func isDLConn(c ConnInfo) bool { return hasChain(c, GroupDL) }
+
+func hasChain(c ConnInfo, g string) bool {
 	for _, ch := range c.Chains {
-		if ch == GroupDL {
+		if ch == g {
 			return true
 		}
 	}
@@ -214,7 +222,7 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 	}
 	w.lastAt = now
 	if now.Sub(w.UseDay) > 24*time.Hour {
-		w.Use, w.UseDay = map[string]*dlNodeUse{}, now
+		w.Use, w.UseDay, w.ViaSmart, w.Idle = map[string]*dlNodeUse{}, now, 0, 0
 	}
 
 	next := map[string]int64{}
@@ -252,6 +260,9 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 			w.Use[node] = u
 		}
 		u.Bytes += d
+		if !hasChain(c, "RM-下载池") {
+			w.ViaSmart += d
+		}
 		if !seenNode[node] && dt > 0 && dt < 10 {
 			u.Secs += dt
 			seenNode[node] = true
@@ -338,6 +349,22 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 		default:
 			continue
 		}
+		// 收到过数据、最近 15 秒一个字节都没有：可能卡住，也可能是 IDM 下完自己那一段后连接空着（第 13 版）。
+		// 分不清，所以只做没有代价的事——关掉让 IDM 重连；同一个节点 30 分钟里这样 3 次才算它的问题。
+		if r < zeroRate && k.cum > 0 {
+			w.stalls[k.node] = append(pruneTimes(w.stalls[k.node], now.Add(-30*time.Minute)), now)
+			if len(w.stalls[k.node]) < 3 {
+				k.acted = now
+				if hs.maxConns >= 2 && len(hs.rescues) < w.cfg.MaxRescue {
+					hs.rescues = append(hs.rescues, now)
+					w.pending = append(w.pending, dlPending{ids: append([]string(nil), k.active...), node: k.node, at: now})
+					w.Idle++
+					w.logf("下载监护：%s 有 %d 条连接 15 秒没收到数据（卡住或空着）→ 关掉让 IDM 重连，节点照常用", k.node, len(k.active))
+				}
+				continue
+			}
+			kind = "stall"
+		}
 		k.acted = now
 		ev := DLEvent{At: now, Kind: kind, Node: k.node, Peak: k.peak, Now: r, Sib: sib}
 		otherNodeFault := false
@@ -347,10 +374,13 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 			}
 		}
 		hs.faults = append(hs.faults, dlFault{now, k.node})
-		if otherNodeFault && kind == "alone" {
+		b := w.Bans[k.node]
+		switch {
+		case otherNodeFault && kind == "alone":
 			ev.Kind = "server" // 两个节点都「单独掉速」：多半是网站自己限速
-		} else {
-			b := w.Bans[k.node]
+		case b != nil && now.Before(b.Until):
+			ev.Again = true // 已经在暂停期（同一次掉速的余波）：不加重
+		default:
 			if b == nil {
 				b = &dlBan{}
 				w.Bans[k.node] = b
@@ -434,7 +464,11 @@ func (ev DLEvent) text() string {
 		return fmt.Sprintf("%s 同一个下载的所有节点一起变慢（%s → %s）：是网站或你自己网络的限制，换节点没用，没动", t, rateLabel(ev.Peak), rateLabel(ev.Now))
 	}
 	s := fmt.Sprintf("%s %s：", t, ev.Node)
-	if ev.Kind == "node" {
+	if ev.Kind == "stall" {
+		s += "30 分钟里第 3 次连接卡住、收不到数据"
+	} else if ev.Kind == "node" && ev.Now < zeroRate {
+		s += fmt.Sprintf("一直收不到数据，同一个下载走别的节点的还有 %s", rateLabel(ev.Sib))
+	} else if ev.Kind == "node" {
 		s += fmt.Sprintf("只有 %s，同一个下载走别的节点的还有 %s", rateLabel(ev.Now), rateLabel(ev.Sib))
 	} else {
 		s += fmt.Sprintf("从 %s 掉到 %s", rateLabel(ev.Peak), rateLabel(ev.Now))
@@ -443,6 +477,8 @@ func (ev DLEvent) text() string {
 		s += "；同一个网站换过的节点也掉速，多半是网站自己限速，不怪节点"
 	} else if ev.Hours > 0 {
 		s += fmt.Sprintf(" → %.0f 小时内不进下载池", ev.Hours)
+	} else if ev.Again {
+		s += "（已经在暂停期，不加长）"
 	}
 	if ev.Killed > 0 {
 		s += fmt.Sprintf("，关掉 %d 条慢连接让 IDM 重连（接着下，不从头来）", ev.Killed)
@@ -473,7 +509,11 @@ func (w *DLWatch) Report() string {
 		b.WriteString("  还没看到 IDM 下载。\r\n")
 	} else {
 		sort.Slice(us, func(i, j int) bool { return us[i].u.Bytes > us[j].u.Bytes })
-		fmt.Fprintf(&b, "  共下载 %.0f MB；各节点（平均速度 = 下载量 ÷ 它在下载的时间）：\r\n", float64(total)/(1<<20))
+		fmt.Fprintf(&b, "  共下载 %.0f MB", float64(total)/(1<<20))
+		if w.ViaSmart > 1<<20 {
+			fmt.Fprintf(&b, "（其中 %.0f MB 没走下载池：下载池暂时不可用，退回了 Smart）", float64(w.ViaSmart)/(1<<20))
+		}
+		b.WriteString("；各节点（平均速度 = 下载量 ÷ 它在下载的时间）：\r\n")
 		for i, x := range us {
 			if i >= 6 {
 				break
@@ -487,9 +527,12 @@ func (w *DLWatch) Report() string {
 	}
 	n := 0
 	for _, ev := range w.Events {
-		if now.Sub(ev.At) <= 24*time.Hour {
+		if now.Sub(ev.At) <= 24*time.Hour && !ev.Again {
 			n++
 		}
+	}
+	if w.Idle > 0 {
+		fmt.Fprintf(&b, "  帮 IDM 重连「15 秒没收到数据」的连接 %d 次（可能卡住，也可能是下完一段后空着；不算节点的错）。\r\n", w.Idle)
 	}
 	if n == 0 {
 		b.WriteString("  没发现下载中途掉速。\r\n")
@@ -497,7 +540,7 @@ func (w *DLWatch) Report() string {
 		fmt.Fprintf(&b, "  发现掉速 %d 次（最近的在前）：\r\n", n)
 		shown := 0
 		for i := len(w.Events) - 1; i >= 0 && shown < 8; i-- {
-			if now.Sub(w.Events[i].At) <= 24*time.Hour {
+			if now.Sub(w.Events[i].At) <= 24*time.Hour && !w.Events[i].Again {
 				b.WriteString("    - " + w.Events[i].text() + "\r\n")
 				shown++
 			}
