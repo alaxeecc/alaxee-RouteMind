@@ -100,3 +100,57 @@ def test_schema_migration_is_atomic_on_error():
         conn.set_authorizer(None)
         assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
         assert conn.execute('PRAGMA user_version').fetchone()[0] == 0
+
+
+def test_summary_separates_node_target_version_and_time(tmp_path):
+    from routemind.store.local import summarize_node
+
+    path = tmp_path / 'data.db'
+    now = 20_000_000
+    save_run(path, 'A', RepeatResult((10, 30), 1), now=now - 60)
+    save_run(path, 'A', RepeatResult((), 2), now=now)
+    save_run(path, 'B', RepeatResult((999,), 0), now=now)
+    save_run(path, 'A', RepeatResult((99,), 0), now=now + 100)
+    with sqlite3.connect(path) as conn:
+        node_id = conn.execute('SELECT node_id FROM probe_runs WHERE observed_at=?', (now,)).fetchone()[0]
+        conn.execute('''INSERT INTO probe_runs(observed_at,node_id,target_id,method_version,
+                        attempted,successes,timeout_responses,median_ms)
+                        VALUES (?, ?, 'other', 1, 1, 1, 0, 500)''', (now, node_id))
+        conn.execute('''INSERT INTO probe_runs(observed_at,node_id,target_id,method_version,
+                        attempted,successes,timeout_responses,median_ms)
+                        VALUES (?, ?, 'gstatic-204-http-v1', 2, 1, 1, 0, 500)''', (now, node_id))
+    result = summarize_node(path, 'A', now=now)
+    assert (result.runs, result.attempts, result.successes, result.timeout_responses) == (2, 5, 2, 3)
+    assert result.latest_at == now and result.latest_median_ms is None
+    assert summarize_node(path, 'unknown', now=now).attempts == 0
+    assert summarize_node(path, 'A', now=now + 8 * 86400).attempts == 0
+
+
+def test_summary_missing_db_and_input_validation(tmp_path):
+    from routemind.store.local import summarize_node
+
+    path = tmp_path / 'missing.db'
+    with pytest.raises(StoreError):
+        summarize_node(path, 'node')
+    with pytest.raises(StoreError):
+        summarize_node(path, 'node', days=31)
+    assert not path.exists()
+
+
+def test_wal_switch_retries_busy_but_not_other_errors(monkeypatch):
+    from unittest.mock import Mock
+
+    from routemind.store.local import _enable_wal
+
+    busy = sqlite3.OperationalError('busy')
+    busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    conn = Mock()
+    conn.execute.side_effect = [busy, Mock(fetchone=lambda: ('wal',))]
+    monkeypatch.setattr('routemind.store.local.time.sleep', lambda _: None)
+    _enable_wal(conn)
+    assert conn.execute.call_count == 2
+    other = sqlite3.OperationalError('other')
+    other.sqlite_errorcode = sqlite3.SQLITE_ERROR
+    conn.execute.side_effect = other
+    with pytest.raises(sqlite3.OperationalError):
+        _enable_wal(conn)

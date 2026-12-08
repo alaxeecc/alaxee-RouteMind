@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from routemind.adapter.client import ApiError, MihomoClient
 from routemind.adapter.pipe import PipeError
 from routemind.probe.repeat import repeat_delay
-from routemind.store.local import StoreError, default_path, recent_runs, save_run
+from routemind.store.local import StoreError, default_path, recent_runs, save_run, summarize_node
 
 TARGET = 'http://www.gstatic.com/generate_204'
 
@@ -21,6 +21,9 @@ def main() -> int:
     delay.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
     delay.add_argument('--timeout', type=int, default=5000, help='超时毫秒，100–30000，默认 5000')
     sub.add_parser('history', help='读取本机最近的去标识化样本汇总')
+    stats = sub.add_parser('stats', help='查看一个节点近期已保存的汇总')
+    stats.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
+    stats.add_argument('--days', type=int, default=7, help='统计过去 1–30 天，默认 7 天')
     sample = sub.add_parser('sample', help='手动对单个节点进行有限次数的顺序测量')
     sample.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
     sample.add_argument('--count', type=int, default=3, help='次数，1–10，默认 3')
@@ -47,8 +50,24 @@ def main() -> int:
             for observed, node_id, attempted, successes, timeouts, median_ms in rows:
                 when = datetime.fromtimestamp(observed, UTC).isoformat(timespec='seconds')
                 median_text = f'{median_ms:g} ms' if median_ms is not None else '无'
-                print(f'{when}  节点ID {node_id}  {successes}/{attempted} 成功  '
+                print(f'{when}  节点ID前缀 {node_id[:12]}  {successes}/{attempted} 成功  '
                       f'HTTP 408/504: {timeouts}  中位数: {median_text}')
+        elif args.command == 'stats':
+            summary = summarize_node(default_path(), args.name, args.days)
+            print('测试目标: gstatic generate_204；方法版本: 1')
+            print(f'过去 {summary.days} 天：{summary.runs} 组已保存测量，{summary.attempts} 次尝试')
+            if summary.attempts:
+                print(f'成功: {summary.successes}/{summary.attempts} '
+                      f'({summary.successes / summary.attempts * 100:.1f}%，仅限已保存的完成测量)；'
+                      f'HTTP 408/504: {summary.timeout_responses} 次')
+                median_text = (f'{summary.latest_median_ms:g} ms'
+                               if summary.latest_median_ms is not None else '无成功样本')
+                when = (datetime.fromtimestamp(summary.latest_at, UTC).isoformat(timespec='seconds')
+                        if summary.latest_at is not None else '未知')
+                print(f'最近一组完成时间: {when}；该组中位数: {median_text}')
+                print('提示：仅统计已保存的完成测量；结果不能代表长期表现或节点排名。')
+            else:
+                print('没有符合条件的已保存测量。')
         elif args.command == 'delay':
             print(f'测试目标: {TARGET}（会产生少量代理流量）')
             print(f'延迟: {client.delay(args.name, TARGET, args.timeout)} ms')

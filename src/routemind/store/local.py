@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 
 from routemind.probe.repeat import RepeatResult
@@ -24,6 +25,25 @@ def default_path() -> Path:
     if os.name != 'nt' or not os.environ.get('LOCALAPPDATA'):
         raise StoreError('无法确定 Windows 本地应用数据目录。')
     return Path(os.environ['LOCALAPPDATA']) / 'RouteMind' / 'observations.sqlite3'
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    # Switching journal mode may immediately return SQLITE_BUSY even with busy_timeout.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            mode = conn.execute('PRAGMA journal_mode=WAL').fetchone()[0]
+            if str(mode).lower() != 'wal':
+                raise StoreError('无法启用 SQLite WAL 模式。')
+            return
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, 'sqlite_errorcode', None)
+            if code is None or (code & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(0.05, remaining))
 
 
 def save_run(path: Path, name: str, result: RepeatResult, *, now: int | None = None) -> None:
@@ -48,9 +68,7 @@ def save_run(path: Path, name: str, result: RepeatResult, *, now: int | None = N
         with closing(sqlite3.connect(path, timeout=5)) as conn:
             # Verify identity before changing journal mode on a pre-existing database.
             migrate(conn)
-            mode = conn.execute('PRAGMA journal_mode=WAL').fetchone()[0]
-            if str(mode).lower() != 'wal':
-                raise StoreError('无法启用 SQLite WAL 模式。')
+            _enable_wal(conn)
             with conn:
                 conn.execute('INSERT OR IGNORE INTO metadata(key, value) VALUES (?, ?)',
                              ('node_id_key', secrets.token_bytes(32)))
@@ -92,3 +110,54 @@ def recent_runs(path: Path, limit: int = 20) -> list[tuple[int, str, int, int, i
             return list(rows)
     except (OSError, sqlite3.Error, ValueError) as exc:
         raise StoreError('读取本地样本失败，未输出数据库详情。') from exc
+
+
+@dataclass(frozen=True)
+class NodeSummary:
+    days: int
+    runs: int
+    attempts: int
+    successes: int
+    timeout_responses: int
+    latest_at: int | None
+    latest_median_ms: float | None
+
+
+def summarize_node(path: Path, name: str, days: int = 7, *, now: int | None = None) -> NodeSummary:
+    """Summarize matching runs, never combining targets or measurement versions."""
+    from routemind.store.migrations import APPLICATION_ID, SCHEMA_VERSION
+
+    if not name or isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 30:
+        raise StoreError('节点名不能为空，统计天数须在 1–30 之间。')
+    timestamp = int(time.time()) if now is None else now
+    if not isinstance(timestamp, int) or isinstance(timestamp, bool) or timestamp < 0:
+        raise StoreError('时间戳无效。')
+    if not path.is_file():
+        raise StoreError('尚无本地样本数据库。')
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True,
+                                     timeout=5)) as conn:
+            conn.execute('BEGIN')  # consistent snapshot across metadata and aggregate reads
+            if (conn.execute('PRAGMA application_id').fetchone()[0] != APPLICATION_ID or
+                    conn.execute('PRAGMA user_version').fetchone()[0] != SCHEMA_VERSION):
+                raise StoreError('数据库不属于 RouteMind 或版本不受支持。')
+            key_row = conn.execute('SELECT value FROM metadata WHERE key = ?', ('node_id_key',)).fetchone()
+            if key_row is None or not isinstance(key_row[0], bytes) or len(key_row[0]) != 32:
+                raise StoreError('数据库节点标识密钥无效。')
+            node_id = hmac.new(key_row[0], name.encode('utf-8'), hashlib.sha256).hexdigest()
+            row = conn.execute('''
+                SELECT COUNT(*), COALESCE(SUM(attempted), 0), COALESCE(SUM(successes), 0),
+                       COALESCE(SUM(timeout_responses), 0),
+                       MAX(CASE WHEN rn=1 THEN observed_at END),
+                       MAX(CASE WHEN rn=1 THEN median_ms END)
+                FROM (
+                    SELECT attempted, successes, timeout_responses, observed_at, median_ms,
+                           ROW_NUMBER() OVER (ORDER BY observed_at DESC, run_id DESC) AS rn
+                    FROM probe_runs
+                    WHERE node_id = ? AND target_id = ? AND method_version = ?
+                          AND observed_at >= ? AND observed_at <= ?
+                )
+            ''', (node_id, TARGET_ID, METHOD_VERSION, timestamp - days * 86400, timestamp)).fetchone()
+            return NodeSummary(days, *row)
+    except (OSError, sqlite3.Error, UnicodeError, ValueError) as exc:
+        raise StoreError('读取本地统计失败，未输出数据库或节点详情。') from exc
