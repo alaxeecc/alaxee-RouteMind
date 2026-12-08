@@ -4,8 +4,8 @@
 - Updated: 2026-12-08
 - Stage: Proposal / planning — key design decisions recorded (ADR-001, ADR-002)
 - Current goal: Complete the read-only Phase 0 environment diagnosis, then start Phase 1 (read-only adapter + L1 probes).
-- Current baseline target: Windows 11 + Clash Party 2.0.4 + Mihomo-compatible core.
-- Implementation stack: Python 3.12+ (`uv`), Windows local app, loopback-only API (ADR-002).
+- Current baseline target: Windows 11 + Clash Party 2.0.5 + Mihomo-compatible core.
+- Implementation stack: Python 3.12+ (`uv`), Windows local app; API transport under evaluation (ADR-002).
 - Repository: `alaxeecc/alaxee-RouteMind` on GitHub (private, default branch `main`).
 - Branch / SHA: working branch `arena/8ed5f167-alaxee-routemind`, based on `main` @ `fd18e79`.
 
@@ -18,6 +18,8 @@
 - Completed a full documentation/repository review (2026-12-08).
 - Accepted ADR-001 (probe channel: per-proxy delay API + dedicated test selector group + passive `/connections`) and ADR-002 (Python 3.12+, runtime shape, repo layout).
 - Prepared the read-only environment diagnosis checklist (`docs/ENV_DIAGNOSIS_CHECKLIST.md`) and synced all decisions into README / ARCHITECTURE / ROADMAP.
+
+- Phase 0: Windows named pipe GET /version and /proxies succeeded; one Vless delay probe succeeded. TCP controller setting did not persist; transport decision needs reassessment.
 
 ## Next
 
