@@ -43,8 +43,34 @@ def launch() -> int:
     root.minsize(660, 640)
     root.columnconfigure(0, weight=1)
     root.rowconfigure(0, weight=1)
-    frame = ttk.Frame(root, padding=24)
-    frame.grid(row=0, column=0, sticky='nsew')
+    canvas = tk.Canvas(root, highlightthickness=0)
+    vertical = ttk.Scrollbar(root, orient='vertical', command=canvas.yview)
+    horizontal = ttk.Scrollbar(root, orient='horizontal', command=canvas.xview)
+    canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+    canvas.grid(row=0, column=0, sticky='nsew')
+    vertical.grid(row=0, column=1, sticky='ns')
+    horizontal.grid(row=1, column=0, sticky='ew')
+    frame = ttk.Frame(canvas, padding=24)
+    frame_window = canvas.create_window((0, 0), window=frame, anchor='nw')
+
+    def update_scrollregion(_event: object) -> None:
+        canvas.configure(scrollregion=canvas.bbox('all'))
+
+    def resize_content(event: Any) -> None:
+        # Preserve natural widget widths at high DPI; the horizontal bar gives
+        # access instead of clipping wide controls on smaller windows.
+        canvas.itemconfigure(frame_window, width=max(event.width, frame.winfo_reqwidth()))
+
+    def scroll_page(event: Any) -> None:
+        # Text and combobox widgets keep their own native wheel handling.
+        if event.widget.winfo_class() in ('Text', 'TCombobox', 'Listbox'):
+            return
+        if event.delta:
+            canvas.yview_scroll(-1 if event.delta > 0 else 1, 'units')
+
+    frame.bind('<Configure>', update_scrollregion)
+    canvas.bind('<Configure>', resize_content)
+    root.bind_all('<MouseWheel>', scroll_page, add='+')
     frame.columnconfigure(0, weight=1)
     frame.columnconfigure(1, weight=1)
     ttk.Label(frame, text='节点测量', font=('Segoe UI', 18, 'bold')).grid(

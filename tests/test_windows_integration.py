@@ -364,3 +364,36 @@ def test_native_tk_manual_save_and_history_with_fake_core(monkeypatch, tmp_path)
     assert not errors, str(errors)
     assert stage[0] == 'done'
     assert (tmp_path / 'samples.db').is_file()
+
+
+def test_native_tk_small_high_dpi_window_can_scroll_all_actions(monkeypatch):
+    import tkinter
+
+    from routemind.desktop import app
+
+    root = tkinter.Tk()
+    root.withdraw()
+    root.tk.call('tk', 'scaling', 2.0)
+    monkeypatch.setattr(tkinter, 'Tk', lambda: root)
+    errors = []
+
+    def inspect():
+        try:
+            root.geometry('660x640')
+            root.update_idletasks()
+            canvas = next(w for w in root.winfo_children() if w.winfo_class() == 'Canvas')
+            assert canvas.bbox('all')[3] > canvas.winfo_height()
+            assert canvas.yview()[0] == 0.0
+            assert canvas.yview()[1] < 1.0
+            canvas.yview_moveto(1.0)
+            root.update_idletasks()
+            assert canvas.yview()[1] == 1.0
+            assert canvas.yview()[0] > 0.0
+        except Exception as exc:  # noqa: BLE001 - report callback errors to pytest
+            errors.append(exc)
+        finally:
+            root.destroy()
+
+    root.after(300, inspect)
+    assert app.launch() == 0
+    assert not errors, str(errors)

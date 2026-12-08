@@ -36,6 +36,8 @@ class FakeWidget:
         self.text = ''
         if kind == 'Text':
             registry['output'] = self
+        if kind == 'Canvas':
+            registry['canvas'] = self
         if kind == 'Button':
             registry[kwargs['text']] = self
         if kind == 'Combobox':
@@ -69,6 +71,24 @@ class FakeWidget:
 
     def yview_moveto(self, *args):
         pass
+
+    def xview(self, *args):
+        pass
+
+    def yview_scroll(self, *args):
+        pass
+
+    def bbox(self, *args):
+        return (0, 0, 100, 100)
+
+    def itemconfigure(self, *args, **kwargs):
+        pass
+
+    def create_window(self, *args, **kwargs):
+        return 1
+
+    def winfo_reqwidth(self):
+        return 100
 
     def set(self, *args):
         pass
@@ -109,6 +129,9 @@ class FakeRoot:
     def tick(self):
         self.scheduled.pop(0)()
 
+    def bind_all(self, name, callback, add=None):
+        self.protocols[name] = callback
+
     def protocol(self, name, callback):
         self.protocols[name] = callback
 
@@ -135,6 +158,7 @@ def prepare(monkeypatch, scenario):
                              for kind in ('Frame', 'Label', 'Combobox', 'Button', 'Separator', 'Scrollbar')})
     tk = SimpleNamespace(Tk=lambda: root, StringVar=FakeVar, ttk=ttk,
                          Text=lambda *a, **kw: FakeWidget(registry, 'Text', *a, **kw),
+                         Canvas=lambda *a, **kw: FakeWidget(registry, 'Canvas', *a, **kw),
                          messagebox=SimpleNamespace(askyesno=lambda *a, **kw: registry.get('confirm', False)))
     monkeypatch.setitem(sys.modules, 'tkinter', tk)
     monkeypatch.setattr(app.threading, 'Thread', ImmediateThread)
@@ -606,6 +630,22 @@ def test_pair_history_is_explicit_local_only_and_scoped_to_target(monkeypatch):
         client.proxies.assert_not_called()
         client.delay.assert_not_called()
         client.connections.assert_not_called()
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0
+
+
+def test_main_wheel_scrolls_page_but_not_text_or_combobox(monkeypatch):
+    def scenario(root, buttons):
+        canvas = buttons['canvas']
+        canvas.yview_scroll = Mock()
+        handler = root.protocols['<MouseWheel>']
+        handler(SimpleNamespace(widget=SimpleNamespace(winfo_class=lambda: 'TButton'), delta=-120))
+        canvas.yview_scroll.assert_called_once_with(1, 'units')
+        handler(SimpleNamespace(widget=SimpleNamespace(winfo_class=lambda: 'Text'), delta=120))
+        handler(SimpleNamespace(widget=SimpleNamespace(winfo_class=lambda: 'TCombobox'), delta=120))
+        handler(SimpleNamespace(widget=SimpleNamespace(winfo_class=lambda: 'Listbox'), delta=120))
+        assert canvas.yview_scroll.call_count == 1
 
     prepare(monkeypatch, scenario)
     assert app.launch() == 0
