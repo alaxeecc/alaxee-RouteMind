@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>雨夜街道 · Rainy Night Street</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05080f; }
+  #app { position: fixed; inset: 0; }
+  canvas { display: block; }
+  #mode {
+    position: fixed; top: 18px; left: 20px; user-select: none; pointer-events: none;
+    color: #cfe0f5; font-size: 12px; letter-spacing: .18em;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: rgba(10, 16, 28, .5); padding: 8px 14px; border-radius: 8px;
+    border: 1px solid rgba(140, 170, 210, .18);
+  }
+  #hint {
+    position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%);
+    white-space: nowrap; user-select: none; pointer-events: none;
+    color: #9fb2c8; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-size: 13px; letter-spacing: .06em;
+    background: rgba(10, 16, 28, .55); border: 1px solid rgba(140, 170, 210, .22);
+    padding: 10px 18px; border-radius: 999px; backdrop-filter: blur(6px);
+  }
+  #hint b { color: #e8f2ff; font-weight: 600; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="mode">NIGHT · 雨夜</div>
+<div id="hint">拖动 <b>鼠标</b> 环视 &nbsp;·&nbsp; <b>滚轮</b> 缩放 &nbsp;·&nbsp; 按 <b>N</b> 切换昼夜</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const lerp = THREE.MathUtils.lerp;
+
+/* ---------------------------------------------------------- renderer */
+const container = document.getElementById('app');
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+container.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const NIGHT_BG = new THREE.Color(0x05080f);
+const DAY_BG   = new THREE.Color(0x707c8a);
+scene.background = NIGHT_BG.clone();
+scene.fog = new THREE.FogExp2(NIGHT_BG.clone(), 0.0135);
+
+const camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.1, 500);
+camera.position.set(6, 9, 34);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 6, -20);
+controls.enableDamping = true;
+controls.dampingFactor = 0.055;
+controls.enablePan = false;
+controls.minDistance = 10;
+controls.maxDistance = 62;
+controls.minPolarAngle = Math.PI * 0.12;
+controls.maxPolarAngle = Math.PI * 0.492;
+
+/* ---------------------------------------------------------- lights */
+const hemi = new THREE.HemisphereLight(0x24344d, 0x0b0e14, 0.5);
+scene.add(hemi);
+const dir = new THREE.DirectionalLight(0x9db8e8, 0.32);
+dir.position.set(-30, 60, 20);
+scene.add(dir);
+
+/* ---------------------------------------------------------- canvas helpers */
+function canvasTexture(w, h, draw) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+function radialGlowTexture(inner, outer) {
+  return canvasTexture(128, 128, (x, w, h) => {
+    const g = x.createRadialGradient(w / 2, h / 2, 2, w / 2, h / 2, w / 2);
+    g.addColorStop(0, inner);
+    g.addColorStop(1, outer);
+    x.fillStyle = g;
+    x.fillRect(0, 0, w, h);
+  });
+}
+
+/* ---------------------------------------------------------- ground + sidewalks */
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(700, 700),
+  new THREE.MeshStandardMaterial({ color: 0x12151b, roughness: 1, metalness: 0 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.06;
+scene.add(ground);
+
+const curbMat = new THREE.MeshStandardMaterial({ color: 0x2a2e35, roughness: 0.45, metalness: 0.35 });
+for (const side of [-1, 1]) {
+  const walk = new THREE.Mesh(new THREE.BoxGeometry(4, 0.32, 260), curbMat);
+  walk.position.set(side * 10.25, 0.16, -30);
+  scene.add(walk);
+}
+
+/* ---------------------------------------------------------- wet reflective road */
+const roadReflector = new Reflector(new THREE.PlaneGeometry(16.5, 260), {
+  textureWidth: 1024,
+  textureHeight: 1024,
+  color: 0x2e3239,
+  clipBias: 0.003,
+});
+roadReflector.rotation.x = -Math.PI / 2;
+roadReflector.position.set(0, 0, -30);
+scene.add(roadReflector);
+const REFL_NIGHT = new THREE.Color(0x2e3239);
+const REFL_DAY   = new THREE.Color(0x4a4f58);
+
+// semi-transparent asphalt / lane-marking overlay on top of the mirror
+const asphaltTex = canvasTexture(512, 512, (x, w, h) => {
+  x.fillStyle = 'rgba(38,42,50,0.82)';
+  x.fillRect(0, 0, w, h);
+  for (let i = 0; i < 900; i++) {
+    x.fillStyle = `rgba(255,255,255,${Math.random() * 0.03})`;
+    x.fillRect(Math.random() * w, Math.random() * h, 2, 2);
+  }
+  // wet patches -> lower alpha = more reflection shows through
+  for (let i = 0; i < 26; i++) {
+    const px = Math.random() * w, py = Math.random() * h, r = 25 + Math.random() * 90;
+    const g = x.createRadialGradient(px, py, 0, px, py, r);
+    g.addColorStop(0, 'rgba(28,32,40,0.30)');
+    g.addColorStop(1, 'rgba(28,32,40,0)');
+    x.fillStyle = g;
+    x.fillRect(px - r, py - r, r * 2, r * 2);
+  }
+  // double yellow center line (dashed)
+  x.fillStyle = 'rgba(185,151,58,0.92)';
+  for (let y = 0; y < h; y += 96) { x.fillRect(250, y, 5, 58); x.fillRect(262, y, 5, 58); }
+  // white edge lines
+  x.fillStyle = 'rgba(170,180,191,0.9)';
+  x.fillRect(72, 0, 5, h);
+  x.fillRect(440, 0, 5, h);
+});
+asphaltTex.wrapS = asphaltTex.wrapT = THREE.RepeatWrapping;
+asphaltTex.repeat.set(1, 20);
+const roadOverlayMat = new THREE.MeshBasicMaterial({
+  map: asphaltTex, transparent: true, depthWrite: false, color: 0xffffff,
+});
+const roadOverlay = new THREE.Mesh(new THREE.PlaneGeometry(16.5, 260), roadOverlayMat);
+roadOverlay.rotation.x = -Math.PI / 2;
+roadOverlay.position.set(0, 0.012, -30);
+roadOverlay.renderOrder = -1; // always blend before additive light pools / glow sprites
+scene.add(roadOverlay);
+
+/* ---------------------------------------------------------- buildings */
+const windowMats = [];
+const blinkers = [];
+const buildings = [];
+const roofMat = new THREE.MeshStandardMaterial({ color: 0x171b22, roughness: 0.9, metalness: 0.1 });
+const poleMat = new THREE.MeshStandardMaterial({ color: 0x23272e, roughness: 0.6, metalness: 0.6 });
+
+const TINTS = [
+  ['#2c3242', '#161a24'], ['#34302c', '#1b1815'], ['#2b3438', '#151b1e'],
+  ['#38323c', '#1d1822'], ['#2e3440', '#181c26'], ['#323037', '#191820'],
+];
+
+function makeFacadeTexture(w, h, tint) {
+  const cols = THREE.MathUtils.clamp(Math.round(w / 2.6), 3, 7);
+  const rows = THREE.MathUtils.clamp(Math.round(h / 3.4), 5, 20);
+  return canvasTexture(256, 512, (x, W, H) => {
+    const g = x.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, tint[0]);
+    g.addColorStop(1, tint[1]);
+    x.fillStyle = g;
+    x.fillRect(0, 0, W, H);
+    for (let i = 0; i < 700; i++) {
+      x.fillStyle = `rgba(255,255,255,${Math.random() * 0.035})`;
+      x.fillRect(Math.random() * W, Math.random() * H, 2, 2);
+    }
+    const padX = 12, padY = 10;
+    const gw = (W - padX * 2) / cols, gh = (H - padY * 2) / rows;
+    const winW = gw * 0.62, winH = gh * 0.58;
+    for (let r = 0; r < rows; r++) {
+      for (let col = 0; col < cols; col++) {
+        const wx = padX + col * gw + (gw - winW) / 2;
+        const wy = padY + r * gh + (gh - winH) / 2;
+        if (Math.random() < 0.42) {
+          const warm = Math.random() < 0.72;
+          const base = warm ? [255, 205, 130] : [160, 215, 255];
+          const v = 0.72 + Math.random() * 0.28;
+          x.fillStyle = `rgba(${base[0]},${base[1]},${base[2]},${0.22 * v})`;
+          x.fillRect(wx - 2, wy - 2, winW + 4, winH + 4);
+          x.fillStyle = `rgb(${(base[0] * v) | 0},${(base[1] * v) | 0},${(base[2] * v) | 0})`;
+          x.fillRect(wx, wy, winW, winH);
+          if (Math.random() < 0.5) {
+            x.fillStyle = `rgba(20,20,30,${0.25 + Math.random() * 0.3})`;
+            x.fillRect(wx + Math.random() * winW * 0.5, wy, winW * 0.35, winH);
+          }
+        } else {
+          x.fillStyle = 'rgb(16,19,26)';
+          x.fillRect(wx, wy, winW, winH);
+          if (Math.random() < 0.3) {
+            x.fillStyle = 'rgba(120,150,190,0.12)';
+            x.fillRect(wx, wy, winW, winH * 0.4);
+          }
+        }
+        x.strokeStyle = 'rgba(0,0,0,0.55)';
+        x.lineWidth = 1.5;
+        x.strokeRect(wx + 0.5, wy + 0.5, winW, winH);
+      }
+    }
+    for (let r = 1; r < rows; r++) {
+      x.fillStyle = 'rgba(0,0,0,0.18)';
+      x.fillRect(0, padY + r * gh - 1, W, 2);
+    }
+  });
+}
+
+function addBuilding(side, zCenter, w, h, d) {
+  const xCenter = side * (12.25 + d / 2);
+  const tint = TINTS[(Math.random() * TINTS.length) | 0];
+  const tex = makeFacadeTexture(w, h, tint);
+  const mat = new THREE.MeshStandardMaterial({
+    map: tex,
+    emissive: 0xffffff, emissiveMap: tex, emissiveIntensity: 1.15,
+    roughness: 0.82, metalness: 0.08,
+  });
+  windowMats.push(mat);
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(d, h, w), mat);
+  mesh.position.set(xCenter, h / 2, zCenter);
+  scene.add(mesh);
+  buildings.push({ side, zCenter, w, h, d });
+
+  if (Math.random() < 0.75) {
+    const rh = 1.5 + Math.random() * 2.5;
+    const rm = new THREE.Mesh(
+      new THREE.BoxGeometry(d * 0.35, rh, w * 0.35), roofMat
+    );
+    rm.position.set(
+      xCenter + (Math.random() - 0.5) * d * 0.3,
+      h + rh / 2,
+      zCenter + (Math.random() - 0.5) * w * 0.3
+    );
+    scene.add(rm);
+  }
+  if (h > 34 && Math.random() < 0.6) {
+    const ah = 3 + Math.random() * 5;
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.09, ah, 6), poleMat);
+    pole.position.set(xCenter, h + ah / 2, zCenter);
+    scene.add(pole);
+    const bMat = new THREE.MeshStandardMaterial({
+      color: 0x33060a, emissive: 0xff2233, emissiveIntensity: 1.5,
+    });
+    const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 8), bMat);
+    beacon.position.set(xCenter, h + ah + 0.15, zCenter);
+    scene.add(beacon);
+    blinkers.push({ mat: bMat, phase: Math.random() * Math.PI * 2 });
+  }
+}
+
+let zCur = -115;
+while (zCur < 105) {
+  const w = 10 + Math.random() * 8;
+  const d = 8 + Math.random() * 5;
+  const h = 16 + Math.random() * Math.random() * 52;
+  addBuilding(-1, zCur + w / 2, w, h, d);
+  addBuilding(
+    1,
+    zCur + w / 2 + (Math.random() * 6 - 3),
+    w * (0.8 + Math.random() * 0.5),
+    h * (0.7 + Math.random() * 0.7),
+    d
+  );
+  zCur += w + 1.5 + Math.random() * 3;
+}
+
+/* ---------------------------------------------------------- neon signs */
+function makeNeonTexture(text, colorCss, vertical) {
+  const W = vertical ? 160 : 512, H = vertical ? 512 : 176;
+  return canvasTexture(W, H, (x) => {
+    x.clearRect(0, 0, W, H);
+    x.textAlign = 'center';
+    x.textBaseline = 'middle';
+    if (vertical) {
+      const fs = 86;
+      x.font = `bold ${fs}px sans-serif`;
+      const step = H / (text.length + 1);
+      for (let i = 0; i < text.length; i++) {
+        const cy = step * (i + 1);
+        for (let k = 0; k < 3; k++) {
+          x.shadowColor = colorCss;
+          x.shadowBlur = 30;
+          x.fillStyle = colorCss;
+          x.fillText(text[i], W / 2, cy);
+        }
+        x.shadowBlur = 12;
+        x.fillStyle = '#ffffff';
+        x.fillText(text[i], W / 2, cy);
+      }
+    } else {
+      const fs = 104;
+      x.font = `bold ${fs}px sans-serif`;
+      for (let k = 0; k < 3; k++) {
+        x.shadowColor = colorCss;
+        x.shadowBlur = 34;
+        x.fillStyle = colorCss;
+        x.fillText(text, W / 2, H / 2);
+      }
+      x.shadowBlur = 14;
+      x.fillStyle = '#ffffff';
+      x.fillText(text, W / 2, H / 2);
+    }
+    // rounded backing panel
+  });
+}
+
+const NEON_WORDS = [
+  ['HOTEL',   '#ff2d78', false], ['NEON',    '#00e5ff', false], ['BAR',     '#ffb347', false],
+  ['雨夜',    '#ff5a3c', true],  ['ラーメン', '#7cff6b', false], ['24H',     '#00e5ff', false],
+  ['KTV',     '#c86bff', true],  ['夜市',    '#ffb347', true],  ['CAFE',    '#ff2d78', false],
+  ['電気',    '#00e5ff', true],  ['CLUB',    '#c86bff', false], ['酒',      '#ff5a3c', true],
+  ['CYBER',   '#7cff6b', false], ['雨',      '#00e5ff', true],  ['DISCO',   '#ff2d78', false],
+  ['料理',    '#ffb347', true],  ['NET',     '#c86bff', false], ['BAR  2F', '#ff5a3c', false],
+];
+
+const neonSigns = [];
+{
+  const shuffled = buildings.slice().sort(() => Math.random() - 0.5).slice(0, 14);
+  shuffled.forEach((b, i) => {
+    const [text, colorCss, vertical] = NEON_WORDS[i % NEON_WORDS.length];
+    const tex = makeNeonTexture(text, colorCss, vertical);
+    const mat = new THREE.MeshBasicMaterial({
+      map: tex, transparent: true, toneMapped: false, depthWrite: false,
+    });
+    const geo = vertical ? new THREE.PlaneGeometry(1.35, 4.4) : new THREE.PlaneGeometry(4.2, 1.45);
+    const sign = new THREE.Mesh(geo, mat);
+    const y = Math.min(b.h - 2.6, 6.5 + Math.random() * b.h * 0.55);
+    sign.position.set(b.side * 12.12, y, b.zCenter + (Math.random() - 0.5) * b.w * 0.4);
+    sign.rotation.y = b.side === 1 ? -Math.PI / 2 : Math.PI / 2;
+    scene.add(sign);
+    neonSigns.push({
+      mat, phase: Math.random() * Math.PI * 2,
+      flicker: Math.random() < 0.35, flick: 1,
+    });
+  });
+}
+
+/* ---------------------------------------------------------- street lamps */
+const lampPoleMat = new THREE.MeshStandardMaterial({ color: 0x23272e, roughness: 0.55, metalness: 0.7 });
+const lampHeadMat = new THREE.MeshStandardMaterial({
+  color: 0x1a1c20, emissive: 0xffd9a2, emissiveIntensity: 2.6, roughness: 0.4, metalness: 0.5,
+});
+const lampGlowMat = new THREE.SpriteMaterial({
+  map: radialGlowTexture('rgba(255,220,170,0.9)', 'rgba(255,220,170,0)'),
+  color: 0xffd9a2, transparent: true, opacity: 0.9,
+  blending: THREE.AdditiveBlending, depthWrite: false,
+});
+const lampPoolMat = new THREE.MeshBasicMaterial({
+  map: radialGlowTexture('rgba(255,214,160,0.55)', 'rgba(255,214,160,0)'),
+  color: 0xffd9a2, transparent: true, opacity: 0.5,
+  blending: THREE.AdditiveBlending, depthWrite: false,
+});
+const lampLights = [];
+const poolGeo = new THREE.PlaneGeometry(9, 9);
+
+for (const side of [-1, 1]) {
+  for (const z of [-90, -45, 0, 45, 90]) {
+    const group = new THREE.Group();
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.14, 7.2, 8), lampPoleMat);
+    pole.position.y = 3.6;
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.11, 0.11), lampPoleMat);
+    arm.position.set(-side * 0.95, 7.12, 0);
+    const head = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.22, 0.4), lampHeadMat);
+    head.position.set(-side * 1.75, 6.98, 0);
+    const light = new THREE.PointLight(0xffd9a2, 60, 36, 2);
+    light.position.set(-side * 1.75, 6.8, 0);
+    const glow = new THREE.Sprite(lampGlowMat);
+    glow.position.set(-side * 1.75, 6.95, 0);
+    glow.scale.setScalar(3.4);
+    const pool = new THREE.Mesh(poolGeo, lampPoolMat);
+    pool.rotation.x = -Math.PI / 2;
+    pool.position.set(-side * 1.75, 0.035, 0);
+    group.add(pole, arm, head, light, glow, pool);
+    group.position.set(side * 9.5, 0, z);
+    scene.add(group);
+    lampLights.push(light);
+  }
+}
+
+/* ---------------------------------------------------------- rain */
+const streakTex = canvasTexture(32, 128, (x, W, H) => {
+  const g = x.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, 'rgba(255,255,255,0)');
+  g.addColorStop(0.35, 'rgba(210,230,255,0.85)');
+  g.addColorStop(0.75, 'rgba(190,215,245,0.45)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = g;
+  x.fillRect(13, 0, 6, H);
+});
+const RAIN_COUNT = 7500;
+const rainPos = new Float32Array(RAIN_COUNT * 3);
+const rainSpeed = new Float32Array(RAIN_COUNT);
+for (let i = 0; i < RAIN_COUNT; i++) {
+  rainPos[i * 3] = (Math.random() - 0.5) * 160;
+  rainPos[i * 3 + 1] = Math.random() * 75;
+  rainPos[i * 3 + 2] = -130 + Math.random() * 210;
+  rainSpeed[i] = 26 + Math.random() * 22;
+}
+const rainGeo = new THREE.BufferGeometry();
+rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos, 3));
+const RAIN_NIGHT = new THREE.Color(0x9fc3e8);
+const RAIN_DAY = new THREE.Color(0xc9d6e2);
+const rainMat = new THREE.PointsMaterial({
+  size: 1.0, map: streakTex, transparent: true, opacity: 0.5,
+  depthWrite: false, blending: THREE.AdditiveBlending,
+  sizeAttenuation: true, color: RAIN_NIGHT.clone(),
+});
+const rain = new THREE.Points(rainGeo, rainMat);
+scene.add(rain);
+
+/* ---------------------------------------------------------- post processing */
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight), 0.95, 0.55, 0.62
+);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+  bloom.setSize(window.innerWidth, window.innerHeight);
+});
+
+/* ---------------------------------------------------------- day / night */
+let dayT = 0;
+let dayTarget = 0;
+const modeEl = document.getElementById('mode');
+window.addEventListener('keydown', (e) => {
+  if (e.repeat) return;
+  if (e.key === 'n' || e.key === 'N') {
+    dayTarget = dayTarget ? 0 : 1;
+    modeEl.textContent = dayTarget ? 'DAY · 雨日' : 'NIGHT · 雨夜';
+  }
+});
+
+const tmpColor = new THREE.Color();
+const HEMI_NIGHT = new THREE.Color(0x24344d), HEMI_DAY = new THREE.Color(0xbfc9d4);
+const GND_NIGHT = new THREE.Color(0x0b0e14), GND_DAY = new THREE.Color(0x4c5560);
+const DIR_NIGHT = new THREE.Color(0x9db8e8), DIR_DAY = new THREE.Color(0xe8eef5);
+
+/* ---------------------------------------------------------- loop */
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+
+  dayT += (dayTarget - dayT) * (1 - Math.exp(-2.4 * dt));
+
+  // sky + fog
+  tmpColor.copy(NIGHT_BG).lerp(DAY_BG, dayT);
+  scene.background.copy(tmpColor);
+  scene.fog.color.copy(tmpColor);
+  scene.fog.density = lerp(0.0135, 0.0075, dayT);
+
+  // lights
+  hemi.intensity = lerp(0.5, 1.5, dayT);
+  hemi.color.copy(HEMI_NIGHT).lerp(HEMI_DAY, dayT);
+  hemi.groundColor.copy(GND_NIGHT).lerp(GND_DAY, dayT);
+  dir.intensity = lerp(0.32, 1.5, dayT);
+  dir.color.copy(DIR_NIGHT).lerp(DIR_DAY, dayT);
+
+  // windows
+  const winEm = lerp(1.15, 0.06, dayT);
+  for (const m of windowMats) m.emissiveIntensity = winEm;
+
+  // neon signs (+ occasional flicker at night)
+  for (const s of neonSigns) {
+    if (s.flicker) {
+      const n = Math.sin(t * 23 + s.phase) * Math.sin(t * 5.1 + s.phase * 1.7);
+      s.flick = n > 0.88 ? 0.35 : 1;
+    }
+    s.mat.color.setScalar(lerp(1, 0.14, dayT) * s.flick);
+  }
+
+  // street lamps
+  const li = lerp(60, 0, dayT);
+  for (const l of lampLights) l.intensity = li;
+  lampHeadMat.emissiveIntensity = lerp(2.6, 0.12, dayT);
+  lampGlowMat.opacity = lerp(0.9, 0.12, dayT);
+  lampPoolMat.opacity = lerp(0.5, 0.07, dayT);
+
+  // roof blinkers
+  for (const b of blinkers) {
+    b.mat.emissiveIntensity = 0.4 + 2.6 * Math.pow(0.5 + 0.5 * Math.sin(t * 1.7 + b.phase), 8);
+  }
+
+  // road
+  roadOverlayMat.color.setScalar(lerp(0.62, 1, dayT));
+  roadReflector.material.uniforms.color.value.copy(REFL_NIGHT).lerp(REFL_DAY, dayT);
+
+  // rain
+  rainMat.opacity = lerp(0.5, 0.32, dayT);
+  rainMat.color.copy(RAIN_NIGHT).lerp(RAIN_DAY, dayT);
+  const pos = rainGeo.attributes.position.array;
+  for (let i = 0; i < RAIN_COUNT; i++) {
+    pos[i * 3 + 1] -= rainSpeed[i] * dt;
+    pos[i * 3] += 2.2 * dt;
+    if (pos[i * 3 + 1] < 0) {
+      pos[i * 3 + 1] += 75;
+      pos[i * 3] = (Math.random() - 0.5) * 160;
+      pos[i * 3 + 2] = -130 + Math.random() * 210;
+    }
+    if (pos[i * 3] > 80) pos[i * 3] = -80;
+  }
+  rainGeo.attributes.position.needsUpdate = true;
+
+  // bloom
+  bloom.strength = lerp(0.95, 0.28, dayT);
+
+  controls.update();
+  composer.render();
+}
+animate();
+</script>
+</body>
+</html>
