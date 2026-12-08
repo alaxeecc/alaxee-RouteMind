@@ -5,6 +5,12 @@ on:
     branches: ['arena/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      build_preview:
+        description: Build and retain an unsigned Windows preview for 7 days
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -43,22 +49,56 @@ jobs:
       - name: Smoke-test packaged window (no core access)
         if: matrix.python == '3.12'
         shell: pwsh
+        run: ./scripts/smoke-windows.ps1
+
+  preview-package:
+    # A deliberate commit marker allows testing before workflow_dispatch is on
+    # the default branch. Never publish artifacts for pull requests.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.build_preview == true) ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/arena/') &&
+       contains(github.event.head_commit.message, '[preview-package]'))
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.13.13
+      - name: Build and test this exact package
+        shell: pwsh
         run: |
-          $process = Start-Process -FilePath (Resolve-Path 'dist/RouteMind/RouteMind.exe') -PassThru
-          try {
-            $deadline = [DateTime]::UtcNow.AddSeconds(30)
-            do {
-              Start-Sleep -Milliseconds 250
-              $process.Refresh()
-              if ($process.HasExited) { throw "Executable exited early with code $($process.ExitCode)" }
-            } while ($process.MainWindowHandle -eq 0 -and [DateTime]::UtcNow -lt $deadline)
-            if ($process.MainWindowTitle -ne 'RouteMind · 手动测量预览') {
-              throw 'The expected application window was not found.'
-            }
-            if (-not $process.CloseMainWindow()) { throw 'Could not request normal window close.' }
-            if (-not $process.WaitForExit(10000)) { throw 'Window did not close in time.' }
-            if ($process.ExitCode -ne 0) { throw "Executable failed with code $($process.ExitCode)" }
-          } finally {
-            $process.Refresh()
-            if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+          ./scripts/build-windows.ps1
+          ./scripts/smoke-windows.ps1
+      - name: Add preview information and file checksums
+        shell: pwsh
+        env:
+          PREVIEW_COMMIT: ${{ github.sha }}
+        run: |
+          $root = (Resolve-Path 'dist/RouteMind').Path
+          @"
+          RouteMind Windows preview - NOT a release
+          Source commit: $env:PREVIEW_COMMIT
+          This unsigned preview is for manual testing only.
+          Extract the entire folder and keep all files together.
+          No automatic measurements or proxy group switching.
+          Build and startup passed CI; real Clash Party integration is not verified.
+          SHA256SUMS.txt detects accidental corruption; it is not a digital signature.
+          "@ | Set-Content -Path (Join-Path $root 'PREVIEW-README.txt') -Encoding utf8
+          $files = Get-ChildItem -LiteralPath $root -File -Recurse | Sort-Object FullName
+          $lines = foreach ($file in $files) {
+            $relative = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
+            "$( (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() )  $relative"
           }
+          $lines | Set-Content -Path (Join-Path $root 'SHA256SUMS.txt') -Encoding utf8
+      - name: Store unsigned preview temporarily in repository Actions
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: RouteMind-windows-preview-${{ github.sha }}
+          path: dist/RouteMind/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 7
