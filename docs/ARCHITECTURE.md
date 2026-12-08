@@ -6,44 +6,51 @@
 
 ## 1. 总体结构
 
+> 关键技术决策与源码核查依据详见 [架构决策记录 (ADR)](ADR.md)。
+
 ```text
-┌───────────────────────────────────────────────────────┐
-│                 ALAXEE RouteMind                      │
-├───────────────────────────────────────────────────────┤
-│  UI / CLI                                              │
-│       │                                                │
-│  Application Service                                   │
-│       ├── Inventory & Mihomo Adapter                   │
-│       ├── Probe Scheduler                              │
-│       │     ├── Health / Handshake Probe               │
-│       │     ├── HTTPS / TTFB Probe                     │
-│       │     └── Controlled Throughput Probe            │
-│       ├── Observation Store (SQLite)                   │
-│       ├── Feature & Statistics Engine                  │
-│       ├── Scenario Ranker                               │
-│       ├── Model Evaluation / Training (later)          │
-│       └── Route Policy & Safety Controller (later)     │
-└───────────────────────┬───────────────────────────────┘
-                        │ loopback only, authenticated
-                        ▼
-              Clash Party / Mihomo API
-                        │
-                        ▼
-                Proxy Nodes / Groups
+┌───────────────────────────────────────────────────────────────────┐
+│                         ALAXEE RouteMind                          │
+│                  (Python 3.11+ Modular Package)                   │
+├───────────────────────────────────────────────────────────────────┤
+│  CLI / Read-Only Diagnose / Future UI                             │
+│       │                                                           │
+│  Application Service                                              │
+│       ├── Mihomo Transport & Read-Only Adapter                    │
+│       │     ├── Windows Named Pipe (\\.\pipe\MihomoParty\*)       │
+│       │     └── Loopback HTTP (127.0.0.1 / ::1) + Unix Socket     │
+│       ├── Dual-Layer Node Identity (Exact HMAC + Lineage HMAC)    │
+│       ├── Network Context Detector & DIRECT Baseline              │
+│       ├── Probe Scheduler & Budget Guard                          │
+│       │     ├── Tier A: Passive /connections + /proxies/delay     │
+│       │     └── Tier B: Dedicated Loopback Probe Listener (opt-in)│
+│       ├── Observation Store (SQLite WAL)                          │
+│       ├── Feature & Statistics Engine                             │
+│       ├── Scenario Ranker                                         │
+│       ├── Model Evaluation / Training (later, LightGBM)           │
+│       └── Route Policy & Safety Controller (later)                │
+└───────────────────────┬───────────────────────────┬───────────────┘
+                        │ Control Plane (IPC/Local) │ Data Plane (Tier B, 127.0.0.1 only)
+                        ▼                           ▼
+              Clash Party / Mihomo API     Hidden Probe Listener (__routemind_probe)
+                        │                           │
+                        └─────────────┬─────────────┘
+                                      ▼
+                            Proxy Nodes / Groups
 ```
 
 ## 2. 模块职责
 
 ### 2.1 Mihomo Adapter
 
-负责发现并读取代理核心能力、代理节点、代理组、当前选择和连接状态。API 路径、字段及可写行为必须以运行时版本能力探测为准，不能仅凭静态假设。
+负责发现并读取代理核心能力、代理节点、代理组、当前选择、连接状态以及 Smart Core 权重缓存（如 `GET /group/weights` 与 `GET /group/{name}/weights`）。API 路径、字段及可写行为必须以运行时版本能力探测为准，不能仅凭静态假设。
 
 实现要求：
 
+- **双模本地传输（ADR-001）**：在 Windows 11 上优先发现并连接 Clash Party 默认启用的 Named Pipe（`\\.\pipe\MihomoParty\mihomo-{admin|user}-*`），无须用户修改配置开启 TCP 端口；当配置了 `external-controller` 时支持回退至本地 Loopback HTTP（`127.0.0.1` / `::1`）或 Unix Domain Socket。
 - 默认只读；写操作在独立接口中隔离。
-- 仅允许连接本地 loopback Controller。
-- Secret 由系统凭据存储或受保护配置提供，禁止硬编码和日志输出。
-- 代理名称可能含空格、特殊字符或重复语义，内部必须有稳定的本地标识映射。
+- Secret 由系统凭据存储、环境变量或受保护本地配置提供，禁止硬编码和日志输出；Named Pipe 路径中的系统用户名在诊断报告中自动脱敏。
+- 代理名称可能含空格、特殊字符或动态倍率后缀，内部采用**双层匿名标识（ADR-003）**：`node_key_exact` 用于精确映射，`node_lineage_id` 用于跨订阅微调的折减历史先验继承。
 - 当核心不可用、API 不兼容或鉴权失败时，停止调度，不影响代理核心本身。
 
 ### 2.2 Probe Scheduler
@@ -52,18 +59,23 @@
 
 探测任务要记录：开始/结束时间、目标、协议、字节数、超时、状态、重试次数和测量方法版本。
 
-### 2.3 Probe Adapters
+### 2.3 Probe Adapters 与三层通道策略（ADR-002）
 
-- Health Probe：可达性、连接成功/失败、失败分类。
-- Handshake Probe：TCP/代理握手耗时；在可区分时分别记录 DNS、TCP、TLS 等阶段。
-- HTTPS Probe：目标服务状态、TTFB、总耗时、响应字节数。
-- Throughput Probe：受控下载测试，按有效接收字节数除以测量时间计算吞吐量；丢弃不完整、缓存异常或响应长度不符的样本。
+为保证**对生产流量零干扰**且**绝不接触节点凭据**，探测通道分为两个递进层级：
+
+- **Tier A（零配置纯只读层，Phase 0–1 默认）**：
+  - **Passive Telemetry**：读取 `/connections` 快照或流，提取真实连接实际落地的节点链（`chains`）、目标 ASN/Geo、累计流量及内核维护的滑动窗口速率峰值（`maxDownloadRate` / `maxUploadRate`），并结合 `/group/weights` 读取 Smart Core 权重缓存。
+  - **Active Delay Baseline**：通过 Controller `GET /proxies/{name}/delay`（及 Provider healthcheck）执行多目标轻量可达性与 RTT 探测，同时采集 `DIRECT` 基线。
+- **Tier B（专用旁路探测层，Phase 2+ 可选启用）**：
+  - 通过幂等、可一键撤销的旁路配置挂载仅监听 `127.0.0.1` 的专用 Mihomo `listener`（利用 Mihomo 原生 `SpecialProxy` 绑定隐藏组 `__routemind_probe`，短路业务规则，完全不影响用户日常流量）。
+  - **Handshake & HTTPS Probe**：经旁路入口测量单候选节点的 TCP 建立、TLS 握手、TTFB、HTTP 状态和响应体校验。
+  - **Throughput Probe**：经旁路入口对少量候选节点执行受控字节/时长上限的下载测速，按有效接收字节数除以测量时间计算吞吐量；丢弃不完整、缓存异常或响应长度不符的样本；始终与同一周期下的 `DIRECT` 基线对照。
 
 不同目标端点不能混为同一种基准。目标端点清单必须有标签、区域/ASN 信息（若可可靠获取）、最大负载和健康状态。
 
 ### 2.4 Observation Store
 
-首期采用本地 SQLite。数据库文件、模型、导出文件和运行日志默认不进入 Git。
+首期采用本地 SQLite，强制启用 **`WAL`（Write-Ahead Logging）并发模式、`NORMAL` 同步级别、`FOREIGN_KEYS = ON` 与 `busy_timeout`**，确保后台采样写入与 CLI/分析查询互不阻塞。数据库文件、本地盐值、模型、导出文件和运行日志默认不进入 Git（由根目录 `.gitignore` 严格拦截）。
 
 ### 2.5 Feature & Statistics Engine
 
@@ -91,14 +103,24 @@
 
 ## 3. 建议的数据实体
 
+### `network_contexts`
+
+| 字段 | 含义 |
+|---|---|
+| `network_context_id` | 本机网络环境匿名指纹（HMAC：接口类型 + 网关特征 + Mihomo 模式/TUN 状态） |
+| `mihomo_mode` | `rule` / `global` / `direct` |
+| `tun_enabled` | TUN 模式是否开启 |
+| `first_seen_at` / `last_seen_at` | 首次和最近活跃时间 |
+
 ### `nodes`
 
 | 字段 | 含义 |
 |---|---|
-| `node_id` | 本地匿名稳定 ID；建议 HMAC/加盐哈希 |
-| `display_name_local` | 可选，仅本机展示，不参与导出 |
-| `proxy_type` | 代理协议类型，不存凭据 |
-| `provider_tag` | 用户自定义分组标签，可为空 |
+| `node_id` | 精确匿名稳定 ID（`node_key_exact`，HMAC-SHA256 加本机随机盐） |
+| `lineage_id` | 归一化谱系匿名 ID（`node_lineage_id`，剥离动态倍率/流量后缀后加盐 HMAC） |
+| `display_name_local` | 可选，仅本机展示，导出报告时强制擦除 |
+| `proxy_type` | 代理协议类型（如 `vless`、`trojan`、`hysteria2`、`direct`），不存凭据 |
+| `provider_tag` | 用户自定义分组或 Provider 匿名标签，可为空 |
 | `first_seen_at` / `last_seen_at` | 首次和最近发现时间 |
 | `is_enabled` | 是否参与候选 |
 
@@ -119,18 +141,19 @@
 |---|---|
 | `sample_id` | 样本主键 |
 | `observed_at` | UTC 时间戳 |
-| `node_id` | 匿名节点 ID |
+| `network_context_id` | 采样时所属的本机网络环境画像 ID（防跨网污染） |
+| `node_id` | 匿名节点 ID（含 `DIRECT` 基线节点） |
 | `target_id` | 测试目标 ID |
 | `scenario` | web / video / download / general 等 |
-| `probe_kind` | health / handshake / https / throughput |
+| `probe_kind` | delay_urltest / passive_conn / handshake / https / throughput |
 | `success` | 是否成功 |
 | `failure_code` | 规范化失败原因，可为空 |
-| `connect_ms` | 连接建立耗时 |
-| `tls_ms` | TLS 建立耗时（适用时） |
-| `ttfb_ms` | 首字节时间（适用时） |
-| `rtt_ms` | 往返时延（适用时） |
-| `jitter_ms` | 抖动估计（适用时） |
-| `loss_ratio` | 丢包率（适用时） |
+| `connect_ms` | 连接建立耗时（可空） |
+| `tls_ms` | TLS 建立耗时（适用时，可空） |
+| `ttfb_ms` | 首字节时间（适用时，可空） |
+| `rtt_ms` | 往返时延 / URLTest 耗时（适用时，可空） |
+| `jitter_ms` | 抖动估计（适用时，可空） |
+| `loss_ratio` | 预留可空（Nullable）：仅在具备真实丢包/重传率观测来源时填写，严禁填 0 冒充 |
 | `bytes_received` | 有效接收字节数 |
 | `duration_ms` | 测量持续时间 |
 | `throughput_mbps` | 测量吞吐量 |

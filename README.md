@@ -5,8 +5,8 @@
 
 RouteMind 的目标不是单纯寻找 ping 值最低的代理节点，而是持续测量真实网络表现，理解不同节点在不同时间、目标服务和使用场景下的差异，并在可验证、可回退的前提下，为 Mihomo 代理环境推荐或执行更合适的路由。
 
-> **Project status: Proposal / Architecture planning**  
-> 当前阶段为项目启动与技术方案定义，尚未实现网络探测器、评分器或自动调度器。
+> **Project status: Phase 0 / Foundation Ready**  
+> 已完成架构关键问题源码级探索（见 `docs/ADR.md`）并落地零外部依赖的只读诊断适配器、双层节点匿名标识与 SQLite WAL 存储基座；尚未启用生产流量自动调度。
 
 ## 为什么做这个项目
 
@@ -45,8 +45,33 @@ RouteMind 将从用户自己的网络测量数据出发，建立可解释的节�
 
 - [项目提案与总体方案](docs/PROJECT_PROPOSAL.md)
 - [技术架构与数据设计](docs/ARCHITECTURE.md)
+- [架构决策记录（ADR：最优解推导与源码依据）](docs/ADR.md)
 - [分阶段路线图](docs/ROADMAP.md)
 - [项目检查点](PROJECT_STATE.md)
+
+## 快速运行（Windows 11 / 跨平台开箱即用）
+
+无需配置 `PYTHONPATH`，也无需安装任何第三方依赖，在仓库根目录直接用 `python routemind.py` 运行（兼容 Python 3.11 – 3.14+）：
+
+```powershell
+# 1. 先同步切换到工作分支（若首次克隆在 main 分支）
+git fetch origin
+git checkout arena/bbd4fde8-alaxee-routemind
+
+# 2. Phase 0：纯只读环境诊断（自动发现 Clash Party Windows Named Pipe，输出自动脱敏）
+python routemind.py diagnose --output reports/phase0_baseline.json
+
+# 3. Phase 1（Tier A）：执行受控并发延迟测量 + 被动 /connections 流量速率遥测并写入本地 SQLite WAL
+python routemind.py sample --cycles 1
+
+# 4. Phase 2 预备（Tier B）：生成可选、幂等、一键可回退的 Clash Party 本地回环探测旁路脚本
+python routemind.py render-bypass --output reports/routemind-probe-bypass.js
+
+# 5. 运行全部单元测试
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+> 若你也喜欢标准包安装方式，可执行一次 `python -m pip install -e .`，之后即可在任意目录直接运行 `routemind diagnose` 或 `python -m routemind diagnose`。
 
 ## 当前不做什么
 

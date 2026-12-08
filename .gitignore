@@ -1,0 +1,81 @@
+# =============================================================================
+# ALAXEE RouteMind — Security & Artifact Ignore Rules
+# =============================================================================
+# NEVER commit node credentials, subscription URLs, Controller secrets,
+# local SQLite databases, raw traffic/connection logs, or machine-specific reports.
+
+# Sensitive local runtime data & databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+data/
+runtime/
+state/
+logs/
+*.log
+
+# Diagnostic outputs & exports (keep only sanitized templates if ever needed)
+reports/
+diagnostics/
+*diagnosis*.json
+*diagnosis*.yaml
+*snapshot*.json
+smart_weight_data*.csv
+Model.bin
+
+# Secrets, credentials & local configs
+.env
+.env.*
+!.env.example
+*secret*
+*credential*
+config.local.*
+mihomo*.yaml
+profile*.yaml
+override*.yaml
+
+# Machine learning artifacts & datasets
+models/
+datasets/
+*.pkl
+*.joblib
+*.onnx
+*.lgb
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage/
+dist/
+build/
+*.egg-info/
+
+# Node / Frontend (if UI added in Phase 6)
+node_modules/
+.next/
+.vite/
+out/
+
+# Go / Rust (if native helper added later)
+target/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

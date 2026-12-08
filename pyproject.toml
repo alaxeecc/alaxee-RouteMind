@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "alaxee-routemind"
+version = "0.1.0"
+description = "Personal Adaptive Network Measurement, Evaluation, and Guarded Routing for Mihomo Environments"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+probe = [
+    "httpx[http2,socks]>=0.27.0",
+]
+ml = [
+    "numpy>=1.26.0",
+    "lightgbm>=4.3.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+    "mypy>=1.11.0",
+]
+
+[project.scripts]
+routemind = "routemind.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
