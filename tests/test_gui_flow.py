@@ -270,3 +270,20 @@ def test_gui_clear_history_requires_confirmation(monkeypatch):
 
     prepare(monkeypatch, scenario)
     assert app.launch() == 0
+
+
+def test_gui_check_runs_only_when_requested_and_does_not_expose_names(monkeypatch):
+    from routemind.diagnostics.selftest import Check, DiagnosticReport
+
+    checker = Mock(return_value=DiagnosticReport((Check('节点盘点', 'ok', '识别到 2 个候选节点。'),)))
+    def scenario(root, buttons):
+        checker.assert_not_called()
+        buttons['检查环境'].invoke()
+        root.tick()
+        checker.assert_called_once()
+        text = '\n'.join(w.config['textvariable'].get() for w in buttons['text_labels'])
+        assert '识别到 2 个候选节点' in text
+
+    prepare(monkeypatch, scenario)
+    monkeypatch.setattr(app, 'check_environment', checker)
+    assert app.launch() == 0

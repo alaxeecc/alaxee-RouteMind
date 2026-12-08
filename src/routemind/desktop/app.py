@@ -8,6 +8,7 @@ from routemind.adapter.client import ApiError, MihomoClient
 from routemind.adapter.overview import format_overview, get_overview
 from routemind.adapter.pipe import PipeError
 from routemind.desktop import tasks
+from routemind.diagnostics.selftest import check_environment, format_report
 from routemind.probe.activity import ActivityError
 from routemind.probe.guard import ProbeGuardError, active_probe
 from routemind.probe.repeat import RepeatResult
@@ -86,6 +87,8 @@ def launch() -> int:
     overview_button.grid(row=1, column=3, sticky='w')
     clear_button = ttk.Button(actions, text='清空本地历史')
     clear_button.grid(row=2, column=0, columnspan=2, sticky='w', pady=(8, 0))
+    check_button = ttk.Button(actions, text='检查环境')
+    check_button.grid(row=2, column=2, columnspan=2, sticky='w', pady=(8, 0))
     ttk.Label(frame, textvariable=status, wraplength=690).grid(
         row=7, column=0, columnspan=2, sticky='w', pady=(12, 12))
     ttk.Separator(frame).grid(row=8, column=0, columnspan=2, sticky='ew')
@@ -101,6 +104,7 @@ def launch() -> int:
         load_button.configure(state='disabled' if value else 'normal')
         overview_button.configure(state='disabled' if value else 'normal')
         clear_button.configure(state='disabled' if value else 'normal')
+        check_button.configure(state='disabled' if value else 'normal')
         sample_button.configure(state='normal' if not value and candidates else 'disabled')
         history_button.configure(state='normal' if not value and candidates else 'disabled')
         compare_button.configure(state='normal' if not value and len(candidates) >= 2 else 'disabled')
@@ -124,7 +128,7 @@ def launch() -> int:
         status.set({'inventory': '读取节点中…', 'sample': '正在测量，请稍候…',
                     'compare': '正在对照，请稍候…', 'history': '读取本地历史中…',
                     'save': '保存本地汇总中…', 'overview': '读取一次连接概况中…',
-                    'clear': '清空本地历史中…'}[kind])
+                    'clear': '清空本地历史中…', 'check': '正在只读检查环境…'}[kind])
         if kind != 'save':
             result.set('操作进行中，完成后显示结果。')
 
@@ -147,6 +151,9 @@ def launch() -> int:
 
     def load() -> None:
         start('inventory', lambda: tasks.candidate_names(MihomoClient()))
+
+    def check() -> None:
+        start('check', lambda: check_environment(MihomoClient()))
 
     def overview() -> None:
         start('overview', lambda: get_overview(MihomoClient()))
@@ -227,6 +234,9 @@ def launch() -> int:
                 elif kind == 'compare':
                     result.set(f'对照目标：{data[0]}\n' + tasks.format_comparison(data[1]))
                     status.set('对照完成；结果仅保留在本窗口。')
+                elif kind == 'check':
+                    result.set(format_report(data))
+                    status.set('检查完成；未自动测速或保存诊断。')
                 elif kind == 'overview':
                     result.set(format_overview(data))
                     status.set('本次连接概况已读取；不保存原始连接信息。')
@@ -264,6 +274,7 @@ def launch() -> int:
     target_selector.bind('<<ComboboxSelected>>', selection_changed)
     load_button.configure(command=load)
     overview_button.configure(command=overview)
+    check_button.configure(command=check)
     clear_button.configure(command=clear)
     sample_button.configure(command=sample)
     compare_button.configure(command=compare)

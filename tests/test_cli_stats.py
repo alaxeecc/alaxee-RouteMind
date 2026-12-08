@@ -83,3 +83,13 @@ def test_clear_history_confirmed_uses_local_database(monkeypatch, capsys):
     assert cli.main() == 0
     clear.assert_called_once_with('local-db')
     assert '2 条' in capsys.readouterr().out
+
+
+def test_cli_check_exit_code_reports_failure(monkeypatch, capsys):
+    from routemind.diagnostics.selftest import Check, DiagnosticReport
+
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'check'])
+    monkeypatch.setattr(cli, 'check_environment', lambda client: DiagnosticReport(
+        (Check('内核连接', 'error', '无法读取版本'),)))
+    assert cli.main() == 1
+    assert '需处理' in capsys.readouterr().out
