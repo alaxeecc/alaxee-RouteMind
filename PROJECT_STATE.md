@@ -35,5 +35,10 @@
 
 - Do not modify ALAXEE Start, Monitor, or Personal Intelligence repositories.
 - Do not modify Clash Party / Mihomo user configuration during Phase 0.
-- Do not trigger GitHub Actions as a required part of the initial work.
+- CI is optional for local development; Windows CI runs automatically on branch pushes and pull requests.
 - Do not store subscription URLs, node credentials, Controller secrets, or raw user traffic logs in Git.
+
+## Windows CI update
+
+- GitHub Actions run 48171272174 at commit `ec38e8a` passed on hosted Windows with Python 3.12 and 3.13, including actual cross-process mutex and local named-pipe round-trip tests. The Python 3.12 job also built the PyInstaller folder and confirmed its executable exists. The artifact was not run, uploaded, or retained as a deliverable.
+- This does not validate the GUI visually, the actual Clash Party/Mihomo Smart pipe, real traffic, or behavior on the user's Windows PC. Those remain pending.
