@@ -79,7 +79,7 @@ jobs:
         shell: pwsh
         run: |
           try { ./scripts/smoke-windows.ps1 } catch {
-            Write-Host "::error::Smoke test: $($_.Exception.Message)"
+            Write-Host "::error::Smoke test: $(($_.Exception.Message -replace "`r?`n", ' | '))"
             throw
           }
 
