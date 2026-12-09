@@ -812,3 +812,32 @@ def test_daily_history_respects_unsaved_confirmation_and_uses_selected_target(mo
 
     prepare(monkeypatch, scenario)
     assert app.launch() == 0
+
+
+def test_baseline_requires_consent_and_preserves_pending_when_declined(monkeypatch):
+    from routemind.adapter.baseline import BaselineSnapshot, GroupSelection
+
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a'])
+    monkeypatch.setattr(app.tasks, 'sample', lambda *a, **kw: RepeatResult((10,), 0))
+    reader = Mock(return_value=BaselineSnapshot((GroupSelection('group', 'Selector', 'node'),), 1))
+    monkeypatch.setattr(app, 'get_baseline', reader)
+
+    def scenario(root, buttons):
+        buttons['查看当前代理组'].invoke()
+        reader.assert_not_called()
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        buttons['查看当前代理组'].invoke()
+        reader.assert_not_called()
+        assert buttons['保存本次 A 的结果'].config['state'] == 'normal'
+        buttons['confirm'] = True
+        buttons['查看当前代理组'].invoke()
+        root.tick()
+        reader.assert_called_once()
+        assert 'group（Selector）：内核上报当前项 node' in buttons['output'].text
+        assert '不证明实际流量经过' in buttons['output'].text
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0

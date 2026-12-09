@@ -3,6 +3,7 @@ import argparse
 import sys
 from datetime import UTC, datetime
 
+from routemind.adapter.baseline import format_baseline, get_baseline
 from routemind.adapter.client import ApiError, MihomoClient
 from routemind.adapter.inventory import classify, require_candidate
 from routemind.adapter.overview import format_overview, get_overview
@@ -46,6 +47,8 @@ def main() -> int:
     sub.add_parser('version', help='读取内核版本')
     sub.add_parser('gui', help='打开手动只读桌面预览')
     sub.add_parser('overview', help='读取一次连接数量和汇总，不存明文')
+    baseline = sub.add_parser('routing-baseline', help='只读查看当前代理组快照，不测速或切换')
+    baseline.add_argument('--show-names', action='store_true', help='仅在本机显示敏感组名和当前项')
     sub.add_parser('check', help='只读检查运行环境，不主动测速')
     nodes = sub.add_parser('nodes', help='列出节点名称和类型（仅在本机显示）')
     nodes.add_argument('--show-names', action='store_true', help='明确允许在终端显示节点名')
@@ -111,6 +114,8 @@ def main() -> int:
             return 1 if report.has_errors else 0
         elif args.command == 'overview':
             print(format_overview(get_overview(client)))
+        elif args.command == 'routing-baseline':
+            print(format_baseline(get_baseline(client), show_names=args.show_names))
         elif args.command == 'nodes':
             proxies = client.proxies()
             print(f'条目数: {len(proxies)}')

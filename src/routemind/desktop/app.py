@@ -4,6 +4,7 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+from routemind.adapter.baseline import format_baseline, get_baseline
 from routemind.adapter.client import ApiError, MihomoClient
 from routemind.adapter.overview import format_overview, get_overview
 from routemind.adapter.pipe import PipeError
@@ -138,6 +139,8 @@ def launch() -> int:
     help_button.grid(row=4, column=2, columnspan=2, sticky='w', pady=(8, 0))
     daily_button = ttk.Button(actions, text='每日记录 A', state='disabled')
     daily_button.grid(row=5, column=0, columnspan=2, sticky='w', pady=(8, 0))
+    baseline_button = ttk.Button(actions, text='查看当前代理组')
+    baseline_button.grid(row=5, column=2, columnspan=2, sticky='w', pady=(8, 0))
     ttk.Label(frame, textvariable=status, wraplength=690).grid(
         row=7, column=0, columnspan=2, sticky='w', pady=(12, 12))
     ttk.Separator(frame).grid(row=8, column=0, columnspan=2, sticky='ew')
@@ -173,6 +176,7 @@ def launch() -> int:
         clear_button.configure(state='disabled' if value else 'normal')
         check_button.configure(state='disabled' if value else 'normal')
         help_button.configure(state='disabled' if value else 'normal')
+        baseline_button.configure(state='disabled' if value else 'normal')
         sample_button.configure(state='normal' if not value and candidates else 'disabled')
         history_button.configure(state='normal' if not value and candidates else 'disabled')
         compare_button.configure(state='normal' if not value and len(candidates) >= 2 else 'disabled')
@@ -208,7 +212,8 @@ def launch() -> int:
                     'matrix': '正在逐一检查三个目标，约半分钟以上…',
                     'target_history': '读取各目标的本地历史中…',
                     'pair_history': '读取两节点的本地历史中…',
-                    'daily_history': '读取每日本地记录中…'}[kind])
+                    'daily_history': '读取每日本地记录中…',
+                    'baseline': '只读获取当前代理组快照…'}[kind])
         if kind != 'save':
             result.set('操作进行中，完成后显示结果。')
 
@@ -244,6 +249,14 @@ def launch() -> int:
 
     def load() -> None:
         start('inventory', lambda: tasks.candidate_names(MihomoClient()))
+
+    def baseline() -> None:
+        confirmed = messagebox.askyesno(
+            '查看当前代理组',
+            '将读取一次内核代理列表，在本窗口显示代理组名称和内核上报的当前项。\n'
+            '这些名称可能敏感，请勿分享截图；不会测速、保存或切换。继续吗？', parent=root)
+        if confirmed:
+            start('baseline', lambda: get_baseline(MihomoClient()))
 
     def check() -> None:
         start('check', lambda: check_environment(MihomoClient()))
@@ -394,6 +407,9 @@ def launch() -> int:
                 elif kind == 'check':
                     result.set(format_report(data))
                     status.set('检查完成；未自动测速或保存诊断。')
+                elif kind == 'baseline':
+                    result.set(format_baseline(data, show_names=True))
+                    status.set('已读取一次代理组快照；未测速或切换。')
                 elif kind == 'overview':
                     result.set(format_overview(data))
                     status.set('本次连接概况已读取；不保存原始连接信息。')
@@ -454,6 +470,7 @@ def launch() -> int:
     target_selector.bind('<<ComboboxSelected>>', selection_changed)
     load_button.configure(command=load)
     overview_button.configure(command=overview)
+    baseline_button.configure(command=baseline)
     check_button.configure(command=check)
     help_button.configure(command=help_info)
     clear_button.configure(command=clear)
