@@ -24,7 +24,8 @@ def main(path: Path) -> int:
         failed += 1
         name = f"{case.get('classname', '')}::{case.get('name', '')}"[:300]
         detail = failure.get('message', 'See CI log for details.')[:1200]
-        print(f'::error::{escape(name)}: {escape(detail)}')
+        trace = (failure.text or '')[-3500:]
+        print(f'::error::{escape(name)}: {escape(detail)}%0A{escape(trace)}')
         if failed >= 10:
             break
     if not failed:

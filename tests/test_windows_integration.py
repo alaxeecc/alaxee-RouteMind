@@ -11,6 +11,22 @@ import pytest
 pytestmark = pytest.mark.skipif(sys.platform != 'win32', reason='requires native Windows')
 
 
+def _run_isolated_tk(case: str) -> bool:
+    """Run each native Tk test in a fresh, time-limited interpreter."""
+    if os.environ.get('ROUTEMIND_NATIVE_TK_CASE') == case:
+        return False
+    env = dict(os.environ)
+    env['ROUTEMIND_NATIVE_TK_CASE'] = case
+    command = [sys.executable, '-m', 'pytest', '-q', '-s', f'{Path(__file__).resolve()}::{case}']
+    try:
+        child = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60, check=False)
+    except subprocess.TimeoutExpired as exc:
+        out = (exc.stdout or b'').decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else exc.stdout
+        pytest.fail(f'Native Tk test timed out; last output: {(out or "")[-2000:]}')
+    assert child.returncode == 0, f'Native Tk test failed: {(child.stdout + child.stderr)[-3500:]}'
+    return True
+
+
 def test_named_mutex_excludes_another_process():
     from routemind.probe.guard import ProbeGuardError, active_probe
 
@@ -169,6 +185,8 @@ def test_named_pipe_stall_times_out_and_cancels():
 
 
 def test_native_tk_window_starts_and_closes_without_core(monkeypatch):
+    if _run_isolated_tk('test_native_tk_window_starts_and_closes_without_core'):
+        return
     import tkinter
 
     from routemind.desktop import app
@@ -290,6 +308,8 @@ def test_windows_cli_sample_end_to_end_against_fake_pipe(monkeypatch, tmp_path, 
 
 
 def test_native_tk_manual_save_and_history_with_fake_core(monkeypatch, tmp_path):
+    if _run_isolated_tk('test_native_tk_manual_save_and_history_with_fake_core'):
+        return
     import time
     import tkinter
     from contextlib import nullcontext
@@ -375,6 +395,8 @@ def test_native_tk_manual_save_and_history_with_fake_core(monkeypatch, tmp_path)
 
 
 def test_native_tk_small_high_dpi_window_can_scroll_all_actions(monkeypatch):
+    if _run_isolated_tk('test_native_tk_small_high_dpi_window_can_scroll_all_actions'):
+        return
     import tkinter
 
     from routemind.desktop import app
@@ -408,19 +430,7 @@ def test_native_tk_small_high_dpi_window_can_scroll_all_actions(monkeypatch):
 
 
 def test_native_desktop_full_flow_with_fake_windows_pipe(monkeypatch, tmp_path):
-    # A separate process both isolates Tcl from earlier Tk tests and bounds any
-    # low-level Windows pipe/Tcl hang. It is still a native Windows integration test.
-    if os.environ.get('ROUTEMIND_GUI_E2E_CHILD') != '1':
-        env = dict(os.environ)
-        env['ROUTEMIND_GUI_E2E_CHILD'] = '1'
-        command = [sys.executable, '-m', 'pytest', '-q', '-s',
-                   f'{Path(__file__).resolve()}::test_native_desktop_full_flow_with_fake_windows_pipe']
-        try:
-            child = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60, check=False)
-        except subprocess.TimeoutExpired as exc:
-            out = (exc.stdout or b'').decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else exc.stdout
-            pytest.fail(f'GUI integration child timed out; last output: {(out or "")[-1200:]}')
-        assert child.returncode == 0, f'GUI integration child failed: {(child.stdout + child.stderr)[-2000:]}'
+    if _run_isolated_tk('test_native_desktop_full_flow_with_fake_windows_pipe'):
         return
 
     import json
