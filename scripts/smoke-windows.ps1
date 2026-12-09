@@ -26,13 +26,13 @@ if (-not (Test-Path -LiteralPath $cliExe -PathType Leaf)) { throw 'Console execu
 $previousPythonUtf8 = $env:PYTHONUTF8
 try {
     $env:PYTHONUTF8 = '1'
-    $helpText = & $cliExe --help | Out-String
+    $helpText = & $cliExe --help 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0 -or $helpText -notmatch '\bshadow\b') {
-        throw 'Console executable help failed or shadow command is missing.'
+        throw "Console executable help failed (exit $LASTEXITCODE): $($helpText.Substring(0, [Math]::Min($helpText.Length, 1200)))"
     }
-    $shadowHelp = & $cliExe shadow --help | Out-String
+    $shadowHelp = & $cliExe shadow --help 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0 -or $shadowHelp -notmatch '\-\-target') {
-        throw 'Console shadow help failed.'
+        throw "Console shadow help failed (exit $LASTEXITCODE): $($shadowHelp.Substring(0, [Math]::Min($shadowHelp.Length, 1200)))"
     }
 } finally {
     $env:PYTHONUTF8 = $previousPythonUtf8
