@@ -84,6 +84,7 @@ type raceRec struct {
 	Smart  float64   `json:"s"`
 	Winner string    `json:"w,omitempty"` // 空 = Smart 赢
 	Raced  bool      `json:"r,omitempty"` // 叫了替补
+	IDM    int8      `json:"d,omitempty"` // 第 18 版：0 = 不知道，1 = IDM 没在下载，2 = IDM 正在大量下载
 }
 
 type Racer struct {
@@ -92,6 +93,7 @@ type Racer struct {
 	logf    func(string, ...any)
 	now     func() time.Time
 	backups func() []string // 替补节点名（顺序对应 PathPorts[1:]；"" = 这个位置没有）
+	IDMBusy func() bool     // IDM 此刻在不在大量下载（dlwatch.go Busy）
 
 	mu     sync.Mutex
 	ring   []float64 // 最近 Smart 一路的回应时间（毫秒），用来定叫替补的时机
@@ -569,6 +571,12 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 			return
 		}
 		rec := raceRec{At: r.now(), Smart: -1, Raced: raced}
+		if r.IDMBusy != nil {
+			rec.IDM = 1
+			if r.IDMBusy() {
+				rec.IDM = 2
+			}
+		}
 		if win != nil {
 			rec.Actual = ms(win.ttfb)
 			rec.Winner = paths[win.i].key
@@ -681,6 +689,7 @@ func (r *Racer) Report() string {
 	actualSlow, smartSlow, smartDead, raced, backupWin := 0, 0, 0, 0, 0
 	wins := map[string]int{}
 	var eveA, dayA, eveS, dayS []float64
+	var busyA, idleA, eveAll, otherAll []float64
 	for _, x := range recs {
 		a, s := x.Actual, x.Smart
 		if a < 0 {
@@ -704,6 +713,17 @@ func (r *Racer) Report() string {
 		if x.Winner != "" {
 			backupWin++
 			wins[x.Winner]++
+		}
+		switch x.IDM {
+		case 2:
+			busyA = append(busyA, a)
+		case 1:
+			idleA = append(idleA, a)
+		}
+		if h := x.At.Local().Hour(); h >= 19 {
+			eveAll = append(eveAll, a)
+		} else {
+			otherAll = append(otherAll, a)
 		}
 		if h := x.At.Local().Hour(); h >= 19 {
 			eveA, eveS = append(eveA, a), append(eveS, s)
@@ -763,6 +783,27 @@ func (r *Racer) Report() string {
 			fmt.Fprintf(&b, "    - 晚上明显变慢：晚上 7 点以后一般 %s，白天 %s（只用 Smart 分别是 %s、%s）。这是 Cloudflare 晚高峰拥堵，换节点只能部分缓解。\r\n",
 				sec(e), sec(d), sec(percentile(eveS, 0.5)), sec(percentile(dayS, 0.5)))
 		}
+	}
+	// 第 18 版：卡住的网页集中在什么时候——IDM 下载时？晚上？用来分清「IDM 抢了网速」和「晚高峰」。
+	slowPct := func(xs []float64) float64 {
+		k := 0
+		for _, v := range xs {
+			if v >= slow {
+				k++
+			}
+		}
+		return pct(k, len(xs))
+	}
+	if len(busyA) >= 30 && len(idleA) >= 30 {
+		fmt.Fprintf(&b, "    - IDM 在下载时：%d 条网页连接，超过 %s的 %.1f%%，90%% 在 %s内；IDM 没在下载时：%d 条，%.1f%%，%s。\r\n",
+			len(busyA), sec(slow), slowPct(busyA), sec(percentile(busyA, 0.9)), len(idleA), slowPct(idleA), sec(percentile(idleA, 0.9)))
+		if sb, si := slowPct(busyA), slowPct(idleA); sb >= 2*si && sb-si >= 1 {
+			b.WriteString("      → IDM 下载时网页卡住明显更多：很可能是 IDM 同时开的连接太多、把线路占满了。IDM 只同时下 1 个文件、「默认最大连接数」不超过 16 能缓解。\r\n")
+		}
+	}
+	if len(eveAll) >= 30 && len(otherAll) >= 30 {
+		fmt.Fprintf(&b, "    - 晚上 7 点以后：%d 条，超过 %s的 %.1f%%；其他时间：%d 条，%.1f%%。\r\n",
+			len(eveAll), sec(slow), slowPct(eveAll), len(otherAll), slowPct(otherAll))
 	}
 	return b.String()
 }

@@ -38,7 +38,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "17"
+const Version = "18"
 
 func main() {
 	var (
@@ -157,6 +157,7 @@ func runBackground(cfg Config, once bool) {
 		rc := NewRacer(DefaultRaceConfig(), cfg.DataDir, logger.Printf, e.RaceBackups)
 		e.statusExtra = func() string { return rc.Report() + "\r\n" + dl.Report() }
 		e.raceLat = rc.NodeLatency
+		rc.IDMBusy = dl.Busy
 		go rc.Run(ctx)
 		go rc.WakeEntrances(ctx, func() *Ctl { return e.ctl })
 	}
@@ -183,7 +184,7 @@ func interactive(cfg Config, self string) {
 			return
 		}
 		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
-			"这一版：IDM 的下载池改按「真实下载时每条连接有多快」挑节点（以前按 3 秒测速成绩，测速快的不一定真下载快）；量出来明显慢的自动换掉，不关任何连接。测速成绩和网页体检都保留。\n\n请换上覆写 v19（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
+			"这一版：网页体检分开统计「IDM 在下载时」和「没在下载时」、「晚上」和「其他时间」网页卡住的比例，查清网页变慢是 IDM 抢了网速还是晚高峰。下载池仍按真实下载速度挑节点，不关任何连接。测速成绩和网页体检都保留。\n\n请换上覆写 v19（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
 		return
 	}
 	if instanceRunning() {

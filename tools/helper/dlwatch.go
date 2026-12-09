@@ -152,7 +152,9 @@ type DLWatch struct {
 	MaxConns  int                   `json:"max_conns"`  // IDM 同时最多几条连接
 	Rel       map[string]*dlRel     `json:"rel"`        // 第 17 版：每个节点在真实下载里「每条连接有多快」（相对同一下载里最快的节点）
 	relAt     time.Time
-	allCum    int64 // IDM 累计字节（不存盘，只用来算合计速度）
+	allCum    int64   // IDM 累计字节（不存盘，只用来算合计速度）
+	nowRate   float64 // IDM 最近几秒的合计速度
+	nowAt     time.Time
 	lastCum   int64
 	recent    []dlSample
 }
@@ -320,9 +322,11 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 	}
 	if n := len(w.recent); n >= 2 {
 		if sec := w.recent[n-1].at.Sub(w.recent[0].at).Seconds(); sec >= 4 {
-			if r := float64(w.recent[n-1].cum-w.recent[0].cum) / sec; r > w.PeakTotal {
+			r := float64(w.recent[n-1].cum-w.recent[0].cum) / sec
+			if r > w.PeakTotal {
 				w.PeakTotal = r
 			}
+			w.nowRate, w.nowAt = r, now
 		}
 	}
 	for h, n := range hostConns {
@@ -544,6 +548,13 @@ func (w *DLWatch) RelOf(n string) (float64, int) {
 		return 0, 0
 	}
 	return r.V, r.N
+}
+
+// Busy：IDM 此刻是不是在大量下载（最近几秒合计 ≥ 256 KB/s）。网页体检用它比较「IDM 下载时」和「没下载时」网页有多快（第 18 版）。
+func (w *DLWatch) Busy() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.now().Sub(w.nowAt) < 10*time.Second && w.nowRate >= 256<<10
 }
 
 func (w *DLWatch) pausedCount(now time.Time) int {

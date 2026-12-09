@@ -306,3 +306,27 @@ func TestRaceNodeLatency(t *testing.T) {
 		t.Fatal("Smart path must not be scored as a node")
 	}
 }
+
+// 第 18 版：分开统计 IDM 下载时 / 没下载时、晚上 / 其他时间。
+func TestRaceReportSplits(t *testing.T) {
+	r := NewRacer(DefaultRaceConfig(), t.TempDir(), t.Logf, nil)
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local)
+	r.now = func() time.Time { return now }
+	for i := 0; i < 200; i++ {
+		rec := raceRec{At: now.Add(-time.Duration(i) * 5 * time.Minute), Actual: 600, Smart: 700, IDM: 1}
+		if i%2 == 0 {
+			rec.IDM = 2
+			if i%10 == 0 { // IDM 下载时 10% 卡住
+				rec.Actual, rec.Smart = 6000, 6000
+			}
+		}
+		r.recs = append([]raceRec{rec}, r.recs...)
+	}
+	rep := r.Report()
+	t.Log("\n" + rep)
+	for _, want := range []string{"IDM 在下载时：100 条", "超过 5.0 秒的 20.0%", "IDM 没在下载时：100 条，0.0%", "IDM 下载时网页卡住明显更多", "晚上 7 点以后"} {
+		if !strings.Contains(rep, want) {
+			t.Errorf("report missing %q", want)
+		}
+	}
+}
