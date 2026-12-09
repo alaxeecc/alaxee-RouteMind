@@ -54,3 +54,4 @@
 - Windows CLI 打包验证曾在 CI `48214018062`、`48214215542`、`48214426553` 失败；定位到重定向输出使用 cp1252，无法输出中文帮助。CLI 入口已配置 UTF-8 输出并补充测试，修复尚待 Windows CI 验证。此前旧 GUI 预览不受此次新增 CLI 打包结果证明影响。
 - Follow-up Windows CI [48214633230](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48214633230) at `71161f7` passed 3.12/3.13, including building the independent console executable and checking its `--help` / `shadow --help` output after UTF-8 fix. This smoke test does not connect to real Clash Party or validate the shadow policy's effectiveness.
 - 手动 `shadow` 现在锁定本批首次发现的管道名称（每次请求重新发现并核对）并限制整个实验最多 120 秒；遇到管道变化或时间过期/异常停止，不输出建议。管道名称无法认证对端，同名重建与发现/连接竞争仍存在，已发请求不保证立即停止；此改动尚未在用户环境实测。
+- Windows 自动化新增影子实验的真实命名管道与模拟控制器联调：验证管道绑定、当前组选候选、八次模拟结果和建议生成，测试跳过实际等待与流量采样，不访问真实网络或 Clash Party；需以对应 CI 结果为准。

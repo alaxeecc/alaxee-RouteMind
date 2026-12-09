@@ -578,3 +578,85 @@ def test_native_desktop_full_flow_with_fake_windows_pipe(monkeypatch, tmp_path):
     assert not server_errors
     assert requests == ['/proxies', '/proxies', *(['/connections', '/connections', '/proxies',
                                                    '/proxies/fake-node/delay'] * 3)]
+
+
+def test_windows_shadow_against_real_pipe_and_fake_controller(monkeypatch):
+    """Real Windows pipe, real pinned transport and decision core; no real network."""
+    import json
+    from unittest.mock import Mock
+    from urllib.parse import urlsplit
+
+    import pywintypes
+    import win32file
+    import win32pipe
+
+    from routemind.adapter import pipe
+    from routemind.adapter.client import MihomoClient
+    from routemind.policy.shadow import run_shadow
+    from routemind.probe.guard import active_probe
+
+    path = rf'\\.\pipe\RouteMind-shadow-{uuid.uuid4().hex}'
+    inventory = {'proxies': {
+        'current': {'type': 'Vless'}, 'alternate': {'type': 'Trojan'},
+        'group': {'type': 'Selector', 'all': ['current', 'alternate'], 'now': 'current'},
+    }}
+    requests = []
+    errors = []
+    handles = []
+    threads = []
+
+    def serve(handle):
+        try:
+            try:
+                win32pipe.ConnectNamedPipe(handle, None)
+            except pywintypes.error as exc:
+                if exc.winerror != 535:
+                    raise
+            _, request = win32file.ReadFile(handle, 65536)
+            method, target, version = bytes(request).decode('ascii').split('\r\n', 1)[0].split(' ')
+            assert method == 'GET' and version == 'HTTP/1.0'
+            requests.append(target)
+            endpoint = urlsplit(target).path
+            if endpoint == '/proxies':
+                response = inventory
+            elif endpoint in ('/proxies/current/delay', '/proxies/alternate/delay'):
+                response = {'delay': 500 if endpoint == '/proxies/current/delay' else 100}
+            else:
+                raise AssertionError('unexpected endpoint')
+            body = json.dumps(response).encode('utf-8')
+            win32file.WriteFile(handle, b'HTTP/1.0 200 OK\r\nContent-Length: ' +
+                                str(len(body)).encode('ascii') + b'\r\n\r\n' + body)
+            win32file.FlushFileBuffers(handle)
+        except Exception as exc:  # noqa: BLE001 - report worker failure after cleanup
+            errors.append(exc)
+        finally:
+            handle.Close()
+
+    try:
+        for _ in range(19):
+            handles.append(win32pipe.CreateNamedPipe(
+                path, win32pipe.PIPE_ACCESS_DUPLEX,
+                win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_READMODE_BYTE | win32pipe.PIPE_WAIT,
+                19, 65536, 65536, 0, None,
+            ))
+        for handle in handles:
+            thread = threading.Thread(target=serve, args=(handle,), daemon=True)
+            threads.append(thread)
+            thread.start()
+        monkeypatch.setattr(pipe, 'discover_pipe', lambda: path)
+        with active_probe():
+            client = MihomoClient(pipe.pinned_transport())
+            gate = Mock()
+            outcome = run_shadow(client, 'group', 'gstatic-http', gate=gate, wait=lambda _: None,
+                                 choose=lambda options: options[0])
+        assert outcome.advice.candidate == 'B'
+        assert gate.check.call_count == 8
+        assert len(requests) == 19
+        assert sum('/delay?' in request for request in requests) == 8
+        assert not errors
+    finally:
+        for handle, thread in zip(handles, threads, strict=True):
+            if thread.is_alive():
+                handle.Close()
+        for thread in threads:
+            thread.join(timeout=3)
