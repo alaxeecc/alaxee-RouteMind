@@ -93,3 +93,14 @@ def format_matrix_attempts(matrix: TargetMatrix) -> str:
         lines.append(f"第 {index} 次：{LABELS.get(item.target_key, '未知目标')}，{value}")
     lines.append('各目标依次测量，并非同时；本次多目标检查不保存。')
     return '\n'.join(lines)
+
+
+def format_measurement_caveats(results: tuple[RepeatResult, ...]) -> str:
+    """Explain what the controller reports without inferring target or node faults."""
+    lines = [
+        '延迟是内核返回的测速值，并非下载速度或对目标网页内容的独立验证。',
+        'HTTP 408/504 是控制接口的响应状态，不等同于目标网站的 HTTP 状态。',
+    ]
+    if any(result.failures for result in results):
+        lines.append('存在超时响应：中位数排除了这些请求，成功次数不同时不宜直接比较中位数。')
+    return '\n'.join(lines)

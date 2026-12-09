@@ -19,6 +19,7 @@ from routemind.reporting import (
     format_comparison_rounds,
     format_history_pair,
     format_matrix_attempts,
+    format_measurement_caveats,
     format_sample_attempts,
     format_target_history,
 )
@@ -160,6 +161,7 @@ def main() -> int:
             if round_text:
                 print(round_text)
             print('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
+            print(format_measurement_caveats((comparison.a, comparison.b)))
             print('只反映本次同目标的延迟；样本少、目标单一，不代表速度或长期排名。')
         elif args.command == 'check-targets':
             print('将顺序访问三个固定目标各两次，约半分钟以上；每次测前读取连接信息，不切换、不保存。',
@@ -178,6 +180,7 @@ def main() -> int:
             details = format_matrix_attempts(matrix_result)
             if details:
                 print(details)
+            print(format_measurement_caveats(tuple(item.result for item in matrix_result.results)))
             print('不同目标不可混为统一分数；结果不能代表下载速度或长期表现。')
         elif args.command == 'compare-history':
             pair_result = summarize_pair(default_path(), args.node_a, args.node_b, args.days, target=args.target)
@@ -236,6 +239,7 @@ def main() -> int:
             if details:
                 print(details)
             print('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
+            print(format_measurement_caveats((result,)))
         return 0
     except KeyboardInterrupt:
         print('\n已取消；不保存结果。', file=sys.stderr)

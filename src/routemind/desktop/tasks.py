@@ -14,6 +14,7 @@ from routemind.probe.targets import DEFAULT_TARGET, TARGETS
 from routemind.reporting import (
     format_comparison_rounds,
     format_matrix_attempts,
+    format_measurement_caveats,
     format_sample_attempts,
 )
 from routemind.store.local import NodeSummary
@@ -115,6 +116,7 @@ def format_matrix(matrix_result: TargetMatrix) -> str:
     if details:
         lines.append(details)
     lines.append('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
+    lines.append(format_measurement_caveats(tuple(item.result for item in matrix_result.results)))
     lines.append('目标不同不可混成统一分数；不能代表下载速度或长期表现。')
     return '\n'.join(lines)
 
@@ -126,7 +128,8 @@ def format_sample(result: RepeatResult) -> str:
             f'HTTP 408/504 {result.failures} 次，成功样本中位数 {median}\n'
             + (details + '\n' if details else '') +
             '中位数只包含成功请求；HTTP 408/504 不等于节点故障。\n'
-            '只代表本次同一目标的延迟，不代表下载速度或长期排名。')
+            '只代表本次同一目标的延迟，不代表下载速度或长期排名。\n'
+            + format_measurement_caveats((result,)))
 
 
 def format_comparison(comparison: Comparison) -> str:
@@ -140,6 +143,7 @@ def format_comparison(comparison: Comparison) -> str:
     if round_text:
         lines.append(round_text)
     lines.append('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
+    lines.append(format_measurement_caveats((comparison.a, comparison.b)))
     lines.append('仅反映本次同一目标的延迟，不代表下载速度或长期排名。')
     return '\n'.join(lines)
 
