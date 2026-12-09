@@ -405,3 +405,142 @@ def test_native_tk_small_high_dpi_window_can_scroll_all_actions(monkeypatch):
     root.after(300, inspect)
     assert app.launch() == 0
     assert not errors, str(errors)
+
+
+def test_native_desktop_full_flow_with_fake_windows_pipe(monkeypatch, tmp_path):
+    import json
+    import time
+    import tkinter
+    from urllib.parse import parse_qs, urlsplit
+
+    import pywintypes
+    import win32file
+    import win32pipe
+
+    from routemind.adapter import pipe
+    from routemind.desktop import app, tasks
+    from routemind.store.local import summarize_node
+
+    path = rf'\\.\pipe\RouteMind-gui-e2e-{uuid.uuid4().hex}'
+    server_errors = []
+    requests = []
+    handles = []
+    threads = []
+    root = tkinter.Tk()
+    root.withdraw()
+    monkeypatch.setattr(tkinter, 'Tk', lambda: root)
+    monkeypatch.setattr(pipe, 'discover_pipe', lambda: path)
+    db = tmp_path / 'gui-e2e.db'
+    monkeypatch.setattr(app, 'default_path', lambda: db)
+    real_wait = tasks._wait
+    # Keep genuine one-second traffic sampling, but shorten the inter-probe wait
+    # in this isolated fake-controller test; no real target is contacted.
+    monkeypatch.setattr(tasks, '_wait', lambda stop, seconds: real_wait(stop, seconds) if seconds < 5 else None)
+
+    def server(handle):
+        try:
+            try:
+                win32pipe.ConnectNamedPipe(handle, None)
+            except pywintypes.error as exc:
+                if exc.winerror != 535:
+                    raise
+            _, raw = win32file.ReadFile(handle, 65536)
+            method, target, version = bytes(raw).decode('ascii').split('\r\n', 1)[0].split(' ')
+            assert method == 'GET' and version == 'HTTP/1.0'
+            parsed = urlsplit(target)
+            requests.append(parsed.path)
+            if parsed.path == '/proxies':
+                data = {'proxies': {'fake-node': {'type': 'Vless'}}}
+            elif parsed.path == '/connections':
+                data = {'uploadTotal': 0, 'downloadTotal': 0, 'connections': [], 'memory': 0}
+            elif parsed.path == '/proxies/fake-node/delay':
+                assert parse_qs(parsed.query) == {
+                    'timeout': ['5000'], 'url': ['http://www.gstatic.com/generate_204']}
+                data = {'delay': 123}
+            else:
+                raise AssertionError('unexpected endpoint')
+            body = json.dumps(data).encode('utf-8')
+            response = b'HTTP/1.0 200 OK\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body
+            win32file.WriteFile(handle, response)
+            win32file.FlushFileBuffers(handle)
+        except Exception as exc:  # noqa: BLE001 - report test server failures after cleanup
+            server_errors.append(exc)
+        finally:
+            handle.Close()
+
+    errors = []
+    stage = ['load']
+    saw_progress = []
+    deadline = time.monotonic() + 30
+
+    def descendants(widget):
+        for child in widget.winfo_children():
+            yield child
+            yield from descendants(child)
+
+    def tick():
+        try:
+            assert time.monotonic() < deadline, f'timed out at {stage[0]}'
+            widgets = list(descendants(root))
+            buttons = {w.cget('text'): w for w in widgets if w.winfo_class() == 'TButton'}
+            labels = [w for w in widgets if w.winfo_class() == 'TLabel' and w.cget('textvariable')]
+            texts = [root.getvar(w.cget('textvariable')) for w in labels]
+            text_widgets = [w for w in widgets if w.winfo_class() == 'Text']
+            texts += [w.get('1.0', 'end-1c') for w in text_widgets]
+            if any('准备第' in text for text in texts):
+                saw_progress.append(True)
+            if stage[0] == 'load':
+                buttons['读取节点'].invoke()
+                stage[0] = 'wait_load'
+            elif stage[0] == 'wait_load' and str(buttons['测量节点 A'].cget('state')) == 'normal':
+                buttons['测量节点 A'].invoke()
+                stage[0] = 'wait_sample'
+            elif stage[0] == 'wait_sample' and str(buttons['保存本次 A 的结果'].cget('state')) == 'normal':
+                assert any('成功 3/3' in text and '123 毫秒' in text for text in texts)
+                buttons['保存本次 A 的结果'].invoke()
+                stage[0] = 'wait_save'
+            elif stage[0] == 'wait_save' and any('已保存本次汇总' in text for text in texts):
+                buttons['查看 A 的历史'].invoke()
+                stage[0] = 'wait_history'
+            elif stage[0] == 'wait_history' and any('本地统计读取完成' in text for text in texts):
+                assert any('成功 3/3' in text and '123 毫秒' in text for text in texts)
+                stage[0] = 'done'
+                root.destroy()
+                return
+            root.after(50, tick)
+        except Exception as exc:  # noqa: BLE001 - report GUI callback errors to pytest
+            errors.append(exc)
+            root.destroy()
+
+    try:
+        for _ in range(14):
+            handles.append(win32pipe.CreateNamedPipe(
+                path, win32pipe.PIPE_ACCESS_DUPLEX,
+                win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_READMODE_BYTE | win32pipe.PIPE_WAIT,
+                14, 65536, 65536, 0, None,
+            ))
+        for handle in handles:
+            thread = threading.Thread(target=server, args=(handle,), daemon=True)
+            threads.append(thread)
+            thread.start()
+        root.after(200, tick)
+        assert app.launch() == 0
+        assert not errors, str(errors)
+        assert stage[0] == 'done' and saw_progress
+        summary = summarize_node(db, 'fake-node')
+        assert (summary.runs, summary.attempts, summary.successes, summary.latest_median_ms) == (1, 3, 3, 123)
+    finally:
+        deadline = time.monotonic() + 5
+        for thread in threads:
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+        for index, handle in enumerate(handles):
+            if index >= len(threads) or threads[index].is_alive():
+                handle.Close()
+        try:
+            root.destroy()
+        except tkinter.TclError:
+            pass  # Already destroyed after the GUI callback completed.
+    assert not any(thread.is_alive() for thread in threads)
+    assert not server_errors
+    assert requests == ['/proxies', '/proxies', *(['/connections', '/connections', '/proxies',
+                                                   '/proxies/fake-node/delay'] * 3)]
