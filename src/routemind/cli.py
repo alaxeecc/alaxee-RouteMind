@@ -12,6 +12,7 @@ from routemind.adapter.pipe import PipeError
 from routemind.diagnostics.selftest import check_environment, format_report
 from routemind.policy.group_baseline import BaselineError, format_group_comparison, read_selector
 from routemind.policy.manual_advice import evaluate, format_advice
+from routemind.policy.shadow import run_shadow
 from routemind.probe.activity import ActivityError, ActivityGate
 from routemind.probe.compare import compare_nodes
 from routemind.probe.guard import ProbeGuardError, active_probe
@@ -72,6 +73,10 @@ def main() -> int:
     compare_parser.add_argument('--timeout', type=int, default=5000, help='单次超时毫秒，默认 5000')
     compare_parser.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET,
                                 help='固定测试目标，默认 gstatic-http')
+    shadow = sub.add_parser('shadow', help='手动将当前节点与一个随机候选作只读试验，不切换')
+    shadow.add_argument('group', help='Selector 组名称（敏感，不要分享）')
+    shadow.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET, help='固定测试目标')
+    shadow.add_argument('--show-names', action='store_true', help='仅在本机显示当前和候选节点名称')
     matrix = sub.add_parser('check-targets', help='手动检查同一节点对三个固定目标的延迟')
     matrix.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
     sub.add_parser('history', help='读取本机最近的去标识化样本汇总')
@@ -159,6 +164,23 @@ def main() -> int:
                 target_name = next((k for k, v in TARGET_IDS.items() if v == target_id), '未知目标')
                 print(f'{when}  目标 {target_name}  节点ID前缀 {node_id[:12]}  {successes}/{attempted} 成功  '
                       f'HTTP 408/504: {timeouts}  成功样本中位数: {median_text}')
+        elif args.command == 'shadow':
+            print(f'手动影子实验：目标 {args.target}；随机选一个候选，共最多 8 次测速，不切换、不保存。',
+                  flush=True)
+            with active_probe():
+                shadow_result = run_shadow(client, args.group, args.target, gate=ActivityGate(client))
+            print('A 是内核上报的当前项；B 是从同组候选中随机抽取的一项，不代表最佳候选。')
+            if args.show_names:
+                for label, name in (('A', shadow_result.current), ('B', shadow_result.alternate)):
+                    shown = safe_terminal_text(name[:120]) + ('…' if len(name) > 120 else '')
+                    print(f'{label}：{shown}')
+                print('节点名称可能敏感，请勿分享输出。')
+            print(format_comparison_rounds(shadow_result.comparison))
+            print(format_advice(shadow_result.advice, group_checked=True))
+            if shadow_result.advice.candidate is not None:
+                relation = '与当前项一致' if shadow_result.advice.candidate == 'A' else '与当前项不同'
+                print(f'试验建议{relation}；不是自动切换指令。')
+            print('只对照了一个随机候选，不代表已找到组内最佳节点。')
         elif args.command == 'compare':
             if args.group is not None and not args.advice:
                 raise ValueError('指定代理组须同时启用 --advice；未发起测速。')

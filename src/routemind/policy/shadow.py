@@ -1,0 +1,75 @@
+"""One bounded, explicit shadow experiment against the current Selector member."""
+import secrets
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from time import sleep
+from typing import Any
+
+from routemind.adapter.client import MihomoClient
+from routemind.adapter.inventory import classify
+from routemind.policy.group_baseline import BaselineError, read_selector
+from routemind.policy.manual_advice import Advice, evaluate
+from routemind.probe.activity import ActivityGate
+from routemind.probe.compare import Comparison, compare_nodes
+from routemind.probe.preflight import check_before_probe
+from routemind.probe.targets import TARGETS
+
+
+@dataclass(frozen=True, repr=False)
+class ShadowResult:
+    """Sensitive names are kept only in memory and omitted from repr."""
+    current: str
+    alternate: str
+    comparison: Comparison
+    advice: Advice
+
+
+def run_shadow(
+    client: MihomoClient,
+    group: str,
+    target: str,
+    *,
+    gate: ActivityGate,
+    wait: Callable[[float], None] = sleep,
+    choose: Callable[[Sequence[str]], str] = secrets.choice,
+) -> ShadowResult:
+    """Sample one random direct alternative against the current node, without writing.
+
+    Caller acquires the session-local active-probe guard. Sampling an alternative
+    is not a ranking and the policy is not calibrated or suitable for execution.
+    """
+    if not group or target not in TARGETS:
+        raise BaselineError('请选择代理组和支持的固定测试目标。')
+    proxies = client.proxies()
+    value = proxies.get(group)
+    if not isinstance(value, dict) or not isinstance(value.get('type'), str) or value['type'].lower() != 'selector':
+        raise BaselineError('无法确认直接选择节点的 Selector 组，未发起测速。')
+    current = value.get('now')
+    members = value.get('all')
+    if (not isinstance(current, str) or not current or not isinstance(members, list)
+            or any(not isinstance(item, str) or not item for item in members)
+            or len(set(members)) != len(members)):
+        raise BaselineError('代理组当前项或成员无效，未发起测速。')
+    candidates = {entry.name for entry in classify(proxies) if entry.category == 'candidate'}
+    if current not in candidates or current not in members:
+        raise BaselineError('组当前项不是可直接测量的候选节点，未发起测速。')
+    alternatives = sorted(name for name in members if name != current and name in candidates)
+    if not alternatives:
+        raise BaselineError('组内没有其他可直接测量的候选节点，未发起测速。')
+    alternate = choose(alternatives)
+    if alternate not in alternatives:
+        raise BaselineError('无法选择候选节点，未发起测速。')
+    baseline = read_selector(proxies, group, current, alternate)
+
+    def before_each() -> None:
+        def validate_inventory(inventory: dict[str, Any]) -> None:
+            if read_selector(inventory, group, current, alternate) != baseline:
+                raise BaselineError('代理组当前项或成员发生变化；本次对照已停止，不作建议。')
+
+        check_before_probe(client, gate, current, alternate, validate_inventory=validate_inventory)
+
+    comparison = compare_nodes(client, current, alternate, TARGETS[target], rounds=4,
+                               timeout_ms=5000, wait=wait, before_each=before_each)
+    if read_selector(client.proxies(), group, current, alternate) != baseline:
+        raise BaselineError('代理组当前项或成员发生变化；本次对照已停止，不作建议。')
+    return ShadowResult(current, alternate, comparison, evaluate(comparison))
