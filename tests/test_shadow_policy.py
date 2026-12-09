@@ -74,6 +74,7 @@ def test_shadow_cli_defaults_to_no_names_no_control(monkeypatch, capsys):
     client.proxies.return_value = inventory()
     client.delay.side_effect = [500, 100, 100, 500, 500, 100, 100, 500]
     monkeypatch.setattr(cli, 'MihomoClient', lambda: client)
+    monkeypatch.setattr(cli, '_shadow_client', lambda: client)
     monkeypatch.setattr(cli, 'active_probe', nullcontext)
     monkeypatch.setattr(cli, 'ActivityGate', lambda _: gate)
     monkeypatch.setattr(cli, 'run_shadow', lambda *a, **kw: run_shadow(*a, wait=lambda _: None, **kw))
@@ -115,6 +116,7 @@ def test_shadow_cli_only_shows_sanitized_names_on_request(monkeypatch, capsys):
     client.proxies.return_value = data
     client.delay.return_value = 100
     monkeypatch.setattr(cli, 'MihomoClient', lambda: client)
+    monkeypatch.setattr(cli, '_shadow_client', lambda: client)
     monkeypatch.setattr(cli, 'active_probe', nullcontext)
     monkeypatch.setattr(cli, 'ActivityGate', lambda _: Mock())
     monkeypatch.setattr(cli, 'run_shadow', lambda *a, **kw: run_shadow(*a, wait=lambda _: None, **kw))
@@ -124,3 +126,36 @@ def test_shadow_cli_only_shows_sanitized_names_on_request(monkeypatch, capsys):
     assert 'A：current\\u000a' in output
     assert 'B：alternative' in output
     assert '节点名称可能敏感' in output
+
+
+@pytest.mark.parametrize('times', [[100, 99], [0, float('nan')], [0, 120.1]])
+def test_shadow_stale_or_invalid_clock_stops_before_active_requests(times):
+    client, gate = Mock(), Mock()
+    client.proxies.return_value = inventory()
+    with pytest.raises(BaselineError, match='计时异常'):
+        run_shadow(client, 'group', 'gstatic-http', gate=gate, wait=lambda _: None,
+                   choose=lambda options: options[0], clock=Mock(side_effect=times))
+    client.delay.assert_not_called()
+
+
+def test_slow_preflight_expires_before_first_delay():
+    client, gate = Mock(), Mock()
+    client.proxies.return_value = inventory()
+    with pytest.raises(BaselineError, match='用时过长'):
+        run_shadow(client, 'group', 'gstatic-http', gate=gate, wait=lambda _: None,
+                   choose=lambda options: options[0], clock=Mock(side_effect=[0, 119, 121]))
+    client.delay.assert_not_called()
+    gate.check.assert_called_once_with()
+
+
+def test_final_slow_response_discards_entire_advice():
+    client, gate = Mock(), Mock()
+    client.proxies.return_value = inventory()
+    client.delay.return_value = 100
+    # One initial time + two checks per preflight; next check occurs after last response.
+    clock = Mock(side_effect=[0] + [1] * 16 + [121])
+    with pytest.raises(BaselineError, match='用时过长'):
+        run_shadow(client, 'group', 'gstatic-http', gate=gate, wait=lambda _: None,
+                   choose=lambda options: options[0], clock=clock)
+    assert client.delay.call_count == 8
+    assert client.proxies.call_count == 10  # No final snapshot or result returned.

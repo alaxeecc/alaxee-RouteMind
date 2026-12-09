@@ -1,8 +1,9 @@
 """One bounded, explicit shadow experiment against the current Selector member."""
+import math
 import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from time import sleep
+from time import monotonic, sleep
 from typing import Any
 
 from routemind.adapter.client import MihomoClient
@@ -13,6 +14,8 @@ from routemind.probe.activity import ActivityGate
 from routemind.probe.compare import Comparison, compare_nodes
 from routemind.probe.preflight import check_before_probe
 from routemind.probe.targets import TARGETS
+
+MAX_EXPERIMENT_SECONDS = 120.0
 
 
 @dataclass(frozen=True, repr=False)
@@ -32,6 +35,7 @@ def run_shadow(
     gate: ActivityGate,
     wait: Callable[[float], None] = sleep,
     choose: Callable[[Sequence[str]], str] = secrets.choice,
+    clock: Callable[[], float] = monotonic,
 ) -> ShadowResult:
     """Sample one random direct alternative against the current node, without writing.
 
@@ -40,6 +44,9 @@ def run_shadow(
     """
     if not group or target not in TARGETS:
         raise BaselineError('请选择代理组和支持的固定测试目标。')
+    start = clock()
+    if not math.isfinite(start):
+        raise BaselineError('无法确认实验计时，未发起测速。')
     proxies = client.proxies()
     value = proxies.get(group)
     if not isinstance(value, dict) or not isinstance(value.get('type'), str) or value['type'].lower() != 'selector':
@@ -61,15 +68,24 @@ def run_shadow(
         raise BaselineError('无法选择候选节点，未发起测速。')
     baseline = read_selector(proxies, group, current, alternate)
 
+    def check_age() -> None:
+        elapsed = clock() - start
+        if not math.isfinite(elapsed) or not 0 <= elapsed <= MAX_EXPERIMENT_SECONDS:
+            raise BaselineError('实验用时过长或计时异常；本次对照已停止，不作建议。')
+
     def before_each() -> None:
+        check_age()
         def validate_inventory(inventory: dict[str, Any]) -> None:
             if read_selector(inventory, group, current, alternate) != baseline:
                 raise BaselineError('代理组当前项或成员发生变化；本次对照已停止，不作建议。')
 
         check_before_probe(client, gate, current, alternate, validate_inventory=validate_inventory)
+        check_age()  # Preflight itself may take too long.
 
     comparison = compare_nodes(client, current, alternate, TARGETS[target], rounds=4,
                                timeout_ms=5000, wait=wait, before_each=before_each)
+    check_age()
     if read_selector(client.proxies(), group, current, alternate) != baseline:
         raise BaselineError('代理组当前项或成员发生变化；本次对照已停止，不作建议。')
+    check_age()  # The final baseline read must also fit the window.
     return ShadowResult(current, alternate, comparison, evaluate(comparison))

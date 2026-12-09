@@ -4,6 +4,7 @@ import sys
 from datetime import UTC, datetime
 from typing import Any
 
+from routemind.adapter import pipe
 from routemind.adapter.baseline import format_baseline, get_baseline
 from routemind.adapter.client import ApiError, MihomoClient
 from routemind.adapter.inventory import classify, require_candidate
@@ -43,6 +44,11 @@ from routemind.store.local import (
 from routemind.terminal import safe_terminal_text
 
 TARGET = TARGETS[DEFAULT_TARGET]
+
+
+def _shadow_client() -> MihomoClient:
+    """Pin the pipe name only for the lifetime of one manual experiment."""
+    return MihomoClient(pipe.pinned_transport())
 
 
 def main() -> int:
@@ -168,7 +174,9 @@ def main() -> int:
             print(f'手动影子实验：目标 {args.target}；随机选一个候选，共最多 8 次测速，不切换、不保存。',
                   flush=True)
             with active_probe():
-                shadow_result = run_shadow(client, args.group, args.target, gate=ActivityGate(client))
+                shadow_client = _shadow_client()
+                shadow_result = run_shadow(shadow_client, args.group, args.target,
+                                           gate=ActivityGate(shadow_client))
             print('A 是内核上报的当前项；B 是从同组候选中随机抽取的一项，不代表最佳候选。')
             if args.show_names:
                 for label, name in (('A', shadow_result.current), ('B', shadow_result.alternate)):

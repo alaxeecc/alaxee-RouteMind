@@ -4,6 +4,7 @@ import io
 import os
 import re
 import time
+from collections.abc import Callable
 from http.client import HTTPException, HTTPResponse
 
 MAX_RESPONSE = 8 * 1024 * 1024
@@ -51,13 +52,15 @@ def parse_response(raw: bytes) -> tuple[int, bytes]:
         raise PipeError("控制器响应格式无效或不完整。") from exc
 
 
-def get(path: str, timeout: float = 10.0) -> tuple[int, bytes]:
+def get(path: str, timeout: float = 10.0, *, expected_pipe: str | None = None) -> tuple[int, bytes]:
     """Send a single GET; rediscover each time, never follow redirects or write settings."""
     if not path.startswith("/") or "\r" in path or "\n" in path or not path.isascii():
         raise ValueError("invalid request path")
     if timeout <= 0:
         raise ValueError("timeout must be positive")
     pipe = discover_pipe()
+    if expected_pipe is not None and pipe != expected_pipe:
+        raise PipeError("检测到控制器管道变化，本次实验已停止。")
     # Imported only on Windows so parsing and application logic can be tested elsewhere.
     import pywintypes
     import win32con
@@ -137,3 +140,17 @@ def get(path: str, timeout: float = 10.0) -> tuple[int, bytes]:
     finally:
         if handle is not None:
             handle.Close()
+
+
+def pinned_transport() -> Callable[[str, float], tuple[int, bytes]]:
+    """Bind one experiment to the discovered name; this does not authenticate it.
+
+    Rediscovery before every request rejects a changed or ambiguous endpoint.
+    A race or reuse of the same pipe name remains possible.
+    """
+    initial = discover_pipe()
+
+    def request(path: str, timeout: float) -> tuple[int, bytes]:
+        return get(path, timeout, expected_pipe=initial)
+
+    return request
