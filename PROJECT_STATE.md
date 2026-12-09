@@ -1,32 +1,28 @@
-# PROJECT_STATE
+# 项目当前状态
 
-- Project: ALAXEE RouteMind
-- Updated: 2026-11-22
-- Stage: Project initiation / proposal drafted
-- Current goal: Establish a personal adaptive network measurement and routing system for Mihomo-compatible environments.
-- Current baseline target: Windows 11 + Clash Party 2.0.4 + Mihomo-compatible core.
-- Repository: Not yet created on GitHub (creation blocked by current tool access; see handoff note outside this file).
-- Branch / SHA: Not applicable; no remote repository exists yet.
+本页记录仓库现状；具体运行情况应以用户电脑上的状态报告和 Clash Party 为准。
 
-## Completed
+## 当前版本
 
-- Selected project name: ALAXEE RouteMind.
-- Drafted README, project proposal, architecture/data design, and phased roadmap.
-- Defined read-only-first integration, scenario-aware measurement, local-first data storage, shadow evaluation, and guarded route control.
-- Reviewed and scoped a minimal implementation path for the preferred-node feature (`docs/PREFERRED_NODE_MVP_REVIEW.md`): reuse the Mihomo per-node delay API instead of building probe transports; 2 tables; single-process stdlib CLI; no ML and no auto-switch in MVP-1.
+- 仓库：测速助手 **v22**，覆写 **v22**；Windows 程序在 `tools/helper/release/`。
+- 目标环境：Windows + Clash Party / Smart 内核；自动选择节点、保护正常浏览和正在下载的文件。
+- v22 主要简化安装和状态查看，并关闭 Smart 的 CSV 数据收集；分流逻辑沿用 v21。
+- 助手可本机提供覆写；首次需要在 Clash Party 导入一次，后续按提示刷新。详情见 [使用说明](docs/USER_GUIDE.md)。
+- 当前架构、模块和已知限制见 [仓库梳理](docs/REPOSITORY_REVIEW.md)。过时的提案和冗长旧版本记录已清理；关键教训见 [环境摘要](docs/ENV_FINDINGS.md)，完整历史可在 Git 中查阅。
 
-## Next
+## 已验证与未验证
 
-1. Create a private GitHub repository named `Alaxee-RouteMind`.
-2. Commit the initial documentation set.
-3. Run a read-only environment diagnosis of the installed Clash Party / Mihomo Smart Core.
-4. Confirm the exact local Controller API and data collection capabilities before implementing the adapter.
-5. Environment findings recorded (merged config had only `MATCH,PROXY` — no domestic direct; v4 override adds CN-direct, Cloudflare-IP → CF-SITES smart group, health-check 300→900s; requires turning off Clash Party auto Smart override; VPS-A (IP blocked in China) revived via Cloudflare Tunnel — installed & self-check passed 2026-11-22, v5 applied, VPS-A-CF 397 ms from China; 优选入口 timed out → removed in v6; user reported "always VPS but VPS slow" → v7 removes all policy-priority & CF-SITES; v8→v9: IDM→下载加速 = fallback[VPS-轮流 (round-robin over own VPS), SMART-NEXUS] (user: manual VPS downloads fast, Smart slow) + GEOSITE geolocation-!cn rule, v9 rejected by user (fixed VPS preference) → v10 + download-speed helper `tools/helper/` (Go exe; measures real throughput of every node via probe listener 127.0.0.1:47890, steers IDM/video groups to the top 3, falls back to Smart; e2e-tested in sandbox, Windows pipe discovery untested — see ENV_FINDINGS §8.15), validated with real mihomo 1.19.34 -t: tools/vps/cf-tunnel-setup.sh + override v5; self-training LightGBM deprioritized because training labels are Smart's own formula weights — see ENV_FINDINGS §8) in `docs/ENV_FINDINGS.md` (Smart is in auto mode; 88-node pool: ~21 fast nodes at 51–105 ms, everything else 173 ms+, including ~18 Cloudflare-style Pages nodes; Clash Party's auto Smart override may redirect all group-targeted rules to the Smart group — confirmed mostly harmless for this config: no url-test groups and no direct/ad-block/AI groups, PROXY and MANUAL-SELECT already point to SMART-NEXUS). Priority override `overrides/smart-priority.js` (v2: also targets url-test/load-balance groups, since Clash Party converts them to smart only after user overrides run). User confirmed ~85 of 88 nodes are Cloudflare Workers/Pages; only ~3 non-CF nodes; node-selection upside is capped by shared CF limits (see ENV_FINDINGS §5).
-6. Decide MVP-1 vs MVP-2 scope, then implement `routemind/` per `docs/PREFERRED_NODE_MVP_REVIEW.md`.
+- 有 Go 单元测试及使用模拟网络、Mihomo 的联调工具。过往在测试环境验证过 v21 直连竞速和 v22 本机覆写接口；这些不能代替真实 Windows 环境验证。
+- 尚未确认用户是否安装 v22、是否成功导入和启用，以及 v21/v22 在用户网络上的实际表现。
+- 网页体检只反映一部分连接的首次回应，不能单独证明完整页面体验，也不能可靠解释所有慢的原因。详见仓库梳理。
+- v22 的 Clash Party 远程导入、刷新、Windows 弹窗和 VPS 信息自动读取仍需在真实环境验证。旧覆写不要在确认新覆写工作前删除。
 
-## Safety constraints
+## 下一步
 
-- Do not modify ALAXEE Start, Monitor, or Personal Intelligence repositories.
-- Do not modify Clash Party / Mihomo user configuration during Phase 0.
-- Do not trigger GitHub Actions as a required part of the initial work.
-- Do not store subscription URLs, node credentials, Controller secrets, or raw user traffic logs in Git.
+1. 用户正常使用后，如方便提供状态报告截图；先核对版本、样本量、覆盖范围及可能包含的敏感信息，再评估，不要求用户判断细微体感。
+2. 优先核实真正的可用性、安全性和测量偏差；不凭统计数字推断根因或承诺无感加速。
+3. 查看完整清单：[仓库梳理](docs/REPOSITORY_REVIEW.md)。
+
+## 安全约束
+
+不修改其他 ALAXEE 仓库，不直接修改 Clash Party / Mihomo 用户配置；不触发 GitHub Actions；不把订阅、节点凭据、控制接口密钥、原始访问记录或真实节点资料提交到 Git。不要默认关闭正在进行的 IDM 下载连接。
