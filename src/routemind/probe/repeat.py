@@ -9,11 +9,18 @@ from routemind.probe.targets import DEFAULT_TARGET, TARGETS
 
 
 @dataclass(frozen=True)
+class RepeatAttempt:
+    delay_ms: int | None
+    timeout_status: int | None = None
+
+
+@dataclass(frozen=True)
 class RepeatResult:
     delays_ms: tuple[int, ...]
     failures: int
     target: str = TARGETS[DEFAULT_TARGET]
     timeout_ms: int = 5000
+    attempts: tuple[RepeatAttempt, ...] = ()  # In-memory only; old summaries have no sequence.
 
     @property
     def median_ms(self) -> float | None:
@@ -43,6 +50,7 @@ def repeat_delay(
     if not 100 <= timeout_ms <= 30000:
         raise ValueError('超时须在 100–30000 毫秒之间。')
     delays = []
+    attempts = []
     failures = 0
     for index in range(count):
         if index:
@@ -50,9 +58,12 @@ def repeat_delay(
         if before_each is not None:
             before_each()
         try:
-            delays.append(client.delay(name, url, timeout_ms))
+            delay = client.delay(name, url, timeout_ms)
+            delays.append(delay)
+            attempts.append(RepeatAttempt(delay))
         except HTTPStatusError as exc:
             if exc.status not in (408, 504):
                 raise
             failures += 1
-    return RepeatResult(tuple(delays), failures, url, timeout_ms)
+            attempts.append(RepeatAttempt(None, exc.status))
+    return RepeatResult(tuple(delays), failures, url, timeout_ms, tuple(attempts))

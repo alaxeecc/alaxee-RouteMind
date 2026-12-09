@@ -2,6 +2,7 @@
 from datetime import UTC, datetime
 
 from routemind.probe.compare import Comparison, ComparisonAttempt
+from routemind.probe.repeat import RepeatResult
 from routemind.store.local import HistoryPair, TargetHistory
 
 LABELS = {'gstatic-http': 'Google HTTP', 'gstatic-https': 'Google HTTPS',
@@ -55,4 +56,21 @@ def format_comparison_rounds(comparison: Comparison) -> str:
         lines.append(f'第 {index} 轮（{order}）：A {attempt(round_result.a)}；B {attempt(round_result.b)}')
     if lines:
         lines.append('同轮请求先后进行，并非同时；短时网络波动可能影响结果。')
+    return '\n'.join(lines)
+
+
+def format_sample_attempts(result: RepeatResult) -> str:
+    """Show ordered in-memory evidence, without reconstructing old aggregates."""
+    if not result.attempts:
+        return ''
+    lines = ['本次各次结果（按顺序，仅本次显示）：']
+    for index, attempt in enumerate(result.attempts, 1):
+        if attempt.delay_ms is not None:
+            value = f'{attempt.delay_ms} 毫秒'
+        elif attempt.timeout_status in (408, 504):
+            value = f'HTTP {attempt.timeout_status}'
+        else:
+            value = '无结果'
+        lines.append(f'第 {index} 次：{value}')
+    lines.append('保存仅包含汇总，不包含各次结果。')
     return '\n'.join(lines)

@@ -44,3 +44,20 @@ def test_invalid_limits_never_probe(kwargs):
     with pytest.raises(ValueError):
         repeat_delay(client, 'private', TARGET, **kwargs)
     client.delay.assert_not_called()
+
+
+def test_ordered_attempts_display_without_persisted_detail():
+    from routemind.desktop.tasks import format_sample
+    from routemind.probe.repeat import RepeatAttempt, RepeatResult
+    from routemind.reporting import format_sample_attempts
+
+    client = Mock()
+    client.delay.side_effect = [100, HTTPStatusError(408), 300, HTTPStatusError(504)]
+    result = repeat_delay(client, 'private', TARGET, count=4, interval=2, wait=lambda _: None)
+    assert result.attempts == (RepeatAttempt(100), RepeatAttempt(None, 408),
+                               RepeatAttempt(300), RepeatAttempt(None, 504))
+    text = format_sample(result)
+    assert '第 1 次：100 毫秒\n第 2 次：HTTP 408\n第 3 次：300 毫秒\n第 4 次：HTTP 504' in text
+    assert '保存仅包含汇总' in text
+    assert 'private' not in text
+    assert format_sample_attempts(RepeatResult((100,), 1)) == ''

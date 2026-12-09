@@ -15,7 +15,12 @@ from routemind.probe.matrix import ROUNDS, check_targets
 from routemind.probe.preflight import check_before_probe
 from routemind.probe.repeat import repeat_delay
 from routemind.probe.targets import DEFAULT_TARGET, TARGET_IDS, TARGETS
-from routemind.reporting import format_comparison_rounds, format_history_pair, format_target_history
+from routemind.reporting import (
+    format_comparison_rounds,
+    format_history_pair,
+    format_sample_attempts,
+    format_target_history,
+)
 from routemind.store.local import (
     StoreError,
     clear_history,
@@ -221,6 +226,9 @@ def main() -> int:
                 print(f'成功样本延迟中位数: {result.median_ms:g} ms')
             else:
                 print('没有成功样本，无法计算中位数。')
+            details = format_sample_attempts(result)
+            if details:
+                print(details)
             print('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
         return 0
     except KeyboardInterrupt:
