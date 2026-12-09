@@ -9,6 +9,7 @@ from routemind.adapter.inventory import classify, require_candidate
 from routemind.adapter.overview import format_overview, get_overview
 from routemind.adapter.pipe import PipeError
 from routemind.diagnostics.selftest import check_environment, format_report
+from routemind.policy.manual_advice import evaluate, format_advice
 from routemind.probe.activity import ActivityError, ActivityGate
 from routemind.probe.compare import compare_nodes
 from routemind.probe.guard import ProbeGuardError, active_probe
@@ -61,6 +62,8 @@ def main() -> int:
     compare_parser = sub.add_parser('compare', help='手动比较两个候选节点，不保存、不切换')
     compare_parser.add_argument('node_a', help='第一个节点名称')
     compare_parser.add_argument('node_b', help='第二个节点名称')
+    compare_parser.add_argument('--advice', action='store_true',
+                                help='试验性仅建议：必须 --rounds 4、超时 5000，不切换')
     compare_parser.add_argument('--rounds', type=int, default=2, help='每个节点次数，1–5，默认 2')
     compare_parser.add_argument('--interval', type=float, default=5, help='测量间隔秒，5–60，默认 5')
     compare_parser.add_argument('--timeout', type=int, default=5000, help='单次超时毫秒，默认 5000')
@@ -154,6 +157,8 @@ def main() -> int:
                 print(f'{when}  目标 {target_name}  节点ID前缀 {node_id[:12]}  {successes}/{attempted} 成功  '
                       f'HTTP 408/504: {timeouts}  成功样本中位数: {median_text}')
         elif args.command == 'compare':
+            if args.advice and (args.rounds != 4 or args.timeout != 5000):
+                raise ValueError('试验建议须指定 --rounds 4 和超时 5000；未发起测速。')
             print(f'手动对照目标: {args.target}；每次测速前读取连接信息（仅使用流量汇总），最多 10 次，不切换、不保存。',
                   flush=True)
             with active_probe():
@@ -174,6 +179,8 @@ def main() -> int:
             print('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
             print(format_measurement_caveats((comparison.a, comparison.b)))
             print('只反映本次同目标的延迟；样本少、目标单一，不代表速度或长期排名。')
+            if args.advice:
+                print(format_advice(evaluate(comparison)))
         elif args.command == 'check-targets':
             print('将顺序访问三个固定目标各两次，约半分钟以上；每次测前读取连接信息，不切换、不保存。',
                   flush=True)
