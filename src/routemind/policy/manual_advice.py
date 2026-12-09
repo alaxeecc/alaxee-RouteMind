@@ -62,7 +62,7 @@ def evaluate(comparison: Comparison) -> Advice:
     return Advice(candidate, '单一目标的本批延迟满足试验阈值。', n, wins_a, wins_b, delta)
 
 
-def format_advice(advice: Advice) -> str:
+def format_advice(advice: Advice, *, group_checked: bool = False) -> str:
     if advice.candidate is None:
         headline = f'试验建议：不作选择。{advice.reason}'
     else:
@@ -72,5 +72,7 @@ def format_advice(advice: Advice) -> str:
         lines.append(f'逐轮较低延迟次数：A {advice.wins_a}/{advice.rounds}，B {advice.wins_b}/{advice.rounds}；'
                      f'配对差值中位数（B 减 A）：{advice.median_difference_ms:g} 毫秒。')
     lines.append('仅基于本次单目标延迟；阈值尚未校准，不代表网页、视频或下载体验。')
-    lines.append('两次请求不同时，旧助手及网络波动可能影响结果；没有读取当前组或自动切换。')
+    lines.append('两次请求不同时，旧助手及网络波动可能影响结果；没有自动切换。'
+                 if group_checked else
+                 '两次请求不同时，旧助手及网络波动可能影响结果；没有读取当前组或自动切换。')
     return '\n'.join(lines)
