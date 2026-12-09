@@ -408,6 +408,21 @@ def test_native_tk_small_high_dpi_window_can_scroll_all_actions(monkeypatch):
 
 
 def test_native_desktop_full_flow_with_fake_windows_pipe(monkeypatch, tmp_path):
+    # A separate process both isolates Tcl from earlier Tk tests and bounds any
+    # low-level Windows pipe/Tcl hang. It is still a native Windows integration test.
+    if os.environ.get('ROUTEMIND_GUI_E2E_CHILD') != '1':
+        env = dict(os.environ)
+        env['ROUTEMIND_GUI_E2E_CHILD'] = '1'
+        command = [sys.executable, '-m', 'pytest', '-q', '-s',
+                   f'{Path(__file__).resolve()}::test_native_desktop_full_flow_with_fake_windows_pipe']
+        try:
+            child = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60, check=False)
+        except subprocess.TimeoutExpired as exc:
+            out = (exc.stdout or b'').decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else exc.stdout
+            pytest.fail(f'GUI integration child timed out; last output: {(out or "")[-1200:]}')
+        assert child.returncode == 0, f'GUI integration child failed: {(child.stdout + child.stderr)[-2000:]}'
+        return
+
     import json
     import time
     import tkinter
@@ -449,6 +464,7 @@ def test_native_desktop_full_flow_with_fake_windows_pipe(monkeypatch, tmp_path):
             assert method == 'GET' and version == 'HTTP/1.0'
             parsed = urlsplit(target)
             requests.append(parsed.path)
+            print(f'fake GUI server: {len(requests)} {parsed.path}', flush=True)
             if parsed.path == '/proxies':
                 data = {'proxies': {'fake-node': {'type': 'Vless'}}}
             elif parsed.path == '/connections':
@@ -470,6 +486,7 @@ def test_native_desktop_full_flow_with_fake_windows_pipe(monkeypatch, tmp_path):
 
     errors = []
     stage = ['load']
+    closed = []
     saw_progress = []
     deadline = time.monotonic() + 30
 
@@ -505,12 +522,16 @@ def test_native_desktop_full_flow_with_fake_windows_pipe(monkeypatch, tmp_path):
             elif stage[0] == 'wait_history' and any('本地统计读取完成' in text for text in texts):
                 assert any('成功 3/3' in text and '123 毫秒' in text for text in texts)
                 stage[0] = 'done'
+                print('fake GUI: finished', flush=True)
                 root.destroy()
+                closed.append(True)
                 return
             root.after(50, tick)
         except Exception as exc:  # noqa: BLE001 - report GUI callback errors to pytest
+            print(f'fake GUI failed at {stage[0]}: {exc}', flush=True)
             errors.append(exc)
             root.destroy()
+            closed.append(True)
 
     try:
         for _ in range(14):
@@ -524,7 +545,9 @@ def test_native_desktop_full_flow_with_fake_windows_pipe(monkeypatch, tmp_path):
             threads.append(thread)
             thread.start()
         root.after(200, tick)
+        print('fake GUI: launching', flush=True)
         assert app.launch() == 0
+        print(f'fake GUI: exited at {stage[0]}', flush=True)
         assert not errors, str(errors)
         assert stage[0] == 'done' and saw_progress
         summary = summarize_node(db, 'fake-node')
@@ -536,10 +559,11 @@ def test_native_desktop_full_flow_with_fake_windows_pipe(monkeypatch, tmp_path):
         for index, handle in enumerate(handles):
             if index >= len(threads) or threads[index].is_alive():
                 handle.Close()
-        try:
-            root.destroy()
-        except tkinter.TclError:
-            pass  # Already destroyed after the GUI callback completed.
+        if not closed:
+            try:
+                root.destroy()
+            except tkinter.TclError:
+                pass
     assert not any(thread.is_alive() for thread in threads)
     assert not server_errors
     assert requests == ['/proxies', '/proxies', *(['/connections', '/connections', '/proxies',
