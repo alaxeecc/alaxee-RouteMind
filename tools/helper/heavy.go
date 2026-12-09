@@ -394,7 +394,7 @@ func (h *Heavy) Run(ctx context.Context) {
 	if n := len(h.List()); n > 0 {
 		h.logf("已记住的网站：大流量 %d 个，均衡 %d 个", len(h.List(ClassHeavy)), len(h.List(ClassMedium)))
 	}
-	fails, polls := 0, 0
+	fails := 0
 	lastSave := h.now()
 	t := time.NewTicker(h.cfg.Poll)
 	defer t.Stop()
@@ -424,12 +424,6 @@ func (h *Heavy) Run(ctx context.Context) {
 		}
 		fails = 0
 		if h.Direct != nil {
-			if polls%30 == 0 { // 大约每分钟看一次 TUN 开没开
-				if on, err := h.ctl.TunEnabled(); err == nil {
-					h.Direct.SetTun(on)
-				}
-			}
-			polls++
 			h.Direct.Observe(conns)
 			if h.Direct.TakeChanged() {
 				h.mu.Lock()

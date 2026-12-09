@@ -96,6 +96,7 @@ type Racer struct {
 	IDMBusy func() bool     // IDM 此刻在不在大量下载（dlwatch.go Busy）
 
 	trouble map[string]*troubleSite // direct.go：经代理打不开的网站（只在内存里，不存盘）
+	Direct  *Direct                 // direct.go：直连竞速（第 21 版）
 
 	mu     sync.Mutex
 	ring   []float64 // 最近 Smart 一路的回应时间（毫秒），用来定叫替补的时机
@@ -350,7 +351,7 @@ func readHello(c net.Conn, br *bufio.Reader, wait time.Duration) ([]byte, bool) 
 	return buf, true
 }
 
-func pipe(client net.Conn, cbr *bufio.Reader, up net.Conn, first []byte) {
+func pipe(client net.Conn, cbr io.Reader, up net.Conn, first []byte) {
 	if len(first) > 0 {
 		if _, err := client.Write(first); err != nil {
 			return
@@ -471,6 +472,11 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 	if site == "" {
 		site = host
 	}
+	// 第 21 版：直连验证通过的网站，同时走直连（放在第 2 位，和第 1 位一起出发）
+	useDirect := r.Direct != nil && r.Direct.Leg(site, host)
+	if useDirect {
+		paths = append([]racePath{paths[0], {port: r.Direct.cfg.Port, key: KeyDirect}}, paths[1:]...)
+	}
 	hedge := r.hedgeDelay(site)
 	if medium && hedge == 0 {
 		hedge = r.cfg.HedgeDefault
@@ -514,6 +520,10 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 	}
 	next, pending := 1, 1
 	launch(0)
+	if useDirect {
+		launch(1)
+		next, pending = 2, 2
+	}
 	if hedge == 0 {
 		for ; next < len(paths); next++ {
 			launch(next)
@@ -563,12 +573,23 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 			}
 		}
 	}
-	raced := next > 1
+	raced := next > 1 && !(useDirect && next == 2) // 直连那一路不算「叫替补」
 	if debugRace && win != nil {
 		r.logf("竞速调试：%s 叫替补等 %v，%d 路，赢家 %q %v", site, hedge, next, paths[win.i].key, win.ttfb)
 	}
 	finish := func() {
 		r.nodeOutcomes(paths, own)
+		if useDirect {
+			si := -1
+			for i, p := range paths {
+				if p.key == "" {
+					si = i
+				}
+			}
+			known := si >= 0 && own[si] != 0
+			bad := known && (own[si] < 0 || ttfb[si] == 0 || ttfb[si] > troubleAfter)
+			r.Direct.Result(site, own[1], bad, known, false)
+		}
 		r.noteTrouble(site, host, win == nil || win.ttfb > troubleAfter)
 		if medium { // 体检报告只算普通网页（Smart 先走，才知道「只用 Smart」会怎样）
 			return
@@ -611,7 +632,27 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 		finish()
 	}(pending)
 	defer win.pc.Close()
+	if useDirect && paths[win.i].key == KeyDirect {
+		// 直连先回应：看浏览器是不是马上放弃了（证书不对时浏览器只回一个告警就关掉）
+		cr := &countReader{r: cbr}
+		pipe(c, cr, win.pc, win.first)
+		if time.Since(start) < 3*time.Second && cr.n < 200 {
+			r.Direct.Result(site, 0, false, false, true)
+		}
+		return
+	}
 	pipe(c, cbr, win.pc, win.first)
+}
+
+type countReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countReader) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.n += int64(n)
+	return n, err
 }
 
 // forwardPlain：没经过 CONNECT 的普通 HTTP 请求（例如内核测这个入口还活着没有），经过 Smart 那一路转发。
@@ -654,7 +695,7 @@ func (r *Racer) record(site string, rec raceRec, smart time.Duration) {
 		r.sites[site] = st
 	}
 	w := 0.0
-	if rec.Winner != "" {
+	if rec.Winner != "" && rec.Winner != KeyDirect {
 		w = 1
 	}
 	if st.N == 0 {
@@ -689,7 +730,7 @@ func (r *Racer) Report() string {
 	}
 	slow := ms(r.cfg.SlowMark)
 	var actual, smart []float64
-	actualSlow, smartSlow, smartDead, raced, backupWin := 0, 0, 0, 0, 0
+	actualSlow, smartSlow, smartDead, raced, backupWin, directWin := 0, 0, 0, 0, 0, 0
 	wins := map[string]int{}
 	var eveA, dayA, eveS, dayS []float64
 	var busyA, idleA, eveAll, otherAll []float64
@@ -713,7 +754,9 @@ func (r *Racer) Report() string {
 		if x.Raced {
 			raced++
 		}
-		if x.Winner != "" {
+		if x.Winner == KeyDirect {
+			directWin++
+		} else if x.Winner != "" {
 			backupWin++
 			wins[x.Winner]++
 		}
@@ -741,6 +784,9 @@ func (r *Racer) Report() string {
 		sec(percentile(actual, 0.5)), sec(percentile(actual, 0.9)), sec(slow), actualSlow, pct(actualSlow, n))
 	fmt.Fprintf(&b, "  如果只用 Smart：一半在 %s内，90%% 在 %s内；超过 %s的 %d 条（%.1f%%），其中完全没回应 %d 条\r\n",
 		sec(percentile(smart, 0.5)), sec(percentile(smart, 0.9)), sec(slow), smartSlow, pct(smartSlow, n), smartDead)
+	if directWin > 0 {
+		fmt.Fprintf(&b, "  直连先回应的 %.0f%%（%d 条，直连验证通过的网站才会同时走直连）\r\n", pct(directWin, n), directWin)
+	}
 	fmt.Fprintf(&b, "  叫了替补的 %.0f%%，替补先回应的 %.0f%%", pct(raced, n), pct(backupWin, n))
 	if len(wins) > 0 {
 		type kv struct {
@@ -824,7 +870,7 @@ func (r *Racer) nodeOutcomes(paths []racePath, own []time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i, p := range paths {
-		if p.key == "" || own[i] == 0 {
+		if p.key == "" || p.key == KeyDirect || own[i] == 0 {
 			continue
 		}
 		v := ms(own[i])

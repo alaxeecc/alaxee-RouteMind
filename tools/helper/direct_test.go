@@ -7,134 +7,208 @@ import (
 	"time"
 )
 
-func newTestDirect(now *time.Time) *Direct {
+type fakeProbe struct {
+	direct map[string]probeRes
+	proxy  map[string]probeRes
+	calls  int
+}
+
+func (f *fakeProbe) probe(_ context.Context, port int, host string) probeRes {
+	f.calls++
+	m := f.direct
+	if port != 47897 {
+		m = f.proxy
+	}
+	if r, ok := m[host]; ok {
+		return r
+	}
+	return probeRes{err: errors.New("connection reset")}
+}
+
+func newTestDirect(now *time.Time, fp *fakeProbe) *Direct {
 	d := NewDirect(DefaultDirectConfig(), "", func(string, ...any) {})
 	d.now = func() time.Time { return *now }
-	d.SetTun(false)
+	d.gap = 0
+	d.Probe = fp.probe
 	return d
 }
+
+func drain(d *Direct) {
+	for {
+		d.mu.Lock()
+		if len(d.queue) == 0 {
+			d.mu.Unlock()
+			return
+		}
+		site := d.queue[0]
+		d.queue = d.queue[1:]
+		d.mu.Unlock()
+		d.verify(context.Background(), site)
+	}
+}
+
+func ok200(ms int) probeRes { return probeRes{status: 200, dur: time.Duration(ms) * time.Millisecond} }
 
 func TestRacerTroubleNeedsShare(t *testing.T) {
 	now := time.Date(2026, 11, 22, 20, 0, 0, 0, time.UTC)
 	r := &Racer{now: func() time.Time { return now }}
-	// 普通网站：100 次里 2 次打不开 → 不算
 	for i := 0; i < 100; i++ {
 		r.noteTrouble("a.example", "a.example", i < 2)
 	}
-	// 问题网站：4 次里 3 次打不开
 	for i := 0; i < 4; i++ {
 		r.noteTrouble("b.example", "b.example", i < 3)
 	}
-	// 只出过一次问题
 	r.noteTrouble("c.example", "c.example", true)
 	got := r.TroubleSites()
 	if len(got) != 1 || got[0].Site != "b.example" || got[0].Bad != 3 {
 		t.Fatalf("got %+v", got)
 	}
-	// 25 小时后都忘了
 	now = now.Add(25 * time.Hour)
 	if got := r.TroubleSites(); len(got) != 0 {
 		t.Fatalf("after 25h got %+v", got)
 	}
 }
 
-func TestDirectAddsOnlyWhenDirectWorks(t *testing.T) {
+func TestDirectLegOnlyAfterVerification(t *testing.T) {
 	now := time.Date(2026, 11, 22, 20, 0, 0, 0, time.UTC)
-	d := newTestDirect(&now)
-	d.Trouble = func() []TroubleSite {
-		return []TroubleSite{{Site: "ok.example", Host: "ok.example", Bad: 3}, {Site: "blocked.example", Host: "blocked.example", Bad: 5}, {Site: "slow.example", Host: "slow.example", Bad: 2}}
+	fp := &fakeProbe{
+		direct: map[string]probeRes{
+			"ok.example":     ok200(300),
+			"slow.example":   ok200(4000),
+			"region.example": {status: 403, dur: 200 * time.Millisecond},
+			"geo.example":    {status: 302, loc: "https://geo.example/cn/", dur: 200 * time.Millisecond},
+		},
+		proxy: map[string]probeRes{
+			"ok.example":     ok200(900),
+			"region.example": ok200(900),
+			"geo.example":    {status: 302, loc: "https://www.geo.example/us/", dur: 900 * time.Millisecond},
+		},
 	}
-	d.Probe = func(ctx context.Context, host string) (time.Duration, error) {
-		switch host {
-		case "ok.example":
-			return 400 * time.Millisecond, nil
-		case "slow.example":
-			return 4 * time.Second, nil
+	d := newTestDirect(&now, fp)
+	for _, h := range []string{"ok.example", "slow.example", "region.example", "geo.example", "blocked.example"} {
+		if d.Leg(h, h) {
+			t.Fatalf("%s: direct leg before verification", h)
 		}
-		return 0, errors.New("x509: certificate is valid for other.example")
 	}
-	d.Round(context.Background(), 0)
-	if l := d.List(); len(l) != 1 || l[0] != "ok.example" {
-		t.Fatalf("list %v", l)
-	}
-	if !d.TakeChanged() || d.Failed != 2 {
-		t.Fatalf("changed/failed wrong: %d", d.Failed)
-	}
-	// 试过不行的 3 天内不再试
-	calls := 0
-	d.Probe = func(ctx context.Context, host string) (time.Duration, error) {
-		if host != "ok.example" { // ok.example 到了复查时间，会被复查
-			calls++
+	drain(d)
+	want := map[string]bool{"ok.example": true}
+	for _, h := range []string{"ok.example", "slow.example", "region.example", "geo.example", "blocked.example"} {
+		if got := d.Leg(h, h); got != want[h] {
+			t.Fatalf("%s: leg = %v", h, got)
 		}
-		return time.Millisecond, nil
 	}
-	now = now.Add(24 * time.Hour)
-	d.Round(context.Background(), 0)
-	if calls != 0 {
-		t.Fatalf("retried avoided sites: %d calls", calls)
+	if d.Sites["region.example"].State != dsDiffers || d.Sites["geo.example"].State != dsDiffers {
+		t.Fatal("region/geo redirect differences not detected")
+	}
+	if d.Sites["blocked.example"].State != dsBad || d.Sites["slow.example"].State != dsBad {
+		t.Fatal("blocked/slow not marked bad")
+	}
+	// 没在队列里：被拒绝的不会马上重试
+	if len(d.queue) != 0 {
+		t.Fatalf("queue %v", d.queue)
+	}
+	// 6 小时后再试
+	now = now.Add(7 * time.Hour)
+	d.Leg("blocked.example", "blocked.example")
+	if len(d.queue) != 1 {
+		t.Fatal("bad site not retried after cooldown")
 	}
 }
 
-func TestDirectOffUnderTun(t *testing.T) {
-	now := time.Now()
-	d := newTestDirect(&now)
-	d.Sites["x.example"] = &directSite{Host: "x.example", Checked: now}
-	d.SetTun(true)
-	d.Trouble = func() []TroubleSite { return []TroubleSite{{Site: "y.example", Host: "y.example", Bad: 3}} }
-	d.Probe = func(context.Context, string) (time.Duration, error) { return time.Millisecond, nil }
-	d.Round(context.Background(), 0)
-	if len(d.List()) != 0 {
-		t.Fatalf("TUN on but list %v", d.List())
+func TestDirectRaceFailuresPause(t *testing.T) {
+	now := time.Date(2026, 11, 22, 20, 0, 0, 0, time.UTC)
+	fp := &fakeProbe{direct: map[string]probeRes{"x.example": ok200(200)}, proxy: map[string]probeRes{"x.example": ok200(800)}}
+	d := newTestDirect(&now, fp)
+	d.Leg("x.example", "x.example")
+	drain(d)
+	d.Result("x.example", -1, false, true, false)
+	d.Result("x.example", -1, false, true, false)
+	d.Result("x.example", 300*time.Millisecond, false, true, false) // 成功一次就清零
+	d.Result("x.example", -1, false, true, false)
+	d.Result("x.example", -1, false, true, false)
+	if !d.Leg("x.example", "x.example") {
+		t.Fatal("paused too early")
 	}
-	// 不知道 TUN 开没开时也不试
-	d2 := NewDirect(DefaultDirectConfig(), "", func(string, ...any) {})
-	d2.Trouble = d.Trouble
-	d2.Probe = d.Probe
-	d2.Round(context.Background(), 0)
-	if len(d2.List()) != 0 {
-		t.Fatal("ran before TUN state known")
+	d.Result("x.example", -1, false, true, false)
+	if d.Leg("x.example", "x.example") {
+		t.Fatal("not paused after 3 consecutive failures")
+	}
+	if u := d.Sites["x.example"].Until.Sub(now); u < 6*time.Hour-time.Minute || u > 6*time.Hour+time.Minute {
+		t.Fatalf("pause %v", u)
+	}
+	// 可疑放弃 → 马上暂停，第二次 1 天
+	now = now.Add(7 * time.Hour)
+	d.Leg("x.example", "x.example")
+	drain(d)
+	if !d.Leg("x.example", "x.example") {
+		t.Fatal("not re-verified")
+	}
+	d.Result("x.example", 0, false, false, true)
+	if d.Leg("x.example", "x.example") || d.Sites["x.example"].Until.Sub(now) < 23*time.Hour {
+		t.Fatal("give-up did not pause for a day")
 	}
 }
 
-func TestDirectRemovedOnStalls(t *testing.T) {
+func TestDirectWholeSiteOnlyWhenProxyBroken(t *testing.T) {
 	now := time.Date(2026, 11, 22, 20, 0, 0, 0, time.UTC)
-	d := newTestDirect(&now)
-	d.Sites["+.cdn.example"] = &directSite{Host: "img.cdn.example", Checked: now}
+	fp := &fakeProbe{
+		direct: map[string]probeRes{"cf.example": ok200(300), "fine.example": ok200(300), "flaky.example": ok200(300)},
+		proxy:  map[string]probeRes{"cf.example": {status: 403, dur: time.Second}, "fine.example": ok200(700), "flaky.example": ok200(700)},
+	}
+	d := newTestDirect(&now, fp)
+	for _, h := range []string{"cf.example", "fine.example", "flaky.example"} {
+		d.Leg(h, h)
+	}
+	drain(d)
+	for i := 0; i < 8; i++ {
+		d.Result("flaky.example", 200*time.Millisecond, true, true, false) // Smart 一直没回应
+		d.Result("fine.example", 200*time.Millisecond, false, true, false)
+	}
+	d.promote()
+	l := d.List()
+	if len(l) != 2 || l[0] != "cf.example" || l[1] != "flaky.example" {
+		t.Fatalf("whole list %v", l)
+	}
+	if !d.TakeChanged() {
+		t.Fatal("change not flagged")
+	}
+	// 整个网站直连时卡住 2 次 → 撤回并暂停
 	conn := func(id string) ConnInfo {
-		c := ConnInfo{ID: id, Upload: 600, Download: 0, RulePayload: RuleSetDirect, StartRaw: now.Format(time.RFC3339Nano)}
-		c.Metadata.Host = "img7.cdn.example"
+		c := ConnInfo{ID: id, Upload: 600, RulePayload: RuleSetDirect, StartRaw: now.Format(time.RFC3339Nano)}
+		c.Metadata.Host = "cf.example"
 		return c
 	}
 	d.Observe([]ConnInfo{conn("1")})
 	now = now.Add(9 * time.Second)
-	d.Observe([]ConnInfo{conn("1")}) // 第 1 次卡住
-	if len(d.List()) != 1 {
-		t.Fatal("removed after a single stall")
-	}
+	d.Observe([]ConnInfo{conn("1")})
 	d.Observe([]ConnInfo{conn("2")})
 	now = now.Add(9 * time.Second)
-	d.Observe([]ConnInfo{conn("2")}) // 第 2 次
-	if len(d.List()) != 0 {
-		t.Fatalf("not removed: %v", d.List())
+	d.Observe([]ConnInfo{conn("2")})
+	if l := d.List(); len(l) != 1 || l[0] != "flaky.example" {
+		t.Fatalf("after stalls %v", l)
 	}
-	if a := d.Avoid["+.cdn.example"]; a == nil || a.Until.Sub(now) < 72*time.Hour-time.Minute {
-		t.Fatalf("avoid %+v", a)
+	if d.Leg("cf.example", "cf.example") {
+		t.Fatal("stalled site still raced direct")
+	}
+	// 1 天后整个网站直连到期
+	now = now.Add(25 * time.Hour)
+	d.promote()
+	if l := d.List(); len(l) != 0 {
+		t.Fatalf("whole not expired: %v", l)
+	}
+	// 重新验证（代理正常）后不再整个网站直连，但仍参加直连竞速
+	drain(d)
+	d.promote()
+	if l := d.List(); len(l) != 0 || !d.Leg("flaky.example", "flaky.example") {
+		t.Fatalf("after re-verify %v", l)
 	}
 }
 
-func TestDirectRecheckRemoves(t *testing.T) {
-	now := time.Date(2026, 11, 22, 20, 0, 0, 0, time.UTC)
-	d := newTestDirect(&now)
-	d.Sites["z.example"] = &directSite{Host: "z.example", Checked: now}
-	d.Probe = func(context.Context, string) (time.Duration, error) { return 0, errors.New("reset") }
-	now = now.Add(time.Hour)
-	d.Round(context.Background(), 0)
-	if len(d.List()) != 1 {
-		t.Fatal("rechecked too early")
+func TestNormLoc(t *testing.T) {
+	if normLoc("a.com", "https://www.a.com/x/") != normLoc("a.com", "http://a.com/x") {
+		t.Fatal("www/scheme/trailing slash should not matter")
 	}
-	now = now.Add(6 * time.Hour)
-	d.Round(context.Background(), 0)
-	if len(d.List()) != 0 {
-		t.Fatal("recheck failure did not remove")
+	if normLoc("a.com", "/cn/") == normLoc("a.com", "/us/") {
+		t.Fatal("different paths must differ")
 	}
 }

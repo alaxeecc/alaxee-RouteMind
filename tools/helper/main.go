@@ -8,8 +8,8 @@
 //     连不上 Cloudflare 上的网站的节点，都不放进这两档。
 //   - 网页竞速（第 8 版起，见 race.go，配合覆写 v17）：每条加密网页连接先走 Smart，迟迟没回应就马上经过替补节点再发一次，
 //     谁先回应用谁；并量出每条连接的等待时间，写进 status.txt 的「网页体检」。
-//   - 直连优选（第 20 版起，见 direct.go，配合覆写 v20）：经代理常常打不开的网站，助手在后台直连验证（证书必须正确）
-//     能打开后改走直连；直连时卡住就马上改回代理。
+//   - 直连竞速（第 21 版起，见 direct.go，配合覆写 v21）：不被墙、经 Clash 直连出口验证能打开（证书必须正确、
+//     内容和经代理一样）的网站，网页连接同时走直连和 Smart，谁先回应用谁；经代理打不开的整个网站改走直连。
 // 助手没在运行时，这些分组默认就是 SMART-NEXUS。
 //
 // 用法（Windows）：
@@ -40,7 +40,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "20"
+const Version = "21"
 
 func main() {
 	var (
@@ -159,6 +159,7 @@ func runBackground(cfg Config, once bool) {
 		dr := NewDirect(DefaultDirectConfig(), cfg.DataDir, logger.Printf)
 		dr.Trouble = rc.TroubleSites
 		h.Direct = dr
+		rc.Direct = dr
 		go h.Run(ctx)
 		go dr.Run(ctx)
 		e.statusExtra = func() string { return rc.Report() + "\r\n" + dr.Report() + "\r\n" + dl.Report() }
