@@ -106,6 +106,12 @@ func (e *Engine) costFor(v *groupsView, n string, t Tier) float64 {
 	if t.Class != ClassMedium && e.isDLBanned(n) {
 		return math.Inf(1) // 大流量档：下载中途会掉速的节点不用（看视频也是长时间大流量）
 	}
+	if t.Class != ClassMedium && e.isRaceBackup(n) {
+		// 第 19 版：网页竞速的替补不接大流量。12-09 晚上大流量优选和替补都是 VPS-B（7.9 Mbps），
+		// 视频之类把它占满，替补就救不了卡住的网页（「Smart 和替补都慢」从 0.2% 升到 2.3%）。
+		// 没有别的能用的节点时，大流量网站交还给 Smart（装助手之前就是这样）。
+		return math.Inf(1)
+	}
 	if t.Class != ClassMedium || e.Score(n) > 0 {
 		return e.cost(v, n, t.Bytes)
 	}
@@ -120,6 +126,16 @@ func (e *Engine) costFor(v *groupsView, n string, t Tier) float64 {
 		return math.Inf(1)
 	}
 	return l/1000 + t.Bytes*8/(e.guessMbps(v)*1e6)
+}
+
+// isRaceBackup：网页竞速现在用的替补（均衡优选的前两名）。
+func (e *Engine) isRaceBackup(n string) bool {
+	for i, x := range e.st.Tiers[Tiers[0].Group] {
+		if i < 2 && x != "" && x == n {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) guessMbps(v *groupsView) float64 {

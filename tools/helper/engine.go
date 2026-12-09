@@ -758,7 +758,7 @@ func (e *Engine) Reset() {
 
 func (e *Engine) writeStatus(v *groupsView, rank []string) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "RouteMind 测速助手 —— 更新于 %s\r\n\r\n", e.now().Format("2006-01-02 15:04"))
+	fmt.Fprintf(&b, "RouteMind 测速助手（第 %s 版）—— 更新于 %s\r\n\r\n", Version, e.now().Format("2006-01-02 15:04"))
 	fmt.Fprintf(&b, "节点总数 %d，有测速成绩的 %d 个。\r\n", len(v.nodes), len(rank))
 	fmt.Fprintf(&b, "上次完整测速：%s；上次测速：%s\r\n", fmtTime(e.st.LastFull), fmtTime(e.st.LastRound))
 	if e.hungry() {
@@ -801,6 +801,9 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 	for _, t := range Tiers {
 		want := e.st.Tiers[t.Group]
 		if len(want) == 0 || want[0] == "" {
+			if t.Class != ClassMedium && len(e.st.Tiers[Tiers[0].Group]) > 0 && e.st.Tiers[Tiers[0].Group][0] != "" {
+				fmt.Fprintf(&b, "\r\n%s：交给 Smart（除了网页竞速的替补，没有别的合适节点；替补不接大流量，免得网页跟着慢）\r\n", t.Group)
+			}
 			continue
 		}
 		fmt.Fprintf(&b, "\r\n%s（按「延迟 + %s ÷ 下载速度」最短来挑）：\r\n", t.Group, sizeLabel(t.Bytes))

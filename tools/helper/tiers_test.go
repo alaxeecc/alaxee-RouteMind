@@ -179,3 +179,23 @@ func TestExcludedReasons(t *testing.T) {
 		t.Fatalf("got %q", s)
 	}
 }
+
+// 第 19 版：网页竞速的替补（均衡优选前两名）不接大流量；只剩替补时大流量交还给 Smart。
+func TestHeavySkipsRaceBackups(t *testing.T) {
+	e, v := tierEngine(t)
+	e.st.Tiers = map[string][]string{Tiers[0].Group: {"mid-fast", "near-ok", "near-slow"}}
+	heavy := e.chooseTier(v, Tiers[1], nil)
+	for _, n := range heavy {
+		if n == "mid-fast" || n == "near-ok" {
+			t.Fatalf("race backups must not carry heavy traffic: %v", heavy)
+		}
+	}
+	if heavy[0] != "far-fast" {
+		t.Fatalf("heavy = %v", heavy)
+	}
+	e.st.Tiers[Tiers[0].Group] = []string{"far-fast", "mid-fast"}
+	v.alive["near-ok"], v.alive["near-slow"] = false, false
+	if heavy = e.chooseTier(v, Tiers[1], nil); heavy[0] != "" {
+		t.Fatalf("only backups left → Smart, got %v", heavy)
+	}
+}
