@@ -96,7 +96,9 @@ def main() -> int:
     shadow.add_argument('--show-names', action='store_true', help='仅在本机显示当前和候选节点名称')
     watch = sub.add_parser('shadow-watch', help='限时自动观察同一节点对，不保存、不切换')
     watch.add_argument('group', help='Selector 组名称（敏感，不要分享）')
-    watch.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET, help='固定测试目标')
+    watch_mode = watch.add_mutually_exclusive_group()
+    watch_mode.add_argument('--target', choices=tuple(TARGETS), help='三个批次使用同一个固定目标')
+    watch_mode.add_argument('--multi-target', action='store_true', help='三个批次分别使用不同固定目标')
     review = sub.add_parser('shadow-history', help='只读查看同组已保存影子实验，不测速')
     review.add_argument('group', help='Selector 组名称（敏感，不要分享）')
     review.add_argument('--days', type=int, default=7, help='统计过去 1–30 天，默认 7 天')
@@ -204,7 +206,10 @@ def main() -> int:
             def report_batch(index: int, candidate: str | None) -> None:
                 label = {'A': '当前项', 'B': '候选项', None: '弃权'}[candidate]
                 print(f'第 {index}/3 批：{label}。', flush=True)
-            watch_summary = run_watch(shadow_client, args.group, args.target, report=report_batch)
+            if args.multi_target:
+                print('各批次目标依次为 gstatic-http、gstatic-https、cloudflare-https；各只测一批。', flush=True)
+            watch_summary = run_watch(shadow_client, args.group, args.target or DEFAULT_TARGET,
+                                      multi_target=args.multi_target, report=report_batch)
             print(format_watch(watch_summary))
         elif args.command == 'shadow':
             retention = '本次完成后将伪名化保存至本机' if args.save else '不保存'

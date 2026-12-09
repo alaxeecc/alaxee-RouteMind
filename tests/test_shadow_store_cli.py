@@ -54,8 +54,9 @@ def test_watch_cli_is_foreground_read_only_and_never_prints_names(monkeypatch, c
     probe = Mock()
     monkeypatch.setattr(cli, '_shadow_client', lambda: probe)
 
-    def watch(client, group, target, *, report):
+    def watch(client, group, target, *, report, multi_target):
         assert client is probe and group == 'private-group' and target == 'gstatic-http'
+        assert multi_target is False
         for i in range(1, 4):
             report(i, 'B')
         return WatchSummary(('B', 'B', 'B'))
@@ -66,3 +67,26 @@ def test_watch_cli_is_foreground_read_only_and_never_prints_names(monkeypatch, c
     output = capsys.readouterr().out
     assert '第 3/3 批' in output and '未保存、未切换' in output
     assert 'private' not in output
+
+
+def test_watch_multi_target_is_explicit_and_target_option_is_exclusive(monkeypatch, capsys):
+    from routemind.policy.shadow_watch import MULTI_TARGETS, WatchSummary
+
+    monkeypatch.setattr(cli, '_shadow_client', lambda: Mock())
+
+    def watch(client, group, target, *, report, multi_target):
+        assert multi_target is True
+        report(1, 'B')
+        return WatchSummary(('B', 'B', 'B'), MULTI_TARGETS)
+
+    monkeypatch.setattr(cli, 'run_watch', watch)
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'shadow-watch', 'private-group', '--multi-target'])
+    assert cli.main() == 0
+    output = capsys.readouterr().out
+    assert '各只测一批' in output and '并非独立来源' in output and 'private' not in output
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'shadow-watch', 'private-group', '--multi-target',
+                                     '--target', 'gstatic-http'])
+    import pytest
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2

@@ -115,3 +115,53 @@ def test_error_stops_and_nonunanimous_does_not_claim_hint():
     result = run_watch(api, 'private-group', 'gstatic-http', wait=clock.wait, clock=clock.clock,
                        guard=nullcontext, experiment=experiment, gate_factory=lambda _: Mock())
     assert '未形成重复延迟线索' in format_watch(result)
+
+
+def test_multi_target_session_uses_same_pair_and_reports_each_scope():
+    from contextlib import nullcontext
+
+    from routemind.policy.shadow_watch import MULTI_TARGETS
+    from routemind.probe.targets import TARGETS
+
+    api = client()
+    clock = Clock()
+    seen_targets = []
+    selected = []
+
+    def experiment(api, group, target, **kw):
+        seen_targets.append(target)
+        result = run_shadow(api, group, target, **kw, choose=lambda candidates: candidates[0],
+                            wait=lambda _: None, clock=lambda: 0, wall_clock=lambda: 1000)
+        selected.append((result.current, result.alternate))
+        return result
+
+    result = run_watch(api, 'private-group', 'gstatic-http', multi_target=True,
+                       wait=clock.wait, clock=clock.clock, guard=nullcontext, experiment=experiment,
+                       gate_factory=lambda _: Mock())
+    assert tuple(seen_targets) == MULTI_TARGETS
+    assert selected == [('private-a', 'private-b')] * 3
+    assert [call.args[1] for call in api.delay.call_args_list] == [TARGETS[t] for t in MULTI_TARGETS for _ in range(8)]
+    assert api.delay.call_count == 24 and result.candidates == ('B', 'B', 'B')
+    text = format_watch(result)
+    assert '跨目标延迟线索' in text and '各仅一批' in text and '并非独立来源' in text
+    assert '重复延迟线索' not in text and 'private' not in text
+
+
+def test_multi_target_conflict_and_errors_do_not_create_a_hint():
+    from contextlib import nullcontext
+
+    api = client()
+    sample = run_shadow(api, 'private-group', 'gstatic-http', gate=Mock(), wait=lambda _: None,
+                        choose=lambda candidates: candidates[0], clock=lambda: 0, wall_clock=lambda: 1)
+    clock = Clock()
+    no = replace(sample, advice=Advice(None, 'no', 4))
+    experiment = Mock(side_effect=[sample, no, sample])
+    result = run_watch(api, 'private-group', 'gstatic-http', multi_target=True, wait=clock.wait,
+                       clock=clock.clock, guard=nullcontext, experiment=experiment, gate_factory=lambda _: Mock())
+    assert '未形成跨目标延迟线索' in format_watch(result)
+    clock = Clock()
+    experiment = Mock(side_effect=[sample, ValueError('failed')])
+    with pytest.raises(ValueError, match='failed'):
+        run_watch(api, 'private-group', 'gstatic-http', multi_target=True, wait=clock.wait,
+                  clock=clock.clock, guard=nullcontext, experiment=experiment, gate_factory=lambda _: Mock())
+    assert experiment.call_count == 2
