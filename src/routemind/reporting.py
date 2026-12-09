@@ -2,6 +2,7 @@
 from datetime import UTC, datetime
 
 from routemind.probe.compare import Comparison, ComparisonAttempt
+from routemind.probe.matrix import TargetMatrix
 from routemind.probe.repeat import RepeatResult
 from routemind.store.local import HistoryPair, TargetHistory
 
@@ -73,4 +74,22 @@ def format_sample_attempts(result: RepeatResult) -> str:
             value = '无结果'
         lines.append(f'第 {index} 次：{value}')
     lines.append('保存仅包含汇总，不包含各次结果。')
+    return '\n'.join(lines)
+
+
+def format_matrix_attempts(matrix: TargetMatrix) -> str:
+    """Display the actual cross-target order; never infer it from aggregates."""
+    if not matrix.attempts:
+        return ''
+    lines = ['本次各次结果（按实际顺序，仅本次显示）：']
+    for index, item in enumerate(matrix.attempts, 1):
+        attempt = item.result
+        if attempt.delay_ms is not None:
+            value = f'{attempt.delay_ms} 毫秒'
+        elif attempt.timeout_status in (408, 504):
+            value = f'HTTP {attempt.timeout_status}'
+        else:
+            value = '无结果'
+        lines.append(f"第 {index} 次：{LABELS.get(item.target_key, '未知目标')}，{value}")
+    lines.append('各目标依次测量，并非同时；本次多目标检查不保存。')
     return '\n'.join(lines)

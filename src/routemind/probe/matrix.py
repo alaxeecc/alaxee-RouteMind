@@ -5,7 +5,7 @@ from time import sleep
 
 from routemind.adapter.client import HTTPStatusError, MihomoClient
 from routemind.adapter.inventory import require_candidate
-from routemind.probe.repeat import RepeatResult
+from routemind.probe.repeat import RepeatAttempt, RepeatResult
 from routemind.probe.targets import TARGETS
 
 ROUNDS = 2
@@ -20,8 +20,15 @@ class TargetResult:
 
 
 @dataclass(frozen=True)
+class TargetAttempt:
+    target_key: str
+    result: RepeatAttempt
+
+
+@dataclass(frozen=True)
 class TargetMatrix:
     results: tuple[TargetResult, ...]
+    attempts: tuple[TargetAttempt, ...] = ()  # Actual order, in memory only.
 
 
 def check_targets(client: MihomoClient, name: str, *, wait: Callable[[float], None] = sleep,
@@ -39,6 +46,7 @@ def check_targets(client: MihomoClient, name: str, *, wait: Callable[[float], No
     delays: dict[str, list[int]] = {key: [] for key in keys}
     failures = dict.fromkeys(keys, 0)
     requests = 0
+    attempts: list[TargetAttempt] = []
     for round_index in range(ROUNDS):
         order = keys if round_index % 2 == 0 else tuple(reversed(keys))
         for key in order:
@@ -47,12 +55,15 @@ def check_targets(client: MihomoClient, name: str, *, wait: Callable[[float], No
             if before_each is not None:
                 before_each()
             try:
-                delays[key].append(client.delay(name, TARGETS[key], TIMEOUT_MS))
+                delay = client.delay(name, TARGETS[key], TIMEOUT_MS)
+                delays[key].append(delay)
+                attempts.append(TargetAttempt(key, RepeatAttempt(delay)))
             except HTTPStatusError as exc:
                 if exc.status not in (408, 504):
                     raise
                 failures[key] += 1
+                attempts.append(TargetAttempt(key, RepeatAttempt(None, exc.status)))
             requests += 1
     return TargetMatrix(tuple(TargetResult(key, RepeatResult(tuple(delays[key]), failures[key],
                                                               TARGETS[key], TIMEOUT_MS))
-                              for key in keys))
+                              for key in keys), tuple(attempts))

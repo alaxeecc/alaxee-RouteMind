@@ -11,7 +11,11 @@ from routemind.probe.matrix import ROUNDS, TargetMatrix, check_targets
 from routemind.probe.preflight import check_before_probe
 from routemind.probe.repeat import RepeatResult, repeat_delay
 from routemind.probe.targets import DEFAULT_TARGET, TARGETS
-from routemind.reporting import format_comparison_rounds, format_sample_attempts
+from routemind.reporting import (
+    format_comparison_rounds,
+    format_matrix_attempts,
+    format_sample_attempts,
+)
 from routemind.store.local import NodeSummary
 
 TARGET = TARGETS[DEFAULT_TARGET]
@@ -107,6 +111,9 @@ def format_matrix(matrix_result: TargetMatrix) -> str:
         median = f'{result.median_ms:g} 毫秒' if result.median_ms is not None else '无成功样本'
         lines.append(f"{labels.get(item.target_key, '未知目标')}：成功 {len(result.delays_ms)}/{attempted}，"
                      f'HTTP 408/504 {result.failures} 次，成功样本中位数 {median}')
+    details = format_matrix_attempts(matrix_result)
+    if details:
+        lines.append(details)
     lines.append('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
     lines.append('目标不同不可混成统一分数；不能代表下载速度或长期表现。')
     return '\n'.join(lines)

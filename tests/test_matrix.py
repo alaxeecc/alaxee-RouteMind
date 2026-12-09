@@ -56,3 +56,23 @@ def test_matrix_format_no_node_names_or_cross_target_rank():
     text = format_matrix(check_targets(client, 'private', wait=Mock()))
     assert all(label in text for label in ['Google HTTP', 'Google HTTPS', 'Cloudflare HTTPS'])
     assert 'private' not in text and '不可混成统一分数' in text
+
+
+def test_matrix_displays_actual_order_and_timeout_without_names():
+    from routemind.desktop.tasks import format_matrix
+    from routemind.probe.matrix import TargetMatrix
+    from routemind.reporting import format_matrix_attempts
+
+    client = client_with_node()
+    client.delay.side_effect = [10, HTTPStatusError(408), 30, HTTPStatusError(504), 50, 60]
+    matrix = check_targets(client, 'private', wait=Mock())
+    text = format_matrix(matrix)
+    assert [item.target_key for item in matrix.attempts] == [
+        'gstatic-http', 'gstatic-https', 'cloudflare-https',
+        'cloudflare-https', 'gstatic-https', 'gstatic-http',
+    ]
+    for line in ('第 1 次：Google HTTP，10 毫秒', '第 2 次：Google HTTPS，HTTP 408',
+                 '第 4 次：Cloudflare HTTPS，HTTP 504', '第 6 次：Google HTTP，60 毫秒'):
+        assert line in text
+    assert 'private' not in text and '本次多目标检查不保存' in text
+    assert format_matrix_attempts(TargetMatrix(matrix.results)) == ''

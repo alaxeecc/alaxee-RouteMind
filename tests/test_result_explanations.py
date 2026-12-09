@@ -41,3 +41,23 @@ def test_cli_measurements_explain_partial_success(monkeypatch, capsys, command):
     assert '42 ms' in text
     assert '成功样本' in text and '中位数只包含成功请求' in text
     assert 'HTTP 408/504 不等于节点故障' in text
+
+
+def test_cli_cross_target_displays_actual_sequence(monkeypatch, capsys):
+    from routemind.probe.matrix import TargetAttempt
+    from routemind.probe.repeat import RepeatAttempt
+
+    result = RepeatResult((42,), 1, TARGETS['gstatic-http'])
+    matrix = TargetMatrix((TargetResult('gstatic-http', result),), (
+        TargetAttempt('gstatic-http', RepeatAttempt(42)),
+        TargetAttempt('gstatic-https', RepeatAttempt(None, 504)),
+    ))
+    monkeypatch.setattr(cli, 'MihomoClient', Mock)
+    monkeypatch.setattr(cli, 'active_probe', nullcontext)
+    monkeypatch.setattr(cli, 'check_targets', lambda *a, **kw: matrix)
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'check-targets', 'private'])
+    assert cli.main() == 0
+    output = capsys.readouterr().out
+    assert '第 1 次：Google HTTP，42 毫秒' in output
+    assert '第 2 次：Google HTTPS，HTTP 504' in output
+    assert 'private' not in output

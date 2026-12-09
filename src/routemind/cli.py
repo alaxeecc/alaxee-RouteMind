@@ -18,6 +18,7 @@ from routemind.probe.targets import DEFAULT_TARGET, TARGET_IDS, TARGETS
 from routemind.reporting import (
     format_comparison_rounds,
     format_history_pair,
+    format_matrix_attempts,
     format_sample_attempts,
     format_target_history,
 )
@@ -172,6 +173,9 @@ def main() -> int:
                 print(f'{item.target_key}: 成功 {len(sample_result.delays_ms)}/{ROUNDS}，'
                       f'HTTP 408/504 {sample_result.failures} 次，成功样本中位数 {median_text}')
             print('中位数只包含成功请求；HTTP 408/504 不等于节点故障。')
+            details = format_matrix_attempts(matrix_result)
+            if details:
+                print(details)
             print('不同目标不可混为统一分数；结果不能代表下载速度或长期表现。')
         elif args.command == 'compare-history':
             pair_result = summarize_pair(default_path(), args.node_a, args.node_b, args.days, target=args.target)
