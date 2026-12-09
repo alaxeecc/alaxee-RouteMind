@@ -351,7 +351,7 @@ def launch() -> int:
     def clear() -> None:
         confirmed = messagebox.askyesno(
             '确认清空本地历史',
-            '将删除所有节点和目标的本地测量记录，无法在程序内撤销。\n'
+            '将删除所有节点和目标的单节点本地测量记录，无法在程序内撤销。\n影子实验记录位于独立数据库，此处不会清除。\n'
             '伪名密钥会保留；磁盘残留和备份可能仍存在。其他程序仍可能再次保存。\n'
             '当前未保存的结果也将清除。确定继续吗？', parent=root)
         if confirmed:
@@ -430,7 +430,7 @@ def launch() -> int:
                     status.set('本地统计读取完成。')
                 elif kind == 'clear':
                     status.set(f'已删除 {data} 条本地测量记录。')
-                    result.set('历史已清空；磁盘残留或备份可能仍存在。')
+                    result.set('单节点历史已清空；影子实验记录未删除，磁盘残留或备份可能仍存在。')
                 elif kind == 'save':
                     pending = None
                     status.set('已保存本次汇总到本机。')

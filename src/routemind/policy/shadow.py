@@ -3,7 +3,7 @@ import math
 import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from typing import Any
 
 from routemind.adapter.client import MihomoClient
@@ -25,6 +25,8 @@ class ShadowResult:
     alternate: str
     comparison: Comparison
     advice: Advice
+    completed_at: int
+    run_id: str  # Random deduplication token; not a node or group identifier.
 
 
 def run_shadow(
@@ -36,6 +38,7 @@ def run_shadow(
     wait: Callable[[float], None] = sleep,
     choose: Callable[[Sequence[str]], str] = secrets.choice,
     clock: Callable[[], float] = monotonic,
+    wall_clock: Callable[[], float] = time,
 ) -> ShadowResult:
     """Sample one random direct alternative against the current node, without writing.
 
@@ -88,4 +91,5 @@ def run_shadow(
     if read_selector(client.proxies(), group, current, alternate) != baseline:
         raise BaselineError('代理组当前项或成员发生变化；本次对照已停止，不作建议。')
     check_age()  # The final baseline read must also fit the window.
-    return ShadowResult(current, alternate, comparison, evaluate(comparison))
+    completed_at = int(wall_clock())
+    return ShadowResult(current, alternate, comparison, evaluate(comparison), completed_at, secrets.token_hex(16))

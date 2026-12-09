@@ -41,6 +41,7 @@ from routemind.store.local import (
     summarize_pair,
     summarize_targets,
 )
+from routemind.store.shadow import clear_shadow, default_shadow_path, read_shadow, save_shadow
 from routemind.terminal import safe_terminal_text
 
 TARGET = TARGETS[DEFAULT_TARGET]
@@ -82,11 +83,17 @@ def main() -> int:
     shadow = sub.add_parser('shadow', help='手动将当前节点与一个随机候选作只读试验，不切换')
     shadow.add_argument('group', help='Selector 组名称（敏感，不要分享）')
     shadow.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET, help='固定测试目标')
+    shadow.add_argument('--save', action='store_true', help='显式保存本次伪名化成对实验到本机')
     shadow.add_argument('--show-names', action='store_true', help='仅在本机显示当前和候选节点名称')
+    review = sub.add_parser('shadow-history', help='只读查看同组已保存影子实验，不测速')
+    review.add_argument('group', help='Selector 组名称（敏感，不要分享）')
+    review.add_argument('--days', type=int, default=7, help='统计过去 1–30 天，默认 7 天')
+    clear_shadow_parser = sub.add_parser('clear-shadow', help='清空独立的影子实验记录')
+    clear_shadow_parser.add_argument('--confirm', action='store_true', help='确认清空影子实验记录')
     matrix = sub.add_parser('check-targets', help='手动检查同一节点对三个固定目标的延迟')
     matrix.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
     sub.add_parser('history', help='读取本机最近的去标识化样本汇总')
-    clear = sub.add_parser('clear-history', help='删除本地测量记录（不保证物理擦除）')
+    clear = sub.add_parser('clear-history', help='删除单节点历史（不含影子记录，不保证物理擦除）')
     clear.add_argument('--confirm', action='store_true', help='确认清空所有本地测量记录')
     target_history = sub.add_parser('target-history', help='分别查看一个节点各目标的本地历史')
     target_history.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
@@ -157,7 +164,7 @@ def main() -> int:
             if not args.confirm:
                 raise ValueError('请确认要清空所有本地测量记录，再使用 --confirm。')
             count = clear_history(default_path())
-            print(f'已删除 {count} 条本地测量记录；磁盘残留或备份可能仍存在。')
+            print(f'已删除 {count} 条单节点历史；影子实验记录未删除，磁盘残留或备份可能仍存在。')
         elif args.command == 'history':
             rows = recent_runs(default_path())
             if not rows:
@@ -170,13 +177,25 @@ def main() -> int:
                 target_name = next((k for k, v in TARGET_IDS.items() if v == target_id), '未知目标')
                 print(f'{when}  目标 {target_name}  节点ID前缀 {node_id[:12]}  {successes}/{attempted} 成功  '
                       f'HTTP 408/504: {timeouts}  成功样本中位数: {median_text}')
+        elif args.command == 'shadow-history':
+            from routemind.policy.shadow_history import format_shadow_history
+            print(format_shadow_history(read_shadow(default_shadow_path(), args.group, days=args.days), args.days))
+        elif args.command == 'clear-shadow':
+            if not args.confirm:
+                raise ValueError('请确认清空影子实验记录，再使用 --confirm。')
+            count = clear_shadow(default_shadow_path())
+            print(f'已清空 {count} 条影子实验记录；伪名密钥保留，磁盘残留或备份可能仍存在。')
         elif args.command == 'shadow':
-            print(f'手动影子实验：目标 {args.target}；随机选一个候选，共最多 8 次测速，不切换、不保存。',
+            retention = '本次完成后将伪名化保存至本机' if args.save else '不保存'
+            print(f'手动影子实验：目标 {args.target}；随机选一个候选，共最多 8 次测速，不切换；{retention}。',
                   flush=True)
             with active_probe():
                 shadow_client = _shadow_client()
                 shadow_result = run_shadow(shadow_client, args.group, args.target,
                                            gate=ActivityGate(shadow_client))
+            if args.save:
+                save_shadow(default_shadow_path(), args.group, shadow_result)
+                print('已将本次成对实验伪名化保存到本机；不要分享该数据库。')
             print('A 是内核上报的当前项；B 是从同组候选中随机抽取的一项，不代表最佳候选。')
             if args.show_names:
                 for label, name in (('A', shadow_result.current), ('B', shadow_result.alternate)):

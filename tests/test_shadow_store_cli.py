@@ -1,0 +1,48 @@
+import sys
+import time
+from contextlib import nullcontext
+from unittest.mock import Mock
+
+from routemind import cli
+from routemind.policy.shadow import run_shadow
+from routemind.store.shadow import read_shadow
+
+
+def test_shadow_save_is_explicit_and_review_does_not_probe(monkeypatch, capsys, tmp_path):
+    path = tmp_path / 'evidence.db'
+    client = Mock()
+    client.proxies.return_value = {
+        'secret-group': {'type': 'Selector', 'all': ['secret-a', 'secret-b'], 'now': 'secret-a'},
+        'secret-a': {'type': 'Vless'}, 'secret-b': {'type': 'Trojan'},
+    }
+    client.delay.return_value = 100
+    result = run_shadow(client, 'secret-group', 'gstatic-http', gate=Mock(), wait=lambda _: None,
+                        choose=lambda seq: seq[0], wall_clock=time.time)
+    monkeypatch.setattr(cli, 'MihomoClient', lambda: client)
+    monkeypatch.setattr(cli, '_shadow_client', lambda: client)
+    monkeypatch.setattr(cli, 'active_probe', nullcontext)
+    monkeypatch.setattr(cli, 'ActivityGate', lambda _: Mock())
+    monkeypatch.setattr(cli, 'run_shadow', lambda *a, **kw: result)
+    monkeypatch.setattr(cli, 'default_shadow_path', lambda: path)
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'shadow', 'secret-group'])
+    assert cli.main() == 0
+    assert not path.exists()
+    assert '不保存' in capsys.readouterr().out
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'shadow', 'secret-group', '--save'])
+    assert cli.main() == 0
+    output = capsys.readouterr().out
+    assert '已将本次成对实验伪名化保存' in output and 'secret' not in output
+    assert len(read_shadow(path, 'secret-group')) == 1
+    client.reset_mock()
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'shadow-history', 'secret-group'])
+    assert cli.main() == 0
+    output = capsys.readouterr().out
+    assert '1 批' in output and 'secret' not in output
+    client.proxies.assert_not_called()
+    client.delay.assert_not_called()
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'clear-shadow'])
+    assert cli.main() == 1
+    assert len(read_shadow(path, 'secret-group')) == 1
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'clear-shadow', '--confirm'])
+    assert cli.main() == 0
+    assert read_shadow(path, 'secret-group') == ()

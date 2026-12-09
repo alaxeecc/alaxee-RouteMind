@@ -56,3 +56,4 @@
 - 手动 `shadow` 现在锁定本批首次发现的管道名称（每次请求重新发现并核对）并限制整个实验最多 120 秒；遇到管道变化或时间过期/异常停止，不输出建议。管道名称无法认证对端，同名重建与发现/连接竞争仍存在，已发请求不保证立即停止；此改动尚未在用户环境实测。
 - Windows 自动化新增影子实验的真实命名管道与模拟控制器联调：验证管道绑定、当前组选候选、八次模拟结果和建议生成，测试跳过实际等待与流量采样，不访问真实网络或 Clash Party；需以对应 CI 结果为准。
 - CI [48215358641](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48215358641) failed on Python 3.12 due to a double-close race in the new fake-pipe test cleanup, not a demonstrated product failure. After fixing cleanup, [48215545505](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48215545505) at `3b17bd6` passed Windows 3.12/3.13, including the real named-pipe/fake-controller shadow path and packaged GUI/console help smoke checks; real user environment remains unverified.
+- 已实现可选保存完整成对影子实验到独立本地库（默认不保存），及按相同当前/候选/目标分组的本地历史和独立清理；原单节点历史清理不清除该库。只存伪名和四轮测量，伪名密钥同库，不可分享；不自动探测、排名或切换。仅从已保存批次观察，存在选择性保存、随机抽样和同名配置变化偏差；详见 ADR-011。尚未在用户真实环境测试。
