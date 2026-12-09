@@ -105,3 +105,46 @@ def test_gui_sample_uses_explicit_selected_target(monkeypatch):
     monkeypatch.setattr(tasks, 'repeat_delay', probe)
     assert tasks.sample(client, 'node', threading.Event(), 'gstatic-https') == result
     assert probe.call_args.args[2] == TARGETS['gstatic-https']
+
+
+def test_progress_counts_only_after_successful_preflight(monkeypatch):
+    import threading
+
+    import pytest
+
+    from routemind.desktop import tasks
+    from routemind.probe.activity import ActivityError
+
+    client = Mock()
+    client.proxies.return_value = {'a': {'type': 'Vless'}, 'b': {'type': 'VMess'}}
+    client.delay.return_value = 10
+    monkeypatch.setattr(tasks, '_wait', lambda *args: None)
+    monkeypatch.setattr(tasks, 'ActivityGate', lambda *args, **kwargs: Mock())
+    for kind, args, total in [
+        ('sample', ('a',), 3), ('compare', ('a', 'b'), 4), ('matrix', ('a',), 6),
+    ]:
+        events = []
+        stop = threading.Event()
+        getattr(tasks, kind)(client, *args, stop, progress=lambda x, n, _events=events: _events.append((x, n)))
+        assert events == [(i, total) for i in range(1, total + 1)]
+    progress = Mock()
+    monkeypatch.setattr(tasks, 'check_before_probe', Mock(side_effect=ActivityError('busy')))
+    with pytest.raises(ActivityError):
+        tasks.sample(client, 'a', threading.Event(), progress=progress)
+    progress.assert_not_called()
+
+
+def test_cancellation_from_progress_does_not_start_request(monkeypatch):
+    import threading
+
+    import pytest
+
+    from routemind.desktop import tasks
+
+    client = Mock()
+    client.proxies.return_value = {'a': {'type': 'Vless'}}
+    monkeypatch.setattr(tasks, 'ActivityGate', lambda *args, **kwargs: Mock())
+    stop = threading.Event()
+    with pytest.raises(tasks.Cancelled):
+        tasks.sample(client, 'a', stop, progress=lambda *_: stop.set())
+    client.delay.assert_not_called()

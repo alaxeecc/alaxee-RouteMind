@@ -202,7 +202,7 @@ def test_gui_sample_requires_separate_save_and_clears_on_selection(monkeypatch):
 def test_gui_cancel_discards_queued_result_without_saving(monkeypatch):
     saved = Mock()
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
-    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((1, 2, 3), 0))
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target, **kwargs: RepeatResult((1, 2, 3), 0))
     monkeypatch.setattr(app, 'save_run', saved)
 
     def scenario(root, buttons):
@@ -223,7 +223,7 @@ def test_gui_failed_save_preserves_result_for_retry(monkeypatch):
 
     saved = Mock(side_effect=[StoreError('保存失败'), None])
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
-    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((1, 2, 3), 0))
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target, **kwargs: RepeatResult((1, 2, 3), 0))
     monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
     monkeypatch.setattr(app, 'save_run', saved)
 
@@ -246,7 +246,7 @@ def test_gui_failed_save_preserves_result_for_retry(monkeypatch):
 
 def test_gui_selection_of_target_clears_stale_results(monkeypatch):
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
-    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((1, 2, 3), 0))
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target, **kwargs: RepeatResult((1, 2, 3), 0))
 
     def scenario(root, buttons):
         buttons['读取节点'].invoke()
@@ -408,7 +408,7 @@ def test_gui_target_history_is_user_triggered_and_does_not_probe(monkeypatch):
 
 def test_gui_close_warns_about_unsaved_result(monkeypatch):
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a'])
-    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((10,), 0))
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target, **kwargs: RepeatResult((10,), 0))
 
     def scenario(root, buttons):
         buttons['读取节点'].invoke()
@@ -428,7 +428,7 @@ def test_gui_close_warns_about_unsaved_result(monkeypatch):
 
 def test_gui_close_during_measurement_requests_cancel_and_waits(monkeypatch):
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a'])
-    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((10,), 0))
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target, **kwargs: RepeatResult((10,), 0))
 
     def scenario(root, buttons):
         buttons['读取节点'].invoke()
@@ -448,7 +448,7 @@ def test_gui_close_during_measurement_requests_cancel_and_waits(monkeypatch):
 
 def test_gui_close_during_save_waits_and_does_not_discard(monkeypatch):
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a'])
-    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((10,), 0))
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target, **kwargs: RepeatResult((10,), 0))
     monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
     save = Mock()
     monkeypatch.setattr(app, 'save_run', save)
@@ -473,7 +473,7 @@ def test_gui_close_during_save_waits_and_does_not_discard(monkeypatch):
 
 def test_gui_close_after_declining_can_still_save(monkeypatch):
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a'])
-    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((10,), 0))
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target, **kwargs: RepeatResult((10,), 0))
     monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
     saved = Mock()
     monkeypatch.setattr(app, 'save_run', saved)
@@ -528,7 +528,7 @@ def test_result_widget_is_read_only_and_updates_with_diagnostics(monkeypatch):
 def test_selection_change_declined_preserves_measurement_and_selection(monkeypatch, index, new_value):
     saved = Mock()
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a', 'b'])
-    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((10,), 0))
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target, **kwargs: RepeatResult((10,), 0))
     monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
     monkeypatch.setattr(app, 'save_run', saved)
 
@@ -587,7 +587,7 @@ def test_confirming_new_action_discards_pending(monkeypatch):
 
     checker = Mock(return_value=Overview(None, None, None, None))
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a'])
-    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target: RepeatResult((10,), 0))
+    monkeypatch.setattr(app.tasks, 'sample', lambda client, name, stop, target, **kwargs: RepeatResult((10,), 0))
     monkeypatch.setattr(app, 'get_overview', checker)
 
     def scenario(root, buttons):
@@ -682,3 +682,64 @@ def test_gui_escapes_node_names_but_probes_and_saves_original(monkeypatch):
 
     prepare(monkeypatch, scenario)
     assert app.launch() == 0
+
+
+def test_progress_does_not_end_busy_state_and_cancel_waits_for_worker(monkeypatch):
+    import threading
+
+    real_thread = threading.Thread
+    started, release = threading.Event(), threading.Event()
+    enqueue, queued = threading.Event(), threading.Event()
+    launched = []
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a'])
+
+    def sample(client, name, stop, target, *, progress):
+        progress(1, 3)
+        started.set()
+        assert enqueue.wait(5)
+        progress(2, 3)
+        queued.set()
+        assert release.wait(5)
+        return RepeatResult((10,), 0)
+
+    monkeypatch.setattr(app.tasks, 'sample', sample)
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        launched[-1].join(timeout=5)
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        assert started.wait(5)
+        root.tick()  # Progress alone must not mark the work complete.
+        assert buttons['测量节点 A'].config['state'] == 'disabled'
+        assert buttons['取消测量'].config['state'] == 'normal'
+        assert '第 1/3 次请求' in buttons['text_labels'][0].config['textvariable'].get()
+        enqueue.set()
+        assert queued.wait(5)
+        buttons['取消测量'].invoke()
+        root.tick()  # A queued progress event must not prematurely finish cancellation.
+        assert buttons['测量节点 A'].config['state'] == 'disabled'
+        assert '已请求取消' in buttons['text_labels'][0].config['textvariable'].get()
+        release.set()
+        launched[-1].join(timeout=5)
+        assert not launched[-1].is_alive()
+        root.tick()
+        assert buttons['测量节点 A'].config['state'] == 'normal'
+        assert buttons['保存本次 A 的结果'].config['state'] == 'disabled'
+        assert '已取消' in buttons['text_labels'][0].config['textvariable'].get()
+
+    prepare(monkeypatch, scenario)
+
+    def thread_factory(*args, **kwargs):
+        thread = real_thread(*args, **kwargs)
+        launched.append(thread)
+        return thread
+
+    monkeypatch.setattr(app.threading, 'Thread', thread_factory)
+    try:
+        assert app.launch() == 0
+    finally:
+        enqueue.set()
+        release.set()
+        for thread in launched:
+            thread.join(timeout=5)

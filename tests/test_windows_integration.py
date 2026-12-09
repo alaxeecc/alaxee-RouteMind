@@ -307,7 +307,7 @@ def test_native_tk_manual_save_and_history_with_fake_core(monkeypatch, tmp_path)
     monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: [raw_name])
     measured_names = []
 
-    def sample(_client, name, _stop, _target):
+    def sample(_client, name, _stop, _target, **_kwargs):
         measured_names.append(name)
         return RepeatResult((123,), 0)
 

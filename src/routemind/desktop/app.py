@@ -230,6 +230,9 @@ def launch() -> int:
     def overview() -> None:
         start('overview', lambda: get_overview(MihomoClient()))
 
+    def report_progress(current: int, total: int) -> None:
+        events.put(('progress', (current, total)))
+
     def sample() -> None:
         name = candidate_names.get(a_var.get())
         if name is None:
@@ -239,7 +242,8 @@ def launch() -> int:
         if label not in target_map:
             status.set('请选择内置测试目标。')
             return
-        start('sample', lambda: (name, tasks.sample(MihomoClient(), name, stop, target_map[label])))
+        start('sample', lambda: (name, tasks.sample(MihomoClient(), name, stop, target_map[label],
+                                                    progress=report_progress)))
 
     def compare() -> None:
         a, b = candidate_names.get(a_var.get()), candidate_names.get(b_var.get())
@@ -250,7 +254,8 @@ def launch() -> int:
         if label not in target_map:
             status.set('请选择内置测试目标。')
             return
-        start('compare', lambda: (label, tasks.compare(MihomoClient(), a, b, stop, target_map[label])))
+        start('compare', lambda: (label, tasks.compare(MihomoClient(), a, b, stop, target_map[label],
+                                                      progress=report_progress)))
 
     def matrix() -> None:
         name = candidate_names.get(a_var.get())
@@ -264,7 +269,7 @@ def launch() -> int:
             '测速前会在内存读取连接信息以判断流量是否忙碌。\n'
             '本次不切换代理组，也不保存结果。继续吗？', parent=root)
         if confirmed:
-            start('matrix', lambda: tasks.matrix(MihomoClient(), name, stop))
+            start('matrix', lambda: tasks.matrix(MihomoClient(), name, stop, progress=report_progress))
 
     def history() -> None:
         name = candidate_names.get(a_var.get())
@@ -334,6 +339,10 @@ def launch() -> int:
         try:
             while True:
                 kind, data = events.get_nowait()
+                if kind == 'progress':
+                    if busy and active_kind in ('sample', 'compare', 'matrix') and not stop.is_set():
+                        status.set(f'准备第 {data[0]}/{data[1]} 次请求；这不代表已经成功。')
+                    continue
                 if stop.is_set() and active_kind in ('sample', 'compare', 'matrix'):
                     kind = 'cancelled'
                 if kind == 'inventory':
