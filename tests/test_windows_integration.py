@@ -655,8 +655,14 @@ def test_windows_shadow_against_real_pipe_and_fake_controller(monkeypatch):
         assert sum('/delay?' in request for request in requests) == 8
         assert not errors
     finally:
+        for thread in threads:
+            thread.join(timeout=3)
         for handle, thread in zip(handles, threads, strict=True):
             if thread.is_alive():
-                handle.Close()
+                try:
+                    handle.Close()
+                except pywintypes.error as exc:
+                    if exc.winerror != 6:  # Worker may have just closed its handle.
+                        raise
         for thread in threads:
             thread.join(timeout=3)
