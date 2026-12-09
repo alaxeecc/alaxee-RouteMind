@@ -52,3 +52,4 @@
 - 新增命令 `shadow <Selector组名>`：从当前直接节点出发，随机抽取同组另一个可测直接候选，自动完成一次有预算的四轮对照，输出试验性建议或弃权；检测到组变化时停止。手动触发，不是自动调度或切换；随机候选不代表最好，不能证明真实用网体验，未在用户环境验证。详见 ADR-010。
 - Windows 构建增加独立控制台程序 `cli/RouteMind-cli.exe`，提供无 GUI 的手动影子实验入口；与运行文件同目录分发，CI 应验证帮助启动，尚未在用户真实环境验证。不会后台测速或切换。
 - Windows CLI 打包验证曾在 CI `48214018062`、`48214215542`、`48214426553` 失败；定位到重定向输出使用 cp1252，无法输出中文帮助。CLI 入口已配置 UTF-8 输出并补充测试，修复尚待 Windows CI 验证。此前旧 GUI 预览不受此次新增 CLI 打包结果证明影响。
+- Follow-up Windows CI [48214633230](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48214633230) at `71161f7` passed 3.12/3.13, including building the independent console executable and checking its `--help` / `shadow --help` output after UTF-8 fix. This smoke test does not connect to real Clash Party or validate the shadow policy's effectiveness.
