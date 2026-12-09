@@ -12,12 +12,13 @@ from routemind.diagnostics.selftest import check_environment, format_report
 from routemind.probe.activity import ActivityError
 from routemind.probe.guard import ProbeGuardError, active_probe
 from routemind.probe.repeat import RepeatResult
-from routemind.reporting import format_history_pair, format_target_history
+from routemind.reporting import format_daily_coverage, format_history_pair, format_target_history
 from routemind.store.local import (
     StoreError,
     clear_history,
     default_path,
     save_run,
+    summarize_daily,
     summarize_node,
     summarize_pair,
     summarize_targets,
@@ -135,6 +136,8 @@ def launch() -> int:
     pair_history_button.grid(row=4, column=0, columnspan=2, sticky='w', pady=(8, 0))
     help_button = ttk.Button(actions, text='使用说明')
     help_button.grid(row=4, column=2, columnspan=2, sticky='w', pady=(8, 0))
+    daily_button = ttk.Button(actions, text='每日记录 A', state='disabled')
+    daily_button.grid(row=5, column=0, columnspan=2, sticky='w', pady=(8, 0))
     ttk.Label(frame, textvariable=status, wraplength=690).grid(
         row=7, column=0, columnspan=2, sticky='w', pady=(12, 12))
     ttk.Separator(frame).grid(row=8, column=0, columnspan=2, sticky='ew')
@@ -176,6 +179,7 @@ def launch() -> int:
         matrix_button.configure(state='normal' if not value and candidates else 'disabled')
         target_history_button.configure(state='normal' if not value and candidates else 'disabled')
         pair_history_button.configure(state='normal' if not value and len(candidates) >= 2 else 'disabled')
+        daily_button.configure(state='normal' if not value and candidates else 'disabled')
         save_button.configure(state='normal' if not value and pending else 'disabled')
         cancel_button.configure(state='normal' if value and active_kind in ('sample', 'compare', 'matrix')
                                 else 'disabled')
@@ -203,7 +207,8 @@ def launch() -> int:
                     'clear': '清空本地历史中…', 'check': '正在只读检查环境…',
                     'matrix': '正在逐一检查三个目标，约半分钟以上…',
                     'target_history': '读取各目标的本地历史中…',
-                    'pair_history': '读取两节点的本地历史中…'}[kind])
+                    'pair_history': '读取两节点的本地历史中…',
+                    'daily_history': '读取每日本地记录中…'}[kind])
         if kind != 'save':
             result.set('操作进行中，完成后显示结果。')
 
@@ -298,6 +303,14 @@ def launch() -> int:
             return
         start('history', lambda: (label, summarize_node(default_path(), name, target=target_map[label])))
 
+    def daily_history() -> None:
+        name = candidate_names.get(a_var.get())
+        label = target_var.get()
+        if name is None or label not in target_map:
+            status.set('请选择候选节点 A 和内置测试目标。')
+            return
+        start('daily_history', lambda: (label, summarize_daily(default_path(), name, target=target_map[label])))
+
     def target_history() -> None:
         name = candidate_names.get(a_var.get())
         if name is None:
@@ -390,6 +403,9 @@ def launch() -> int:
                 elif kind == 'pair_history':
                     result.set(format_history_pair(data[1], data[0]))
                     status.set('本地历史已并列显示；未发起测速。')
+                elif kind == 'daily_history':
+                    result.set(format_daily_coverage(data[1], data[0]))
+                    status.set('每日记录已读取；未发起测速。')
                 elif kind == 'target_history':
                     result.set(format_target_history(data, 7))
                     status.set('本地目标历史已读取；未发起测速。')
@@ -447,6 +463,7 @@ def launch() -> int:
     history_button.configure(command=history)
     target_history_button.configure(command=target_history)
     pair_history_button.configure(command=pair_history)
+    daily_button.configure(command=daily_history)
     save_button.configure(command=save)
     cancel_button.configure(command=cancel)
     root.protocol('WM_DELETE_WINDOW', close_window)

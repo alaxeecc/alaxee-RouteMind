@@ -782,3 +782,33 @@ def test_help_is_available_without_core_and_preserves_unsaved_result(monkeypatch
     prepare(monkeypatch, scenario)
     monkeypatch.setattr(app, 'MihomoClient', lambda: client)
     assert app.launch() == 0
+
+
+def test_daily_history_respects_unsaved_confirmation_and_uses_selected_target(monkeypatch):
+    from routemind.store.local import DailyCoverage
+
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['private'])
+    monkeypatch.setattr(app.tasks, 'sample', lambda *a, **kw: RepeatResult((10,), 0))
+    monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
+    reader = Mock(return_value=(DailyCoverage(86400, 0, 0, 0, 0),))
+    monkeypatch.setattr(app, 'summarize_daily', reader)
+
+    def scenario(root, buttons):
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['combos'][2].config['textvariable'].set('Cloudflare 204（HTTPS）')
+        buttons['combos'][2].bindings['<<ComboboxSelected>>'](None)
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        buttons['每日记录 A'].invoke()  # default answer declines losing the unsaved result
+        reader.assert_not_called()
+        assert buttons['保存本次 A 的结果'].config['state'] == 'normal'
+        buttons['confirm'] = True
+        buttons['每日记录 A'].invoke()
+        root.tick()
+        reader.assert_called_once_with('local-db', 'private', target='cloudflare-https')
+        assert '无已保存记录（不代表失败）' in buttons['output'].text
+        assert 'private' not in buttons['output'].text
+
+    prepare(monkeypatch, scenario)
+    assert app.launch() == 0

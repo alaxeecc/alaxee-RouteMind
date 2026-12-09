@@ -340,3 +340,60 @@ def summarize_pair(path: Path, name_a: str, name_b: str, days: int = 7, *,
             return HistoryPair(summaries[0], summaries[1])
     except (OSError, sqlite3.Error, UnicodeError, ValueError) as exc:
         raise StoreError('读取本地统计失败，未输出数据库或节点详情。') from exc
+
+
+@dataclass(frozen=True)
+class DailyCoverage:
+    """A UTC day of saved completed runs, not an availability estimate."""
+    day_start: int
+    runs: int
+    attempts: int
+    successes: int
+    timeout_responses: int
+
+
+def summarize_daily(path: Path, name: str, days: int = 7, *,
+                    target: str = DEFAULT_TARGET, now: int | None = None) -> tuple[DailyCoverage, ...]:
+    """Read saved batches for UTC calendar days, including explicit empty days.
+
+    Today is partial; future rows are excluded. No probes, database creation,
+    migration, ranking, or missing-data imputation occurs.
+    """
+    from routemind.store.migrations import APPLICATION_ID, SCHEMA_VERSION
+
+    if not name or isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 30:
+        raise StoreError('节点名不能为空，统计天数须在 1–30 之间。')
+    if target not in TARGET_IDS:
+        raise StoreError('仅支持内置测试目标。')
+    timestamp = int(time.time()) if now is None else now
+    if isinstance(timestamp, bool) or not isinstance(timestamp, int) or not 0 <= timestamp <= 253402300799:
+        raise StoreError('时间戳无效。')
+    today = timestamp // 86400 * 86400
+    start = today - (days - 1) * 86400
+    if start < 0:
+        raise StoreError('时间窗口早于支持的范围。')
+    if not path.is_file():
+        raise StoreError('尚无本地样本数据库。')
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)) as conn:
+            conn.execute('BEGIN')
+            if (conn.execute('PRAGMA application_id').fetchone()[0] != APPLICATION_ID or
+                    conn.execute('PRAGMA user_version').fetchone()[0] != SCHEMA_VERSION):
+                raise StoreError('数据库不属于 RouteMind 或版本不受支持。')
+            key_row = conn.execute('SELECT value FROM metadata WHERE key = ?', ('node_id_key',)).fetchone()
+            if key_row is None or not isinstance(key_row[0], bytes) or len(key_row[0]) != 32:
+                raise StoreError('数据库节点标识密钥无效。')
+            node_id = hmac.new(key_row[0], name.encode('utf-8'), hashlib.sha256).hexdigest()
+            rows = conn.execute('''
+                SELECT (observed_at / 86400) * 86400 AS day_start, COUNT(*),
+                       SUM(attempted), SUM(successes), SUM(timeout_responses)
+                FROM probe_runs
+                WHERE node_id = ? AND target_id = ? AND method_version = ?
+                      AND observed_at >= ? AND observed_at <= ?
+                GROUP BY day_start
+            ''', (node_id, TARGET_IDS[target], METHOD_VERSION, start, timestamp)).fetchall()
+            by_day = {row[0]: row[1:] for row in rows}
+            return tuple(DailyCoverage(day, *by_day.get(day, (0, 0, 0, 0)))
+                         for day in range(today, start - 1, -86400))
+    except (OSError, sqlite3.Error, UnicodeError, ValueError) as exc:
+        raise StoreError('读取本地每日记录失败，未输出数据库或节点详情。') from exc

@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from routemind.probe.compare import Comparison, ComparisonAttempt
 from routemind.probe.matrix import TargetMatrix
 from routemind.probe.repeat import RepeatResult
-from routemind.store.local import HistoryPair, TargetHistory
+from routemind.store.local import DailyCoverage, HistoryPair, TargetHistory
 
 LABELS = {'gstatic-http': 'Google HTTP', 'gstatic-https': 'Google HTTPS',
           'cloudflare-https': 'Cloudflare HTTPS'}
@@ -103,4 +103,18 @@ def format_measurement_caveats(results: tuple[RepeatResult, ...]) -> str:
     ]
     if any(result.failures for result in results):
         lines.append('存在超时响应：中位数排除了这些请求，成功次数不同时不宜直接比较中位数。')
+    return '\n'.join(lines)
+
+
+def format_daily_coverage(rows: tuple[DailyCoverage, ...], target_label: str) -> str:
+    lines = [f'节点 A，目标：{target_label}；按 UTC 日期，今天尚未结束：']
+    for row in rows:
+        day = datetime.fromtimestamp(row.day_start, UTC).strftime('%Y-%m-%d')
+        if row.runs == 0:
+            lines.append(f'{day}：无已保存记录（不代表失败）')
+        else:
+            lines.append(f'{day}：{row.runs} 组，成功 {row.successes}/{row.attempts}，'
+                         f'控制接口 HTTP 408/504 {row.timeout_responses} 次')
+    lines.append('仅含主动保存的完整测量，未测或未保存不可视为成功或失败；不代表全天可用性。')
+    lines.append('旧记录可能使用保存时间且超时未知；系统时间不准也会影响日期。')
     return '\n'.join(lines)

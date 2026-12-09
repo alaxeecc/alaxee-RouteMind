@@ -17,6 +17,7 @@ from routemind.probe.repeat import repeat_delay
 from routemind.probe.targets import DEFAULT_TARGET, TARGET_IDS, TARGETS
 from routemind.reporting import (
     format_comparison_rounds,
+    format_daily_coverage,
     format_history_pair,
     format_matrix_attempts,
     format_measurement_caveats,
@@ -29,6 +30,7 @@ from routemind.store.local import (
     default_path,
     recent_runs,
     save_run,
+    summarize_daily,
     summarize_node,
     summarize_pair,
     summarize_targets,
@@ -74,6 +76,10 @@ def main() -> int:
     pair.add_argument('node_b', help='第二个节点名称')
     pair.add_argument('--days', type=int, default=7, help='统计过去 1–30 天，默认 7 天')
     pair.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET, help='固定测试目标')
+    daily = sub.add_parser('daily-history', help='只读查看节点每天是否有已保存记录')
+    daily.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
+    daily.add_argument('--days', type=int, default=7, help='UTC 日历天数 1–30，含今日，默认 7')
+    daily.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET, help='固定测试目标')
     stats = sub.add_parser('stats', help='查看一个节点近期已保存的汇总')
     stats.add_argument('name', help='节点名称，不要包含订阅地址或凭据')
     stats.add_argument('--days', type=int, default=7, help='统计过去 1–30 天，默认 7 天')
@@ -187,6 +193,9 @@ def main() -> int:
             print(format_history_pair(pair_result, args.target))
         elif args.command == 'target-history':
             print(format_target_history(summarize_targets(default_path(), args.name, args.days), args.days))
+        elif args.command == 'daily-history':
+            print(format_daily_coverage(summarize_daily(default_path(), args.name, args.days,
+                                                        target=args.target), args.target))
         elif args.command == 'stats':
             summary = summarize_node(default_path(), args.name, args.days, target=args.target)
             print(f'测试目标: {args.target}；方法版本: 1')
