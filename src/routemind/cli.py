@@ -2,6 +2,7 @@
 import argparse
 import sys
 from datetime import UTC, datetime
+from typing import Any
 
 from routemind.adapter.baseline import format_baseline, get_baseline
 from routemind.adapter.client import ApiError, MihomoClient
@@ -9,7 +10,7 @@ from routemind.adapter.inventory import classify, require_candidate
 from routemind.adapter.overview import format_overview, get_overview
 from routemind.adapter.pipe import PipeError
 from routemind.diagnostics.selftest import check_environment, format_report
-from routemind.policy.group_baseline import format_group_comparison, read_selector
+from routemind.policy.group_baseline import BaselineError, format_group_comparison, read_selector
 from routemind.policy.manual_advice import evaluate, format_advice
 from routemind.probe.activity import ActivityError, ActivityGate
 from routemind.probe.compare import compare_nodes
@@ -169,11 +170,18 @@ def main() -> int:
                 before = (read_selector(client.proxies(), args.group, args.node_a, args.node_b)
                           if args.group is not None else None)
                 gate = ActivityGate(client)
+
+                def validate_group(proxies: dict[str, Any]) -> None:
+                    if (before is not None and args.group is not None and
+                            read_selector(proxies, args.group, args.node_a, args.node_b) != before):
+                        raise BaselineError('代理组当前项或成员发生变化；本次对照已停止，不作建议。')
+
                 comparison = compare_nodes(client, args.node_a, args.node_b, TARGETS[args.target],
                                            rounds=args.rounds, interval=args.interval,
                                            timeout_ms=args.timeout,
                                            before_each=lambda: check_before_probe(
-                                               client, gate, args.node_a, args.node_b))
+                                               client, gate, args.node_a, args.node_b,
+                                               validate_inventory=validate_group if before is not None else None))
                 after = (read_selector(client.proxies(), args.group, args.node_a, args.node_b)
                          if args.group is not None else None)
             for label, result in [('A', comparison.a), ('B', comparison.b)]:

@@ -79,3 +79,27 @@ def test_cli_rejects_bad_group_before_any_probe(monkeypatch, capsys):
     compare.assert_not_called()
     err = capsys.readouterr().err
     assert '当前选择不是' in err and 'secret-group' not in err
+
+
+def test_mid_run_group_change_stops_further_requests_and_gives_no_partial_advice(monkeypatch, capsys):
+    from routemind.probe.compare import compare_nodes
+
+    nodes = {'node-a': {'type': 'Vless'}, 'node-b': {'type': 'Vless'}}
+    stable = {**group(), **nodes}
+    switched = {**group(now='node-b'), **nodes}
+    client = Mock()
+    # Baseline, initial candidate validation, first preflight, then changed group.
+    client.proxies.side_effect = [stable, stable, stable, switched]
+    client.delay.return_value = 100
+    monkeypatch.setattr(cli, 'MihomoClient', lambda: client)
+    monkeypatch.setattr(cli, 'active_probe', nullcontext)
+    monkeypatch.setattr(cli, 'ActivityGate', lambda _: Mock())
+    monkeypatch.setattr(cli, 'compare_nodes', lambda *a, **kw: compare_nodes(*a, wait=lambda _: None, **kw))
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'compare', 'node-a', 'node-b', '--rounds', '4',
+                                    '--advice', '--group', 'secret-group'])
+    assert cli.main() == 1
+    output = capsys.readouterr()
+    assert '本次对照已停止' in output.err
+    assert '试验建议' not in output.out and '第 1 轮' not in output.out
+    assert 'secret-group' not in output.err and 'node-a' not in output.err
+    assert client.delay.call_count == 1

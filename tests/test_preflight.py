@@ -84,3 +84,19 @@ def test_preflight_rejects_stale_inventory(monkeypatch, times):
     with pytest.raises(ActivityError, match='可能已过时'):
         check_before_probe(client, gate, 'a', clock=Mock(side_effect=times))
     client.delay.assert_not_called()
+
+
+def test_preflight_reuses_inventory_for_additional_group_check():
+    client, gate, validation = Mock(), Mock(), Mock()
+    client.proxies.return_value = GOOD
+    check_before_probe(client, gate, 'a', 'b', validate_inventory=validation)
+    validation.assert_called_once_with(GOOD)
+    client.proxies.assert_called_once_with()
+
+
+def test_preflight_does_not_run_group_check_on_invalid_candidate():
+    client, gate, validation = Mock(), Mock(), Mock()
+    client.proxies.return_value = CHANGED
+    with pytest.raises(ValueError):
+        check_before_probe(client, gate, 'a', validate_inventory=validation)
+    validation.assert_not_called()
