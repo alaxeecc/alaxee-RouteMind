@@ -42,3 +42,4 @@
 - User feedback on the consolidated Windows preview test: “试了功能都没问题” (all tested functions worked). This is a broad user report, not a detailed step-by-step log or evidence of long-term stability, isolated measurement traffic, automatic routing effectiveness, or the earlier CI Tcl/Tk root cause. The preview still performs manual measurements only and does not switch proxy groups.
 - 后续改进：单节点手动测量在桌面及 CLI 按实际顺序展示每次延迟或 HTTP 408/504；仅本次内存展示，显式保存依然只保存汇总，历史无法还原逐次结果。未改变请求预算，也不自动调度或切换；用户实测反馈针对此前预览，不涵盖此改动。
 - 后续改进：多目标手动检查按实际请求顺序显示各目标逐次结果，同时保留各目标汇总；不增加流量，不保存多目标结果，异常或取消不返回部分结果。这项改动尚未经过用户环境实测。
+- 修正历史时间：此前延迟点击保存会把保存时间当成测量时间。新单节点测量在完成时捕获系统时间，保存时使用它；清理仍以当前时间为准，未来时间或超过 30 天的结果拒绝保存。旧记录可能是保存时间，无法还原，历史展示已标注；系统时钟不准仍影响结果。详见 ADR-005。此改动尚未经用户实测。

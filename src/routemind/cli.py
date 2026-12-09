@@ -133,6 +133,8 @@ def main() -> int:
             rows = recent_runs(default_path())
             if not rows:
                 print('暂无已保存的汇总。')
+            if rows:
+                print('记录时间为 UTC；旧记录可能使用保存时间。')
             for observed, node_id, attempted, successes, timeouts, median_ms, target_id in rows:
                 when = datetime.fromtimestamp(observed, UTC).isoformat(timespec='seconds')
                 median_text = f'{median_ms:g} ms' if median_ms is not None else '无'
@@ -194,8 +196,8 @@ def main() -> int:
                                if summary.latest_median_ms is not None else '无成功样本')
                 when = (datetime.fromtimestamp(summary.latest_at, UTC).isoformat(timespec='seconds')
                         if summary.latest_at is not None else '未知')
-                print(f'最近一组完成时间: {when}；该组成功样本中位数: {median_text}')
-                print('最近的已保存测量组（UTC）：')
+                print(f'最近一组记录时间: {when}；该组成功样本中位数: {median_text}')
+                print('最近的已保存测量组（UTC；旧记录可能使用保存时间）：')
                 for run in summary.recent:
                     completed = datetime.fromtimestamp(run.observed_at, UTC).isoformat(timespec='seconds')
                     group_median = f'{run.median_ms:g} ms' if run.median_ms is not None else '无成功样本'

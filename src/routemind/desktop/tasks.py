@@ -149,11 +149,11 @@ def format_summary(summary: NodeSummary) -> str:
         return f'过去 {summary.days} 天没有已保存的测量。'
     lines = [(f'过去 {summary.days} 天：{summary.runs} 组，成功 '
               f'{summary.successes}/{summary.attempts}，HTTP 408/504 {summary.timeout_responses} 次'),
-             '最近完成的测量组（UTC）：']
+             '最近已保存测量的记录时间（UTC）：']
     for run in summary.recent:
         when = datetime.fromtimestamp(run.observed_at, UTC).strftime('%Y-%m-%d %H:%M')
         median = f'{run.median_ms:g} 毫秒' if run.median_ms is not None else '无成功样本'
         lines.append(f'{when}  成功 {run.successes}/{run.attempts}  成功样本中位数 {median}')
-    lines.append('中位数只包含成功请求；仅含已保存的完成测量，旧记录超时未知。')
+    lines.append('中位数只包含成功请求；仅含已保存的完成测量；旧记录可能使用保存时间，超时未知。')
     lines.append('HTTP 408/504 不等于节点故障，不代表长期表现。')
     return '\n'.join(lines)

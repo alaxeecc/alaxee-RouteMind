@@ -2,7 +2,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from statistics import median
-from time import sleep
+from time import sleep, time
 
 from routemind.adapter.client import HTTPStatusError, MihomoClient
 from routemind.probe.targets import DEFAULT_TARGET, TARGETS
@@ -21,6 +21,7 @@ class RepeatResult:
     target: str = TARGETS[DEFAULT_TARGET]
     timeout_ms: int = 5000
     attempts: tuple[RepeatAttempt, ...] = ()  # In-memory only; old summaries have no sequence.
+    completed_at: int | None = None  # UTC epoch seconds, captured after the last response.
 
     @property
     def median_ms(self) -> float | None:
@@ -66,4 +67,4 @@ def repeat_delay(
                 raise
             failures += 1
             attempts.append(RepeatAttempt(None, exc.status))
-    return RepeatResult(tuple(delays), failures, url, timeout_ms, tuple(attempts))
+    return RepeatResult(tuple(delays), failures, url, timeout_ms, tuple(attempts), int(time()))

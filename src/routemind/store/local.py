@@ -69,6 +69,10 @@ def save_run(path: Path, name: str, result: RepeatResult, *, now: int | None = N
     timestamp = int(time.time()) if now is None else now
     if not isinstance(timestamp, int) or isinstance(timestamp, bool) or timestamp < 0:
         raise StoreError('时间戳无效。')
+    observed = timestamp if result.completed_at is None else result.completed_at
+    if (isinstance(observed, bool) or not isinstance(observed, int) or observed < 0
+            or observed > timestamp or observed < timestamp - RETENTION_DAYS * 86400):
+        raise StoreError('测量时间无效、超过保留期限或在未来；请检查系统时间并重新测量。')
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(path, timeout=5)) as conn:
@@ -86,7 +90,7 @@ def save_run(path: Path, name: str, result: RepeatResult, *, now: int | None = N
                 conn.execute('''INSERT INTO probe_runs
                     (observed_at, node_id, target_id, method_version, attempted, successes,
                      timeout_responses, median_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
-                    (timestamp, node_id, TARGET_IDS[target_key], METHOD_VERSION, attempted,
+                    (observed, node_id, TARGET_IDS[target_key], METHOD_VERSION, attempted,
                      len(result.delays_ms), result.failures, result.median_ms))
                 conn.execute('DELETE FROM probe_runs WHERE observed_at < ?',
                              (timestamp - RETENTION_DAYS * 86400,))

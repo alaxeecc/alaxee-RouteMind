@@ -61,3 +61,15 @@ def test_ordered_attempts_display_without_persisted_detail():
     assert '保存仅包含汇总' in text
     assert 'private' not in text
     assert format_sample_attempts(RepeatResult((100,), 1)) == ''
+
+
+def test_repeat_records_completion_after_final_response(monkeypatch):
+    from routemind.probe import repeat
+
+    clock = Mock(return_value=1234.9)
+    monkeypatch.setattr(repeat, 'time', clock)
+    client = Mock()
+    client.delay.return_value = 20
+    result = repeat_delay(client, 'node', TARGET, count=1)
+    assert result.completed_at == 1234
+    clock.assert_called_once_with()

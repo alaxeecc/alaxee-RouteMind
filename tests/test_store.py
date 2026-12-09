@@ -256,3 +256,28 @@ def test_clear_history_never_creates_or_deletes_foreign_database(tmp_path):
         clear_history(foreign)
     with sqlite3.connect(foreign) as conn:
         assert conn.execute('SELECT value FROM things').fetchone() == ('safe',)
+
+
+def test_delayed_save_uses_completion_time_and_retention_uses_save_time(tmp_path):
+    from routemind.store.local import summarize_node
+
+    path = tmp_path / 'history.sqlite3'
+    result = RepeatResult((25,), 0, completed_at=1000)
+    save_run(path, 'node', result, now=2000)
+    summary = summarize_node(path, 'node', now=2000)
+    assert summary.latest_at == 1000
+    assert summary.recent[0].observed_at == 1000
+    old = RepeatResult((30,), 0, completed_at=2001)
+    now = 2001 + RETENTION_DAYS * 86400 + 1
+    save_run(path, 'node', RepeatResult((35,), 0, completed_at=now), now=now)
+    assert summarize_node(path, 'node', now=now).runs == 1
+    with pytest.raises(StoreError, match='保留期限'):
+        save_run(path, 'node', old, now=now)
+
+
+@pytest.mark.parametrize('completed', [-1, True, 1001, 1.5])
+def test_invalid_completion_time_does_not_create_database(tmp_path, completed):
+    path = tmp_path / 'history.sqlite3'
+    with pytest.raises(StoreError, match='测量时间无效'):
+        save_run(path, 'node', RepeatResult((10,), 0, completed_at=completed), now=1000)
+    assert not path.exists()
