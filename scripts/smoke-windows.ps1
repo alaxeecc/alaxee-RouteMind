@@ -19,3 +19,21 @@ try {
     $process.Refresh()
     if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
 }
+
+# Check the packaged console tool without touching any controller or network.
+$cliExe = Join-Path (Split-Path (Resolve-Path $Exe)) 'cli/RouteMind-cli.exe'
+if (-not (Test-Path -LiteralPath $cliExe -PathType Leaf)) { throw 'Console executable is missing.' }
+$previousPythonUtf8 = $env:PYTHONUTF8
+try {
+    $env:PYTHONUTF8 = '1'
+    $helpText = & $cliExe --help | Out-String
+    if ($LASTEXITCODE -ne 0 -or $helpText -notmatch '\bshadow\b') {
+        throw 'Console executable help failed or shadow command is missing.'
+    }
+    $shadowHelp = & $cliExe shadow --help | Out-String
+    if ($LASTEXITCODE -ne 0 -or $shadowHelp -notmatch '\-\-target') {
+        throw 'Console shadow help failed.'
+    }
+} finally {
+    $env:PYTHONUTF8 = $previousPythonUtf8
+}

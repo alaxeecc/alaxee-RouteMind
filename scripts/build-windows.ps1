@@ -17,7 +17,12 @@ try {
     & uv run --locked --group build pyinstaller --noconfirm --clean --onedir --windowed `
         --name RouteMind --paths src src/routemind/desktop_launcher.py
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed; build stopped.' }
-    Write-Host 'Build complete: dist/RouteMind/RouteMind.exe'
+    Write-Host 'Building separate console executable for manual shadow experiments.'
+    & uv run --locked --group build pyinstaller --noconfirm --clean --onedir --console `
+        --name RouteMind-cli --paths src src/routemind/cli_launcher.py
+    if ($LASTEXITCODE -ne 0) { throw 'CLI PyInstaller failed; build stopped.' }
+    Move-Item -LiteralPath 'dist/RouteMind-cli' -Destination 'dist/RouteMind/cli'
+    Write-Host 'Build complete: dist/RouteMind/RouteMind.exe and cli/RouteMind-cli.exe'
     Write-Host 'Keep the entire RouteMind folder together; this is not a single-file build.'
 } finally {
     Pop-Location
