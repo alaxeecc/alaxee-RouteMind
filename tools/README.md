@@ -101,6 +101,18 @@ v13 + YouTube 视频数据（只限 googlevideo.com）→ 视频优选 = fallbac
 经常卡住的节点 6 小时内不进分档；测速时顺便检查能不能连上托管在 Cloudflare 上的网站，连不上的节点不进分档。
 测试参数：`--cf-url URL|none`；fakenet `-blackhole 端口=域名后缀`。
 
+## 测速助手 v22 + 覆写 v22（更易用：覆写由助手在本机提供；不再收集 Smart 数据）
+
+行为和 v21 完全一样（直连竞速、网页竞速、下载优选、大流量分档都不变），只改了装和看的方式：
+
+- **覆写不用再复制粘贴**：助手在本机提供 `http://127.0.0.1:47891/RouteMind.js`。Clash Party「覆写」页顶部「输入覆写 URL」粘贴这个网址 → 导入 → 打开「全局启用」，旧覆写关掉「全局启用」。只做一次；以后升级助手后，在 RouteMind.js 卡片上点刷新按钮即可。
+  - Clash Party 下载远程覆写时走混合端口代理，但 Chromium 对 127.0.0.1 默认不走代理（实测经代理也能拿到，200）。
+  - VPS-A-CF 的连接信息不进程序、不进 Git：助手第一次提供覆写时从 Clash Party 原来的覆写文件里**只读**找出来（`%APPDATA%\mihomo-party\override\*.js`），存在本机 `%LOCALAPPDATA%\RouteMind\vpsa.json`。找不到就不加 VPS-A-CF，其余照常。
+  - 覆写里加了一个隐藏分组 `RM-覆写版本-22`，助手据此判断覆写是否最新。
+- **status.txt 最上面一段「需要你做的事」**：正常时只写「没有，一切正常」；否则写清楚要点哪里（换成网址覆写 / 点刷新 / Clash Party 没开）。
+- **再双击程序**：是 = 用记事本打开状态报告，否 = 卸载（再确认一次），取消 = 不动。
+- **关掉 Smart 收集数据**（`collectdata: false`，不再设置 `smart-collector-size`）：那个 CSV 内核自己从不读（LightGBM 用的是内置模型权重），助手也不用它；只在 v18 时给人分析用过一次。关掉省硬盘和 CPU。
+
 ## 测速助手 v21 + 覆写 v21（直连竞速，取代 v20 的直连优选）
 
 用户反馈 v20 替代不了浏览器扩展 alaxee-Proxy 的「智能分流」。读了扩展源码（`src/smart-beta-policy.js`、`smart-beta-observer.js`）后确认原因：

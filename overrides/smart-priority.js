@@ -1,5 +1,8 @@
-// RouteMind 优化覆写 v21 —— v20 + 直连竞速（不被墙、直连验证能打开的网站，网页连接同时走直连和 Smart，谁快用谁；配合测速助手 v21）
+// RouteMind 优化覆写 v22 —— v21 + 由测速助手在本机提供（一次导入，以后点刷新即可更新）+ 不再收集 Smart 数据
 //
+// 安装（v22 起）：Clash Party「覆写」页顶部「输入覆写 URL」粘贴 http://127.0.0.1:47891/RouteMind.js → 导入 → 打开「全局启用」，
+//   旧的覆写关掉「全局启用」。以后助手升级、status.txt 提示覆写需要更新时，在这张卡片上点一下刷新按钮即可。
+//   这份由测速助手（第 22 版起）在本机提供；VPS-A-CF 的连接信息由助手从你原来的覆写里读出后填进去（只在本机）。
 // 前提：
 //   - 关掉 Clash Party「内核设置 → 使用自动 Smart 规则覆写」，覆写页只开本项。
 //   - 同一页面关掉「使用 1-RTT 延迟测试」（覆写改不了，Clash Party 会在覆写之后写回）。
@@ -56,7 +59,8 @@
 //          v18 按本机收集数据：同网站同时段明显偏慢的「电信优选」类节点降权（六折，不禁用）；
 //          v19 IDM 下载池 6 个节点轮流、不再被内核健康检查切到 Smart；
 //          v20 直连优选：经代理常常打不开、直连验证能打开的网站改走直连（助手自动判断、自动撤回）；
-//          v21 直连竞速：直连验证通过的网站，网页连接同时走直连和 Smart（覆盖「直连更快」，不只是「代理打不开」）。
+//          v21 直连竞速：直连验证通过的网站，网页连接同时走直连和 Smart（覆盖「直连更快」，不只是「代理打不开」）；
+//          v22 由测速助手在本机提供（导入一次网址，以后点刷新更新）；关掉 Smart 收集数据。
 
 function main(config) {
   const log = (s) => console.log('[RM] ' + s)
@@ -102,12 +106,11 @@ function main(config) {
   }
   log('实测偏慢的一类节点降权：' + DEMOTE)
 
-  config.profile = config.profile || {}
-  if (!config.profile['smart-collector-size']) config.profile['smart-collector-size'] = 100
+  // v22：不再收集数据（smart_weight_data.csv 只给人分析用，内核自己从不读它；分析已做完，网页体检由测速助手量）
   for (const g of groups) {
     if (isSmart(g)) {
       g.uselightgbm = true
-      g.collectdata = true
+      g.collectdata = false
     }
   }
 
@@ -134,6 +137,12 @@ function main(config) {
     return o
   }
   const add = (g) => { if (!hasGroup(g.name)) groups.push(g) }
+  // 版本标记（隐藏）：测速助手据此判断覆写是不是最新版，在 status.txt 里提醒你点刷新
+  const OVERRIDE_VERSION = 22
+  for (let i = groups.length - 1; i >= 0; i--) {
+    if (groups[i] && /^RM-覆写版本-/.test(groups[i].name)) groups.splice(i, 1)
+  }
+  groups.push({ name: 'RM-覆写版本-' + OVERRIDE_VERSION, type: 'select', proxies: ['DIRECT'], hidden: true })
   let helperReady = hasGroup(PROBE) && hasGroup(DL)
   if (nexus && !helperReady) {
     add(Object.assign({ name: PROBE, type: 'select', hidden: true }, members([])))
@@ -258,6 +267,6 @@ function main(config) {
   }
   if (slowed) log('订阅源测速间隔改为 900 秒：' + slowed + ' 个')
 
-  log('完成（v21）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
+  log('完成（v22）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
   return config
 }

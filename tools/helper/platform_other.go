@@ -36,6 +36,11 @@ func messageBox(title, text string, yesNo bool) bool {
 	fmt.Printf("[%s]\n%s\n", title, text)
 	return false
 }
+func messageBox3(title, text string) int {
+	fmt.Printf("[%s]\n%s\n", title, text)
+	return 0
+}
+func openStatus(cfg Config)       { fmt.Println(filepath.Join(cfg.DataDir, "status.txt")) }
 func install(self string) error   { return fmt.Errorf("只支持 Windows") }
 func uninstall(self string) error { return fmt.Errorf("只支持 Windows") }
 

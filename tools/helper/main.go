@@ -14,7 +14,7 @@
 //
 // 用法（Windows）：
 //   双击                → 安装（复制到 %LOCALAPPDATA%\RouteMind，设为开机自动运行，并马上在后台启动）
-//   已安装时再双击      → 询问是否卸载
+//   已安装时再双击      → 是 = 打开状态报告，否 = 卸载
 //   --run               → 后台运行（开机自动运行时用的就是这个）
 //   --once              → 立即做一次完整测速后退出（调试用）
 //   --controller URL --secret S  → 不找命名管道，直接连这个 HTTP 控制地址（测试用）
@@ -40,7 +40,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "21"
+const Version = "22"
 
 func main() {
 	var (
@@ -162,7 +162,10 @@ func runBackground(cfg Config, once bool) {
 		rc.Direct = dr
 		go h.Run(ctx)
 		go dr.Run(ctx)
-		e.statusExtra = func() string { return rc.Report() + "\r\n" + dr.Report() + "\r\n" + dl.Report() }
+		e.statusExtra = func() string {
+			px, err := e.ctl.Proxies()
+			return Advice(px, err) + "\r\n" + rc.Report() + "\r\n" + dr.Report() + "\r\n" + dl.Report()
+		}
 		e.raceLat = rc.NodeLatency
 		rc.IDMBusy = dl.Busy
 		go rc.Run(ctx)
@@ -190,13 +193,23 @@ func interactive(cfg Config, self string) {
 			messageBox(title, "升级失败："+err.Error(), false)
 			return
 		}
-		messageBox(title, "已升级到第 "+Version+" 版，测速成绩都保留了。\n\n"+
-			"这一版：网页竞速的替补（VPS-B 等）不再接视频之类的大流量网站，留着专门救卡住的网页；没有别的合适节点时大流量网站交还给 Smart。status.txt 标出版本号，网页体检分开统计 IDM 下载时 / 没下载时、晚上 / 其他时间。测速成绩和网页体检都保留。\n\n请换上覆写 v19（status.txt 最上面的「网页体检」会显示网页打开有多快）。", false)
+		messageBox(title, "已升级到第 "+Version+" 版，测速成绩、网页体检都保留了。\n\n"+
+			"这一版更好用了：覆写改由助手在本机提供，以后不用再复制粘贴长脚本。\n"+
+			"接下来会打开状态报告（status.txt），照最上面「需要你做的事」做一次就好。", false)
+		openStatus(cfg)
 		return
 	}
 	if instanceRunning() {
-		if messageBox(title, "测速助手已经在后台运行了。\n\n要卸载它吗？\n（卸载后，下载和浏览器都会交还给 Smart 自动选择）", true) {
-			doUninstall(cfg, self)
+		switch messageBox3(title, "测速助手（第 "+Version+" 版）正在后台运行。\n\n"+
+			"「是」：打开状态报告（最上面写着需要你做的事）\n"+
+			"「否」：卸载（下载和浏览器都会交还给 Smart 自动选择）\n"+
+			"「取消」：什么也不做") {
+		case 1:
+			openStatus(cfg)
+		case 2:
+			if messageBox(title, "确定要卸载测速助手吗？", true) {
+				doUninstall(cfg, self)
+			}
 		}
 		return
 	}
@@ -208,7 +221,13 @@ func interactive(cfg Config, self string) {
 	px, err := ctl.Proxies()
 	if err == nil {
 		if _, ok := px[GroupProbe]; !ok {
-			messageBox(title, "Clash Party 里还没有测速用的分组。\n\n请先把覆写换成新版（v19），确认执行日志里有「测速助手分组已就绪」，然后再双击一次这个程序。", false)
+			// 还没有覆写：照样装上（助手运行后才能在本机提供覆写），再告诉用户导入网址
+			if err := install(self); err != nil {
+				messageBox(title, "安装失败："+err.Error(), false)
+				return
+			}
+			messageBox(title, "已安装，在后台运行。还差一步（只要做一次）：\n\n"+
+				"Clash Party「覆写」页顶部「输入覆写 URL」框里粘贴\n"+OverrideURL+"\n点「导入」，再打开新卡片 RouteMind.js 的「全局启用」。", false)
 			return
 		}
 	}
@@ -220,7 +239,7 @@ func interactive(cfg Config, self string) {
 		"它只在你连续 5 分钟没用网时测速；你一打开网页，半秒内就停，等你空闲了再接着测。\n"+
 		"第一次要把所有节点测一遍，可能要分几次、几个小时才测完；测完一部分就会先用起来。\n"+
 		"之后，Clash Party「代理」页面的「测速第1名」分组会显示它选出的最快节点。\n\n"+
-		"测速结果：%s\n要卸载：再双击一次这个程序。", filepath.Join(cfg.DataDir, "status.txt")), false)
+		"测速结果：%s\n以后想看状态或卸载：再双击一次这个程序。", filepath.Join(cfg.DataDir, "status.txt")), false)
 }
 
 func doUninstall(cfg Config, self string) {

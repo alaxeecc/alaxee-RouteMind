@@ -164,6 +164,29 @@ func messageBox(title, text string, yesNo bool) bool {
 	return r == 6 // IDYES
 }
 
+// messageBox3：是 / 否 / 取消。返回 1 = 是，2 = 否，0 = 取消。
+func messageBox3(title, text string) int {
+	t, _ := syscall.UTF16PtrFromString(title)
+	m, _ := syscall.UTF16PtrFromString(text)
+	r, _, _ := procMessageBoxW.Call(0, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(t)), 0x03|0x20) // MB_YESNOCANCEL | MB_ICONQUESTION
+	switch r {
+	case 6:
+		return 1
+	case 7:
+		return 2
+	}
+	return 0
+}
+
+// openStatus：用记事本打开 status.txt。
+func openStatus(cfg Config) {
+	p := filepath.Join(cfg.DataDir, "status.txt")
+	if _, err := os.Stat(p); err != nil {
+		_ = os.WriteFile(p, []byte("测速助手刚开始运行，几分钟后再看。\r\n\r\n"+Advice(nil, errors.New("未连接"))), 0o644)
+	}
+	_ = exec.Command("notepad.exe", p).Start()
+}
+
 // ---------- 安装 / 卸载 ----------
 
 func installedPath() string { return filepath.Join(dataDir(), exeName) }
