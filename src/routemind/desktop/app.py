@@ -133,6 +133,8 @@ def launch() -> int:
     target_history_button.grid(row=3, column=2, columnspan=2, sticky='w', pady=(8, 0))
     pair_history_button = ttk.Button(actions, text='历史并列 A/B', state='disabled')
     pair_history_button.grid(row=4, column=0, columnspan=2, sticky='w', pady=(8, 0))
+    help_button = ttk.Button(actions, text='使用说明')
+    help_button.grid(row=4, column=2, columnspan=2, sticky='w', pady=(8, 0))
     ttk.Label(frame, textvariable=status, wraplength=690).grid(
         row=7, column=0, columnspan=2, sticky='w', pady=(12, 12))
     ttk.Separator(frame).grid(row=8, column=0, columnspan=2, sticky='ew')
@@ -167,6 +169,7 @@ def launch() -> int:
         overview_button.configure(state='disabled' if value else 'normal')
         clear_button.configure(state='disabled' if value else 'normal')
         check_button.configure(state='disabled' if value else 'normal')
+        help_button.configure(state='disabled' if value else 'normal')
         sample_button.configure(state='normal' if not value and candidates else 'disabled')
         history_button.configure(state='normal' if not value and candidates else 'disabled')
         compare_button.configure(state='normal' if not value and len(candidates) >= 2 else 'disabled')
@@ -220,6 +223,19 @@ def launch() -> int:
             except Exception:  # noqa: BLE001 - keep UI responsive without leaking errors
                 events.put(('error', '操作失败，请确认 Clash Party 和本地数据状态。'))
         threading.Thread(target=worker, daemon=True).start()
+
+    def help_info() -> None:
+        messagebox.showinfo(
+            'RouteMind 使用说明',
+            '1. 先打开 Clash Party，再点「读取节点」，选择节点 A。\n'
+            '2. 点「测量节点 A」进行三次小流量测试，可能需要半分钟或更久。\n'
+            '   完成后可选「保存本次 A 的结果」；不点就不会保存。\n'
+            '3. 选择不同的节点 B 后，可手动「对照 A 和 B」。\n'
+            '   「多目标检查 A」会分别访问三个地址，启动前会再次确认。\n'
+            '4. 历史按钮只查看已经保存的记录，不发起测速。\n'
+            '5. 「检查环境」和「连接概况」会临时读取内核信息，不会测速。\n\n'
+            '测速会产生少量网络流量；网络忙碌或检查失败时会停止。\n'
+            '程序不会自动测速或切换代理组。不要分享节点名称或本地数据库。', parent=root)
 
     def load() -> None:
         start('inventory', lambda: tasks.candidate_names(MihomoClient()))
@@ -423,6 +439,7 @@ def launch() -> int:
     load_button.configure(command=load)
     overview_button.configure(command=overview)
     check_button.configure(command=check)
+    help_button.configure(command=help_info)
     clear_button.configure(command=clear)
     sample_button.configure(command=sample)
     compare_button.configure(command=compare)

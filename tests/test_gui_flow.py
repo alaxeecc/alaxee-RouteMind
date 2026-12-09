@@ -159,7 +159,9 @@ def prepare(monkeypatch, scenario):
     tk = SimpleNamespace(Tk=lambda: root, StringVar=FakeVar, ttk=ttk,
                          Text=lambda *a, **kw: FakeWidget(registry, 'Text', *a, **kw),
                          Canvas=lambda *a, **kw: FakeWidget(registry, 'Canvas', *a, **kw),
-                         messagebox=SimpleNamespace(askyesno=lambda *a, **kw: registry.get('confirm', False)))
+                         messagebox=SimpleNamespace(askyesno=lambda *a, **kw: registry.get('confirm', False),
+                                                    showinfo=lambda *a, **kw: registry.setdefault(
+                                                        'help_calls', []).append((a, kw))))
     monkeypatch.setitem(sys.modules, 'tkinter', tk)
     monkeypatch.setattr(app.threading, 'Thread', ImmediateThread)
     monkeypatch.setattr(app, 'active_probe', nullcontext)
@@ -713,6 +715,7 @@ def test_progress_does_not_end_busy_state_and_cancel_waits_for_worker(monkeypatc
         root.tick()  # Progress alone must not mark the work complete.
         assert buttons['测量节点 A'].config['state'] == 'disabled'
         assert buttons['取消测量'].config['state'] == 'normal'
+        assert buttons['使用说明'].config['state'] == 'disabled'
         assert '第 1/3 次请求' in buttons['text_labels'][0].config['textvariable'].get()
         enqueue.set()
         assert queued.wait(5)
@@ -743,3 +746,39 @@ def test_progress_does_not_end_busy_state_and_cancel_waits_for_worker(monkeypatc
         release.set()
         for thread in launched:
             thread.join(timeout=5)
+
+
+def test_help_is_available_without_core_and_preserves_unsaved_result(monkeypatch):
+    client = Mock()
+    measured = Mock(return_value=RepeatResult((10,), 0))
+    saved = Mock()
+    monkeypatch.setattr(app.tasks, 'candidate_names', lambda client: ['a'])
+    monkeypatch.setattr(app.tasks, 'sample', measured)
+    monkeypatch.setattr(app, 'default_path', lambda: 'local-db')
+    monkeypatch.setattr(app, 'save_run', saved)
+
+    def scenario(root, buttons):
+        buttons['使用说明'].invoke()
+        assert '测量节点 A' in buttons['help_calls'][0][0][1]
+        assert '不会自动测速或切换代理组' in buttons['help_calls'][0][0][1]
+        measured.assert_not_called()
+        saved.assert_not_called()
+        client.proxies.assert_not_called()
+        client.delay.assert_not_called()
+        client.connections.assert_not_called()
+        buttons['读取节点'].invoke()
+        root.tick()
+        buttons['测量节点 A'].invoke()
+        root.tick()
+        before = buttons['output'].get()
+        buttons['使用说明'].invoke()
+        assert buttons['output'].get() == before
+        assert buttons['保存本次 A 的结果'].config['state'] == 'normal'
+        saved.assert_not_called()
+        buttons['保存本次 A 的结果'].invoke()
+        root.tick()
+        saved.assert_called_once_with('local-db', 'a', RepeatResult((10,), 0))
+
+    prepare(monkeypatch, scenario)
+    monkeypatch.setattr(app, 'MihomoClient', lambda: client)
+    assert app.launch() == 0
