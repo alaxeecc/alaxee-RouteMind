@@ -57,3 +57,4 @@
 - Windows 自动化新增影子实验的真实命名管道与模拟控制器联调：验证管道绑定、当前组选候选、八次模拟结果和建议生成，测试跳过实际等待与流量采样，不访问真实网络或 Clash Party；需以对应 CI 结果为准。
 - CI [48215358641](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48215358641) failed on Python 3.12 due to a double-close race in the new fake-pipe test cleanup, not a demonstrated product failure. After fixing cleanup, [48215545505](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/48215545505) at `3b17bd6` passed Windows 3.12/3.13, including the real named-pipe/fake-controller shadow path and packaged GUI/console help smoke checks; real user environment remains unverified.
 - 已实现可选保存完整成对影子实验到独立本地库（默认不保存），及按相同当前/候选/目标分组的本地历史和独立清理；原单节点历史清理不清除该库。只存伪名和四轮测量，伪名密钥同库，不可分享；不自动探测、排名或切换。仅从已保存批次观察，存在选择性保存、随机抽样和同名配置变化偏差；详见 ADR-011。尚未在用户真实环境测试。
+- 影子实验显式保存后，新增只针对同组、同一有序节点对、目标和方法的近 24 小时跨批次重复性线索；至少三批、时间跨度和新鲜度达门槛且没有相反/弃权，才显示线索。未来时间、异常或超量记录中止，不触发切换；选择性保存、随机候选、系统时钟和同名替换均限制其意义。阈值未校准、真实体验和用户环境未验证，见 ADR-012。

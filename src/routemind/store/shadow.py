@@ -177,16 +177,47 @@ def read_shadow(path: Path, group: str, *, now: int | None = None, days: int = 7
                     ORDER BY observed_at DESC, batch_id DESC LIMIT 1000''',
                                 (_id(key, 'group', group), METHOD_VERSION, timestamp - days * 86400,
                                  timestamp)).fetchall()
-            result = []
-            for observed, current, alternate, target, encoded in rows:
-                if (not isinstance(observed, int) or observed < 0 or observed > 253402300799
-                        or not isinstance(current, str) or re.fullmatch(r'[0-9a-f]{64}', current) is None
-                        or not isinstance(alternate, str) or re.fullmatch(r'[0-9a-f]{64}', alternate) is None
-                        or not isinstance(target, str) or target not in TARGETS or not isinstance(encoded, str)):
-                    raise StoreError('影子实验记录无效，已停止读取。')
-                advice = evaluate(_decode(encoded, TARGETS[target]))
-                result.append(SavedBatch(observed, current, alternate, target, advice.candidate))
-            return tuple(result)
+            return tuple(_saved_batch(row) for row in rows)
+    except (OSError, sqlite3.Error, UnicodeError, OverflowError) as exc:
+        raise StoreError('影子实验读取失败，未输出名称或数据库详情。') from exc
+
+
+def _saved_batch(row: tuple) -> SavedBatch:
+    observed, current, alternate, target, encoded = row
+    if (not isinstance(observed, int) or observed < 0 or observed > 253402300799
+            or not isinstance(current, str) or re.fullmatch(r'[0-9a-f]{64}', current) is None
+            or not isinstance(alternate, str) or re.fullmatch(r'[0-9a-f]{64}', alternate) is None
+            or not isinstance(target, str) or target not in TARGETS or not isinstance(encoded, str)):
+        raise StoreError('影子实验记录无效，已停止读取。')
+    advice = evaluate(_decode(encoded, TARGETS[target]))
+    return SavedBatch(observed, current, alternate, target, advice.candidate)
+
+
+def read_pair(path: Path, group: str, current: str, alternate: str, target: str, *,
+              now: int | None = None) -> tuple[SavedBatch, ...]:
+    """Read one exact ordered pair, target and method, within 24 hours, from a single snapshot."""
+    if not group or not current or not alternate or current == alternate or target not in TARGETS:
+        raise StoreError('影子实验对象或目标无效。')
+    timestamp = int(time.time()) if now is None else now
+    if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
+        raise StoreError('时间戳无效。')
+    if not path.is_file():
+        raise StoreError('尚无已保存的影子实验记录。')
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)) as conn:
+            conn.execute('BEGIN')
+            key = _identity(conn, initialize=False)
+            rows = conn.execute('''SELECT observed_at, current_id, alternate_id, target, rounds FROM batches
+                WHERE group_id = ? AND current_id = ? AND alternate_id = ? AND target = ? AND method = ?
+                      AND observed_at >= ? ORDER BY observed_at DESC, batch_id DESC LIMIT 1001''',
+                (_id(key, 'group', group), _id(key, 'node', current), _id(key, 'node', alternate),
+                 target, METHOD_VERSION, timestamp - 86400)).fetchall()
+            if len(rows) > 1000:
+                raise StoreError('实验记录过多，无法完整核对；不生成线索。')
+            batches = tuple(_saved_batch(row) for row in rows)
+            if any(batch.observed_at > timestamp for batch in batches):
+                raise StoreError('记录时间位于未来，请检查系统时间；不生成线索。')
+            return batches
     except (OSError, sqlite3.Error, UnicodeError, OverflowError) as exc:
         raise StoreError('影子实验读取失败，未输出名称或数据库详情。') from exc
 

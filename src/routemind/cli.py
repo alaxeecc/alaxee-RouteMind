@@ -1,6 +1,7 @@
 """Explicit, local-only command line interface."""
 import argparse
 import sys
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -11,6 +12,7 @@ from routemind.adapter.inventory import classify, require_candidate
 from routemind.adapter.overview import format_overview, get_overview
 from routemind.adapter.pipe import PipeError
 from routemind.diagnostics.selftest import check_environment, format_report
+from routemind.policy.corroboration import assess_pair, format_corroboration
 from routemind.policy.group_baseline import BaselineError, format_group_comparison, read_selector
 from routemind.policy.manual_advice import evaluate, format_advice
 from routemind.policy.shadow import run_shadow
@@ -41,7 +43,13 @@ from routemind.store.local import (
     summarize_pair,
     summarize_targets,
 )
-from routemind.store.shadow import clear_shadow, default_shadow_path, read_shadow, save_shadow
+from routemind.store.shadow import (
+    clear_shadow,
+    default_shadow_path,
+    read_pair,
+    read_shadow,
+    save_shadow,
+)
 from routemind.terminal import safe_terminal_text
 
 TARGET = TARGETS[DEFAULT_TARGET]
@@ -196,6 +204,10 @@ def main() -> int:
             if args.save:
                 save_shadow(default_shadow_path(), args.group, shadow_result)
                 print('已将本次成对实验伪名化保存到本机；不要分享该数据库。')
+                evidence_time = int(time.time())
+                history = read_pair(default_shadow_path(), args.group, shadow_result.current,
+                                    shadow_result.alternate, args.target, now=evidence_time)
+                print(format_corroboration(assess_pair(history, evidence_time)))
             print('A 是内核上报的当前项；B 是从同组候选中随机抽取的一项，不代表最佳候选。')
             if args.show_names:
                 for label, name in (('A', shadow_result.current), ('B', shadow_result.alternate)):

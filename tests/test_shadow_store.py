@@ -136,3 +136,32 @@ def test_historical_pairs_do_not_mix_candidates_targets_or_current(tmp_path):
     text = format_shadow_history(entries, 7)
     assert text.count('1 批') == 3
     assert '建议候选 1' in text and '建议当前 1' in text and '弃权 1' in text
+
+
+def test_read_pair_filters_by_all_keys_and_time(tmp_path):
+    from routemind.store.shadow import read_pair
+
+    path = tmp_path / 'evidence.db'
+    save_shadow(path, 'secret-group', observed(now=1000), now=1000)
+    save_shadow(path, 'secret-group', observed(now=2000), now=2000)
+    save_shadow(path, 'other-group', observed(now=2000), now=2000)
+    assert len(read_pair(path, 'secret-group', 'secret-a', 'secret-b', 'gstatic-http', now=2000)) == 2
+    with pytest.raises(StoreError, match='时间位于未来'):
+        read_pair(path, 'secret-group', 'secret-a', 'secret-b', 'gstatic-http', now=1500)
+    assert not read_pair(path, 'secret-group', 'secret-b', 'secret-a', 'gstatic-http', now=2000)
+    assert not read_pair(path, 'secret-group', 'secret-a', 'secret-b', 'gstatic-https', now=2000)
+    assert not read_pair(path, 'secret-group', 'secret-a', 'secret-b', 'gstatic-http', now=100000)
+
+
+def test_end_to_end_repeated_pair_hint_vetoes_contradictory_batch(tmp_path):
+    from routemind.policy.corroboration import assess_pair
+    from routemind.store.shadow import read_pair
+
+    path = tmp_path / 'evidence.db'
+    for when in (97_000, 98_000, 99_950):
+        save_shadow(path, 'secret-group', observed(now=when), now=when)
+    data = read_pair(path, 'secret-group', 'secret-a', 'secret-b', 'gstatic-http', now=100_000)
+    assert assess_pair(data, 100_000).repeated_hint
+    save_shadow(path, 'secret-group', observed(timeout=True, now=100_000), now=100_000)
+    data = read_pair(path, 'secret-group', 'secret-a', 'secret-b', 'gstatic-http', now=100_000)
+    assert not assess_pair(data, 100_000).repeated_hint
