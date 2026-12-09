@@ -46,3 +46,23 @@ def test_shadow_save_is_explicit_and_review_does_not_probe(monkeypatch, capsys, 
     monkeypatch.setattr(sys, 'argv', ['routemind', 'clear-shadow', '--confirm'])
     assert cli.main() == 0
     assert read_shadow(path, 'secret-group') == ()
+
+
+def test_watch_cli_is_foreground_read_only_and_never_prints_names(monkeypatch, capsys):
+    from routemind.policy.shadow_watch import WatchSummary
+
+    probe = Mock()
+    monkeypatch.setattr(cli, '_shadow_client', lambda: probe)
+
+    def watch(client, group, target, *, report):
+        assert client is probe and group == 'private-group' and target == 'gstatic-http'
+        for i in range(1, 4):
+            report(i, 'B')
+        return WatchSummary(('B', 'B', 'B'))
+
+    monkeypatch.setattr(cli, 'run_watch', watch)
+    monkeypatch.setattr(sys, 'argv', ['routemind', 'shadow-watch', 'private-group'])
+    assert cli.main() == 0
+    output = capsys.readouterr().out
+    assert '第 3/3 批' in output and '未保存、未切换' in output
+    assert 'private' not in output

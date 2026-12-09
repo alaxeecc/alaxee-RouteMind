@@ -16,6 +16,7 @@ from routemind.policy.corroboration import assess_pair, format_corroboration
 from routemind.policy.group_baseline import BaselineError, format_group_comparison, read_selector
 from routemind.policy.manual_advice import evaluate, format_advice
 from routemind.policy.shadow import run_shadow
+from routemind.policy.shadow_watch import format_watch, run_watch
 from routemind.probe.activity import ActivityError, ActivityGate
 from routemind.probe.compare import compare_nodes
 from routemind.probe.guard import ProbeGuardError, active_probe
@@ -93,6 +94,9 @@ def main() -> int:
     shadow.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET, help='固定测试目标')
     shadow.add_argument('--save', action='store_true', help='显式保存本次伪名化成对实验到本机')
     shadow.add_argument('--show-names', action='store_true', help='仅在本机显示当前和候选节点名称')
+    watch = sub.add_parser('shadow-watch', help='限时自动观察同一节点对，不保存、不切换')
+    watch.add_argument('group', help='Selector 组名称（敏感，不要分享）')
+    watch.add_argument('--target', choices=tuple(TARGETS), default=DEFAULT_TARGET, help='固定测试目标')
     review = sub.add_parser('shadow-history', help='只读查看同组已保存影子实验，不测速')
     review.add_argument('group', help='Selector 组名称（敏感，不要分享）')
     review.add_argument('--days', type=int, default=7, help='统计过去 1–30 天，默认 7 天')
@@ -193,6 +197,15 @@ def main() -> int:
                 raise ValueError('请确认清空影子实验记录，再使用 --confirm。')
             count = clear_shadow(default_shadow_path())
             print(f'已清空 {count} 条影子实验记录；伪名密钥保留，磁盘残留或备份可能仍存在。')
+        elif args.command == 'shadow-watch':
+            print('限时自动观察：三个批次，每批最多 8 次测速，批次间等待 15 分钟；'
+                  '不保存、不切换。按 Ctrl+C 停止。', flush=True)
+            shadow_client = _shadow_client()
+            def report_batch(index: int, candidate: str | None) -> None:
+                label = {'A': '当前项', 'B': '候选项', None: '弃权'}[candidate]
+                print(f'第 {index}/3 批：{label}。', flush=True)
+            watch_summary = run_watch(shadow_client, args.group, args.target, report=report_batch)
+            print(format_watch(watch_summary))
         elif args.command == 'shadow':
             retention = '本次完成后将伪名化保存至本机' if args.save else '不保存'
             print(f'手动影子实验：目标 {args.target}；随机选一个候选，共最多 8 次测速，不切换；{retention}。',

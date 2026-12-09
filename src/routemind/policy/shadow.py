@@ -8,7 +8,7 @@ from typing import Any
 
 from routemind.adapter.client import MihomoClient
 from routemind.adapter.inventory import classify
-from routemind.policy.group_baseline import BaselineError, read_selector
+from routemind.policy.group_baseline import BaselineError, SelectorBaseline, read_selector
 from routemind.policy.manual_advice import Advice, evaluate
 from routemind.probe.activity import ActivityGate
 from routemind.probe.compare import Comparison, compare_nodes
@@ -27,6 +27,7 @@ class ShadowResult:
     advice: Advice
     completed_at: int
     run_id: str  # Random deduplication token; not a node or group identifier.
+    baseline: SelectorBaseline  # Sensitive member names, held only in memory.
 
 
 def run_shadow(
@@ -39,6 +40,7 @@ def run_shadow(
     choose: Callable[[Sequence[str]], str] = secrets.choice,
     clock: Callable[[], float] = monotonic,
     wall_clock: Callable[[], float] = time,
+    expected: ShadowResult | None = None,
 ) -> ShadowResult:
     """Sample one random direct alternative against the current node, without writing.
 
@@ -66,10 +68,14 @@ def run_shadow(
     alternatives = sorted(name for name in members if name != current and name in candidates)
     if not alternatives:
         raise BaselineError('组内没有其他可直接测量的候选节点，未发起测速。')
-    alternate = choose(alternatives)
+    if expected is not None and current != expected.current:
+        raise BaselineError('代理组当前项发生变化，已停止后续实验。')
+    alternate = choose(alternatives) if expected is None else expected.alternate
     if alternate not in alternatives:
         raise BaselineError('无法选择候选节点，未发起测速。')
     baseline = read_selector(proxies, group, current, alternate)
+    if expected is not None and baseline != expected.baseline:
+        raise BaselineError('代理组成员发生变化，已停止后续实验。')
 
     def check_age() -> None:
         elapsed = clock() - start
@@ -92,4 +98,4 @@ def run_shadow(
         raise BaselineError('代理组当前项或成员发生变化；本次对照已停止，不作建议。')
     check_age()  # The final baseline read must also fit the window.
     completed_at = int(wall_clock())
-    return ShadowResult(current, alternate, comparison, evaluate(comparison), completed_at, secrets.token_hex(16))
+    return ShadowResult(current, alternate, comparison, evaluate(comparison), completed_at, secrets.token_hex(16), baseline)
