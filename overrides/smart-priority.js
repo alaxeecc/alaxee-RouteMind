@@ -1,4 +1,4 @@
-// RouteMind 优化覆写 v19 —— v18 + IDM 下载池从 3 个节点扩到 6 个、下载路径不再用内核健康检查自动切走
+// RouteMind 优化覆写 v20 —— v19 + 直连优选（经代理常常打不开、直连验证能打开的网站改走直连，由测速助手 v20 自动判断）
 //
 // 前提：
 //   - 关掉 Clash Party「内核设置 → 使用自动 Smart 规则覆写」，覆写页只开本项。
@@ -35,6 +35,11 @@
 //        助手经过 listener rm-race0/1/2（127.0.0.1:47893–47895，分别绑原兜底分组、RM-均衡1、RM-均衡2）出去。
 //        图片类网站（均衡优选）用 RM-竞速入口-均衡（47896）：先走均衡第 1 名，没回应再叫 Smart。
 //        网页竞速 = fallback [RM-竞速入口, 原兜底分组]：助手没运行时，失败 2 次就自动改走原兜底分组。
+//   2d. 直连优选（v20）：规则集 rm-direct（http://127.0.0.1:47891/direct.txt）→ DIRECT，放在国内直连之后、其它规则之前。
+//        列表由测速助手 v20 自动维护：网页竞速里 Smart 和替补都打不开（> 5 秒或都失败）24 小时 ≥ 2 次、占这个网站 ≥ 25% 的网站，
+//        助手在后台不经过 Clash 直连试 2 次（证书必须正确——被墙网站 DNS 被污染时证书对不上，不会放进来），都能打开才加入；
+//        直连卡住（10 分钟 2 次）或 6 小时复查打不开 → 马上移出改回代理。代替浏览器扩展的「智能分流」：
+//        不拿你正在打开的页面去试，被墙网站不会卡到超时。助手没运行时列表为空，跟 v19 一样。
 //   3. 浏览器：v12 的「浏览优选」和 RM-浏览1…6 去掉（新建的 smart 分组没经验；助手挑的低延迟节点按真实建连算并不快）。
 //      SMART-NEXUS 移到兜底分组（PROXY）最前面：原来选着「浏览优选」的，重载后自动回到 SMART-NEXUS。
 //   4. 测速网址：http://…generate_204 改成 https://（同一网址），延迟里包含打开 https 网页必有的那次加密握手；
@@ -49,7 +54,8 @@
 //          v16 不再只看速度或只看延迟：按预计等多久选，新增「均衡」档（图片类网站）；
 //          v17 网页竞速：卡住不再干等，替补节点顶上；
 //          v18 按本机收集数据：同网站同时段明显偏慢的「电信优选」类节点降权（六折，不禁用）；
-//          v19 IDM 下载池 6 个节点轮流、不再被内核健康检查切到 Smart。
+//          v19 IDM 下载池 6 个节点轮流、不再被内核健康检查切到 Smart；
+//          v20 直连优选：经代理常常打不开、直连验证能打开的网站改走直连（助手自动判断、自动撤回）。
 
 function main(config) {
   const log = (s) => console.log('[RM] ' + s)
@@ -177,6 +183,7 @@ function main(config) {
       if (!rp[t.set]) rp[t.set] = { type: 'http', behavior: 'domain', format: 'text', url: t.url, path: './ruleset/' + t.set + '.txt', interval: 600, proxy: 'DIRECT' }
       readyTiers.push(t)
     }
+    if (!rp['rm-direct']) rp['rm-direct'] = { type: 'http', behavior: 'domain', format: 'text', url: 'http://127.0.0.1:47891/direct.txt', path: './ruleset/rm-direct.txt', interval: 600, proxy: 'DIRECT' }
     log('均衡优选、大流量优选已就绪（网站分档和挑节点由测速助手自动完成）')
   }
 
@@ -220,6 +227,7 @@ function main(config) {
     for (const c of PRIVATE_V6) head.push('IP-CIDR6,' + c + ',DIRECT,no-resolve')
     head.push('GEOSITE,cn,DIRECT')
   }
+  if (helperReady && !has(/^RULE-SET,rm-direct,/i)) head.push('RULE-SET,rm-direct,DIRECT')
   if (helperReady && !has(/IDMan\.exe/i)) head.push('AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN)))),' + DL)
   const heavyT = readyTiers.find((t) => t.set === 'rm-heavy')
   const mediumT = readyTiers.find((t) => t.set === 'rm-medium')
@@ -248,6 +256,6 @@ function main(config) {
   }
   if (slowed) log('订阅源测速间隔改为 900 秒：' + slowed + ' 个')
 
-  log('完成（v19）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
+  log('完成（v20）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，覆写页只开本项')
   return config
 }

@@ -100,6 +100,9 @@ type Heavy struct {
 	DL      *DLWatch
 	OnDLBan func(node string, until time.Time)
 	TopHas  func(node string) bool
+
+	// direct.go
+	Direct *Direct
 }
 
 func (s *heavySite) class() string {
@@ -329,10 +332,16 @@ func (h *Heavy) notify() {
 		switch {
 		case err == nil:
 			h.pending[name] = false
+			if name == RuleSetDirect && h.Direct != nil {
+				h.Direct.SetNoRule(false)
+			}
 		case strings.Contains(err.Error(), "404"):
 			if !h.warned[name] {
 				h.warned[name] = true
 				h.logf("内核里没有规则集 %s：覆写还不是最新版，这一档暂时不生效（学到的网站会保留）", name)
+			}
+			if name == RuleSetDirect && h.Direct != nil {
+				h.Direct.SetNoRule(true)
 			}
 			h.pending[name] = false // 覆写换新后，内核启动时会自己来取
 		}
@@ -347,6 +356,14 @@ func (h *Heavy) serve(ctx context.Context) {
 		return
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("/direct.txt", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if h.Direct != nil {
+			if list := h.Direct.List(); len(list) > 0 {
+				_, _ = w.Write([]byte(strings.Join(list, "\n") + "\n"))
+			}
+		}
+	})
 	for path, class := range map[string]string{"/heavy.txt": ClassHeavy, "/medium.txt": ClassMedium} {
 		class := class
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
@@ -369,12 +386,15 @@ func (h *Heavy) serve(ctx context.Context) {
 func (h *Heavy) Run(ctx context.Context) {
 	go h.serve(ctx)
 	h.mu.Lock()
+	if h.Direct != nil {
+		h.pending[RuleSetDirect] = true
+	}
 	h.pending[RuleSetHeavy], h.pending[RuleSetMedium] = true, true // 启动时通知一次：内核可能比助手先启动，取列表失败过
 	h.mu.Unlock()
 	if n := len(h.List()); n > 0 {
 		h.logf("已记住的网站：大流量 %d 个，均衡 %d 个", len(h.List(ClassHeavy)), len(h.List(ClassMedium)))
 	}
-	fails := 0
+	fails, polls := 0, 0
 	lastSave := h.now()
 	t := time.NewTicker(h.cfg.Poll)
 	defer t.Stop()
@@ -392,6 +412,9 @@ func (h *Heavy) Run(ctx context.Context) {
 					h.ctl = c
 					h.mu.Lock()
 					h.pending[RuleSetHeavy], h.pending[RuleSetMedium] = true, true // 可能是内核重启了
+					if h.Direct != nil {
+						h.pending[RuleSetDirect] = true
+					}
 					h.prev = map[string]int64{}
 					h.mu.Unlock()
 				}
@@ -400,6 +423,20 @@ func (h *Heavy) Run(ctx context.Context) {
 			continue
 		}
 		fails = 0
+		if h.Direct != nil {
+			if polls%30 == 0 { // 大约每分钟看一次 TUN 开没开
+				if on, err := h.ctl.TunEnabled(); err == nil {
+					h.Direct.SetTun(on)
+				}
+			}
+			polls++
+			h.Direct.Observe(conns)
+			if h.Direct.TakeChanged() {
+				h.mu.Lock()
+				h.pending[RuleSetDirect] = true
+				h.mu.Unlock()
+			}
+		}
 		if h.Observe(conns) {
 			h.save()
 			lastSave = h.now()

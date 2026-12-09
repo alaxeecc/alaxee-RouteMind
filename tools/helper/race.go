@@ -95,6 +95,8 @@ type Racer struct {
 	backups func() []string // 替补节点名（顺序对应 PathPorts[1:]；"" = 这个位置没有）
 	IDMBusy func() bool     // IDM 此刻在不在大量下载（dlwatch.go Busy）
 
+	trouble map[string]*troubleSite // direct.go：经代理打不开的网站（只在内存里，不存盘）
+
 	mu     sync.Mutex
 	ring   []float64 // 最近 Smart 一路的回应时间（毫秒），用来定叫替补的时机
 	nodes  map[string]*raceNode
@@ -567,6 +569,7 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 	}
 	finish := func() {
 		r.nodeOutcomes(paths, own)
+		r.noteTrouble(site, host, win == nil || win.ttfb > troubleAfter)
 		if medium { // 体检报告只算普通网页（Smart 先走，才知道「只用 Smart」会怎样）
 			return
 		}

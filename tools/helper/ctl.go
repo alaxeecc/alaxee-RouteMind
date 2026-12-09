@@ -223,12 +223,14 @@ func activityDelta(a, b map[string]int64) int64 {
 
 // ConnInfo：GET /connections 里一条连接（只取用得到的字段）。
 type ConnInfo struct {
-	ID       string   `json:"id"`
-	Upload   int64    `json:"upload"`
-	Download int64    `json:"download"`
-	StartRaw string   `json:"start"`
-	Chains   []string `json:"chains"`
-	Metadata struct {
+	ID          string   `json:"id"`
+	Upload      int64    `json:"upload"`
+	Download    int64    `json:"download"`
+	StartRaw    string   `json:"start"`
+	Chains      []string `json:"chains"`
+	Rule        string   `json:"rule"`
+	RulePayload string   `json:"rulePayload"`
+	Metadata    struct {
 		Network     string `json:"network"`
 		Host        string `json:"host"`
 		SniffHost   string `json:"sniffHost"`
@@ -250,6 +252,17 @@ func (c *Ctl) Connections() ([]ConnInfo, error) {
 	}
 	err := c.do("GET", "/connections", nil, &v)
 	return v.Connections, err
+}
+
+// TunEnabled：Clash 是否开着 TUN（虚拟网卡）。
+func (c *Ctl) TunEnabled() (bool, error) {
+	var v struct {
+		Tun struct {
+			Enable bool `json:"enable"`
+		} `json:"tun"`
+	}
+	err := c.do("GET", "/configs", nil, &v)
+	return v.Tun.Enable, err
 }
 
 // CloseConnection：关掉一条连接（DELETE /connections/<id>）。
