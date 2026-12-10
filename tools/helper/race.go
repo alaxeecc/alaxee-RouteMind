@@ -92,8 +92,8 @@ type Racer struct {
 	dir     string
 	logf    func(string, ...any)
 	now     func() time.Time
-	backups func() []string // 替补节点名（顺序对应 PathPorts[1:]；"" = 这个位置没有）
-	IDMBusy func() bool     // IDM 此刻在不在大量下载（dlwatch.go Busy）
+	backups func() []string     // 替补节点名（顺序对应 PathPorts[1:]；"" = 这个位置没有）
+	IDMBusy func() (bool, bool) // 是否大量下载、观察是否有效；只用于报告
 
 	trouble map[string]*troubleSite // direct.go：经代理打不开的网站（只在内存里，不存盘）
 	Direct  *Direct                 // direct.go：直连竞速（第 21 版）
@@ -121,6 +121,18 @@ func NewRacer(cfg RaceConfig, dir string, logf func(string, ...any), backups fun
 		r.recs = st.Recs
 		if st.Nodes != nil {
 			r.nodes = st.Nodes
+		}
+	}
+	// Valid JSON can still contain null pointer entries; prune them before report
+	// and eviction paths dereference the persisted site/node records.
+	for site, s := range r.sites {
+		if s == nil {
+			delete(r.sites, site)
+		}
+	}
+	for name, n := range r.nodes {
+		if n == nil {
+			delete(r.nodes, name)
 		}
 	}
 	return r
@@ -248,10 +260,18 @@ func (r *Racer) WakeEntrances(ctx context.Context, ctl func() *Ctl) {
 }
 
 func (r *Racer) Run(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
 	if r.cfg.MediumPort > 0 {
-		go r.serve(ctx, r.cfg.MediumPort, true)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			r.serve(ctx, r.cfg.MediumPort, true)
+		}()
 	}
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		t := time.NewTicker(10 * time.Minute)
 		defer t.Stop()
 		for {
@@ -265,6 +285,10 @@ func (r *Racer) Run(ctx context.Context) {
 		}
 	}()
 	r.serve(ctx, r.cfg.Port, false)
+	// 主入口退出（包括启动失败）时也停掉辅助入口和保存线程。
+	cancel()
+	workers.Wait()
+	r.save() // 刷新关闭时仍在退出的连接处理器写入的最后一批记录
 }
 
 func (r *Racer) serve(ctx context.Context, port int, medium bool) {
@@ -277,25 +301,46 @@ func (r *Racer) serve(ctx context.Context, port int, medium bool) {
 		<-ctx.Done()
 		_ = ln.Close()
 	}()
+	var handlers sync.WaitGroup
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
+				handlers.Wait()
 				return
 			}
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		go r.handle(ctx, c, medium)
+		handlers.Add(1)
+		go func(c net.Conn) {
+			defer handlers.Done()
+			r.handle(ctx, c, medium)
+		}(c)
 	}
 }
 
 type pathConn struct {
 	net.Conn
-	br *bufio.Reader
+	br        *bufio.Reader
+	stopClose func() bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (p *pathConn) Read(b []byte) (int, error) { return p.br.Read(b) }
+
+func (p *pathConn) closeUnderlying() {
+	p.closeOnce.Do(func() { p.closeErr = p.Conn.Close() })
+}
+
+func (p *pathConn) Close() error {
+	if p.stopClose != nil {
+		p.stopClose()
+	}
+	p.closeUnderlying()
+	return p.closeErr
+}
 
 // dialPath：经过内核的某个入口（listener）连到目标。
 func dialPath(ctx context.Context, port int, target string) (*pathConn, error) {
@@ -304,27 +349,28 @@ func dialPath(ctx context.Context, port int, target string) (*pathConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Unix(1, 0)) })
-	defer stop()
+	pc := &pathConn{Conn: c}
+	pc.stopClose = context.AfterFunc(ctx, pc.closeUnderlying)
 	if _, err := fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
-		c.Close()
+		_ = pc.Close()
 		return nil, err
 	}
 	br := bufio.NewReader(c)
 	resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"})
 	if err != nil {
-		c.Close()
+		_ = pc.Close()
 		return nil, err
 	}
 	if resp.StatusCode != 200 {
-		c.Close()
+		_ = pc.Close()
 		return nil, fmt.Errorf("内核入口 %d 返回 %s", port, resp.Status)
 	}
 	if ctx.Err() != nil {
-		c.Close()
+		_ = pc.Close()
 		return nil, ctx.Err()
 	}
-	return &pathConn{Conn: c, br: br}, nil
+	pc.br = br
+	return pc, nil
 }
 
 // readHello：读浏览器的第一段数据。是 TLS 握手记录就读完整（可能分几个包到）并返回 tls = true。
@@ -427,7 +473,13 @@ func (r *Racer) pathsSmartFirst() []racePath {
 }
 
 func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
-	defer c.Close()
+	var closeOnce sync.Once
+	closeClient := func() { closeOnce.Do(func() { _ = c.Close() }) }
+	stopClose := context.AfterFunc(ctx, closeClient)
+	defer func() {
+		stopClose()
+		closeClient()
+	}()
 	r.mu.Lock()
 	r.active++
 	r.mu.Unlock()
@@ -596,9 +648,12 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 		}
 		rec := raceRec{At: r.now(), Smart: -1, Raced: raced}
 		if r.IDMBusy != nil {
-			rec.IDM = 1
-			if r.IDMBusy() {
-				rec.IDM = 2
+			busy, known := r.IDMBusy()
+			if known {
+				rec.IDM = 1
+				if busy {
+					rec.IDM = 2
+				}
 			}
 		}
 		if win != nil {
@@ -724,7 +779,7 @@ func (r *Racer) Report() string {
 	if len(recs) < 30 {
 		fmt.Fprintf(&b, "网页体检：过去 %.0f 小时网页连接还太少（%d 条），用一会儿再看。\r\n", hours, len(recs))
 		if noBackup {
-			b.WriteString("  替补节点还没就绪，网页暂时只走 Smart（原因见下面的测速部分）。\r\n")
+			b.WriteString("  替补节点目前未就绪；直连仍可能参与，历史状态可能不同。\r\n")
 		}
 		return b.String()
 	}
@@ -732,7 +787,6 @@ func (r *Racer) Report() string {
 	var actual, smart []float64
 	actualSlow, smartSlow, smartDead, raced, backupWin, directWin := 0, 0, 0, 0, 0, 0
 	wins := map[string]int{}
-	var eveA, dayA, eveS, dayS []float64
 	var busyA, idleA, eveAll, otherAll []float64
 	for _, x := range recs {
 		a, s := x.Actual, x.Smart
@@ -771,21 +825,16 @@ func (r *Racer) Report() string {
 		} else {
 			otherAll = append(otherAll, a)
 		}
-		if h := x.At.Local().Hour(); h >= 19 {
-			eveA, eveS = append(eveA, a), append(eveS, s)
-		} else if h >= 8 {
-			dayA, dayS = append(dayA, a), append(dayS, s)
-		}
 	}
 	n := len(recs)
 	sec := func(v float64) string { return fmt.Sprintf("%.1f 秒", v/1000) }
-	fmt.Fprintf(&b, "网页体检（过去 %.0f 小时，%d 条网页连接；按「发出请求 → 第一次收到网站回应」计时）\r\n", hours, n)
+	fmt.Fprintf(&b, "网页体检（过去 %.0f 小时，%d 条普通竞速入口 TLS 连接；握手首次回应，不代表整页或视频）\r\n", hours, n)
 	fmt.Fprintf(&b, "  现在实际：一半在 %s内，90%% 在 %s内；超过 %s的 %d 条（%.1f%%）\r\n",
 		sec(percentile(actual, 0.5)), sec(percentile(actual, 0.9)), sec(slow), actualSlow, pct(actualSlow, n))
-	fmt.Fprintf(&b, "  如果只用 Smart：一半在 %s内，90%% 在 %s内；超过 %s的 %d 条（%.1f%%），其中完全没回应 %d 条\r\n",
+	fmt.Fprintf(&b, "  同批连接的 Smart 路径：一半在 %s内，90%% 在 %s内；超过 %s的 %d 条（%.1f%%），其中无有效回应 %d 条（失败或超时按上限计）\r\n",
 		sec(percentile(smart, 0.5)), sec(percentile(smart, 0.9)), sec(slow), smartSlow, pct(smartSlow, n), smartDead)
 	if directWin > 0 {
-		fmt.Fprintf(&b, "  直连先回应的 %.0f%%（%d 条，直连验证通过的网站才会同时走直连）\r\n", pct(directWin, n), directWin)
+		fmt.Fprintf(&b, "  直连先回应的 %.0f%%（%d 条；占全部体检连接的比例，不是可直连连接的胜率）\r\n", pct(directWin, n), directWin)
 	}
 	fmt.Fprintf(&b, "  叫了替补的 %.0f%%，替补先回应的 %.0f%%", pct(raced, n), pct(backupWin, n))
 	if len(wins) > 0 {
@@ -808,31 +857,9 @@ func (r *Racer) Report() string {
 		fmt.Fprintf(&b, "（%s）", strings.Join(parts, "、"))
 	}
 	if noBackup {
-		b.WriteString("\r\n  替补节点现在没有就绪，这段时间网页只走 Smart（原因见下面的测速部分）。")
+		b.WriteString("\r\n  替补节点目前未就绪；直连仍可能参与，历史状态可能不同。")
 	}
-	b.WriteString("\r\n  慢在哪里：\r\n")
-	p50 := percentile(actual, 0.5)
-	switch {
-	case p50 >= 1500:
-		fmt.Fprintf(&b, "    - 新连接本身就慢：最好的路线也要 %s 左右才有回应。这是节点到网站的路程决定的（Cloudflare 节点要多绕一段），挑节点改变不了；网页一次要建很多连接，所以会觉得慢。\r\n", sec(p50))
-	case p50 >= 800:
-		fmt.Fprintf(&b, "    - 新连接偏慢：一般要 %s 左右才有回应，大部分来自节点本身的路程（挑节点改变不了）。\r\n", sec(p50))
-	default:
-		fmt.Fprintf(&b, "    - 新连接速度正常（一般 %s内有回应）。\r\n", sec(p50))
-	}
-	if smartSlow > actualSlow {
-		fmt.Fprintf(&b, "    - Smart 选的节点有 %.1f%% 的连接卡住或很慢，竞速已经把它降到 %.1f%%。\r\n", pct(smartSlow, n), pct(actualSlow, n))
-	}
-	if actualSlow > 0 && pct(actualSlow, n) >= 1 {
-		fmt.Fprintf(&b, "    - 还有 %.1f%% 的连接 Smart 和替补都慢：多半是网站本身或整个线路的问题（例如晚高峰），不是挑错了节点。\r\n", pct(actualSlow, n))
-	}
-	if len(eveA) >= 30 && len(dayA) >= 30 {
-		e, d := percentile(eveA, 0.5), percentile(dayA, 0.5)
-		if e > d*1.4 && e-d > 200 {
-			fmt.Fprintf(&b, "    - 晚上明显变慢：晚上 7 点以后一般 %s，白天 %s（只用 Smart 分别是 %s、%s）。这是 Cloudflare 晚高峰拥堵，换节点只能部分缓解。\r\n",
-				sec(e), sec(d), sec(percentile(eveS, 0.5)), sec(percentile(dayS, 0.5)))
-		}
-	}
+	b.WriteString("\r\n  这些数字不是完整页面加载时间；未覆盖的视频、其他协议及其他规则未知。对比可能受资源竞争影响，不能确定原因。\r\n")
 	// 第 18 版：卡住的网页集中在什么时候——IDM 下载时？晚上？用来分清「IDM 抢了网速」和「晚高峰」。
 	slowPct := func(xs []float64) float64 {
 		k := 0
@@ -846,9 +873,6 @@ func (r *Racer) Report() string {
 	if len(busyA) >= 30 && len(idleA) >= 30 {
 		fmt.Fprintf(&b, "    - IDM 在下载时：%d 条网页连接，超过 %s的 %.1f%%，90%% 在 %s内；IDM 没在下载时：%d 条，%.1f%%，%s。\r\n",
 			len(busyA), sec(slow), slowPct(busyA), sec(percentile(busyA, 0.9)), len(idleA), slowPct(idleA), sec(percentile(idleA, 0.9)))
-		if sb, si := slowPct(busyA), slowPct(idleA); sb >= 2*si && sb-si >= 1 {
-			b.WriteString("      → IDM 下载时网页卡住明显更多：很可能是 IDM 同时开的连接太多、把线路占满了。IDM 只同时下 1 个文件、「默认最大连接数」不超过 16 能缓解。\r\n")
-		}
 	}
 	if len(eveAll) >= 30 && len(otherAll) >= 30 {
 		fmt.Fprintf(&b, "    - 晚上 7 点以后：%d 条，超过 %s的 %.1f%%；其他时间：%d 条，%.1f%%。\r\n",
@@ -898,7 +922,11 @@ func (r *Racer) NodeLatency(name string) (float64, int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n := r.nodes[name]
-	if n == nil || r.now().Sub(n.Last) > 6*time.Hour {
+	if n == nil {
+		return 0, 0
+	}
+	age := r.now().Sub(n.Last)
+	if age < 0 || age > 6*time.Hour {
 		return 0, 0
 	}
 	return n.Ms, n.N

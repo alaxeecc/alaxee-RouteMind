@@ -1,6 +1,11 @@
 # 本地开发和运行数据（不能依赖忽略规则防止泄露）
 /tools/helper/RouteMind/
 /tools/helper/data/
+# 不提交松散的可执行文件；测试 ZIP、构建说明和校验值可随版本受控存储。
+/tools/helper/test-build/*.exe
+# 正式发布二进制通过发布渠道管理；工作区中的 v22 文件不在此次版本提交中。
+/tools/helper/release/*.exe
+/tools/helper/release/*.zip
 *.csv
 *.log
 __pycache__/

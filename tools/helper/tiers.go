@@ -19,6 +19,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -192,6 +193,7 @@ func (e *Engine) chooseTier(v *groupsView, t Tier, cur []string) []string {
 }
 
 func (e *Engine) steerTiers(v *groupsView) error {
+	var ctl *Ctl
 	if e.st.Tiers == nil {
 		e.st.Tiers = map[string][]string{}
 	}
@@ -208,7 +210,13 @@ func (e *Engine) steerTiers(v *groupsView) error {
 			if !v.topAll[g][target] || v.topNow[g] == target {
 				continue
 			}
-			if err := e.ctl.Select(g, target); err != nil {
+			if ctl == nil {
+				ctl = e.controller()
+				if ctl == nil {
+					return errors.New("控制器未连接")
+				}
+			}
+			if err := ctl.Select(g, target); err != nil {
 				return err
 			}
 			v.topNow[g] = target
@@ -249,9 +257,13 @@ func (e *Engine) tiersDrifted(v *groupsView) bool {
 }
 
 func (e *Engine) resetTiers(v *groupsView) {
+	ctl := e.controller()
+	if ctl == nil {
+		return
+	}
 	for _, g := range allTierSlots() {
 		if set, ok := v.topAll[g]; ok && v.topNow[g] != v.fallback && set[v.fallback] {
-			_ = e.ctl.Select(g, v.fallback)
+			_ = ctl.Select(g, v.fallback)
 		}
 	}
 }
@@ -318,22 +330,6 @@ func (e *Engine) topHasDLBanned() bool {
 	return false
 }
 
-// topHasSlow：下载池里有没有 IDM 真下载时量出来明显慢的节点（每条不到最快的 30%）——有就马上重新挑（第 17 版）。
-func (e *Engine) topHasSlow() bool {
-	if e.dlRel == nil {
-		return false
-	}
-	for _, n := range e.st.Top {
-		if n == "" {
-			continue
-		}
-		if r, cnt := e.dlRel(n); cnt >= 2 && r < 0.3 {
-			return true
-		}
-	}
-	return false
-}
-
 func (e *Engine) isBanned(n string) bool {
 	e.banMu.Lock()
 	defer e.banMu.Unlock()
@@ -363,34 +359,39 @@ func (e *Engine) tiersHaveBanned(v *groupsView) bool {
 // cfProbe：经过测速入口（RM-测速 已切到这个节点）访问一个托管在 Cloudflare 上的小网址。
 // 很多节点是 Cloudflare Workers 搭的，它们常常连不上本身就在 Cloudflare 上的网站（大量网站都是）；
 // 这种节点 Smart 会按网站避开，但分档是固定节点，放进去就会让这些网站一直转圈，所以不用。
-func (e *Engine) cfProbe(ctx context.Context, name string) {
+// 返回 true 表示安全监控要求让路；只在完整且可信时提交结果。
+func (e *Engine) cfProbe(ctx context.Context, name string) bool {
 	if e.cfg.CFCheckURL == "" {
-		return
+		return false
 	}
-	pu, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", e.cfg.ProbePort))
-	tr := &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true}
-	defer tr.CloseIdleConnections()
-	// 8 秒：关掉 1-RTT 后很多节点光建连就要 1～2 秒，Cloudflare 上的网站还要多绕一段，3 秒常常不够（会把好节点误判成连不上）；
-	// 真正连不上的是「一直不回应」，8 秒照样查得出来。
-	cl := &http.Client{Transport: tr, Timeout: 8 * time.Second}
-	ok := false
-	for k := 0; k < 2 && !ok && ctx.Err() == nil; k++ {
-		req, err := http.NewRequestWithContext(ctx, "GET", e.cfg.CFCheckURL, nil)
-		if err != nil {
-			return
+	ok, attempted := false, false
+	yielded := e.guardedOperation(ctx, func(probeCtx context.Context) {
+		pu, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", e.cfg.ProbePort))
+		tr := &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		cl := &http.Client{Transport: tr, Timeout: 8 * time.Second}
+		for k := 0; k < 2 && !ok && probeCtx.Err() == nil; k++ {
+			req, err := http.NewRequestWithContext(probeCtx, "GET", e.cfg.CFCheckURL, nil)
+			if err != nil {
+				return
+			}
+			attempted = true
+			resp, err := cl.Do(req)
+			if err != nil {
+				continue
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			ok = resp.StatusCode < 500
 		}
-		resp, err := cl.Do(req)
-		if err != nil {
-			continue
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
-		ok = resp.StatusCode < 500
+	})
+	if yielded || ctx.Err() != nil {
+		return true
 	}
-	if ctx.Err() != nil {
-		return
+	if attempted {
+		e.noteCF(name, ok)
 	}
-	e.noteCF(name, ok)
+	return false
 }
 
 // noteCF：记下一次 Cloudflare 检查结果；连续 2 次失败才标记成连不上。
@@ -420,22 +421,25 @@ func (e *Engine) noteCF(name string, ok bool) {
 }
 
 // cfRecheck：查一个节点；changed =「能不能用」有没有变（变了要重新挑），did = 有没有查。
-//  1. 只失败过 1 次的节点：复查，确认是真连不上还是偶尔超时；
-//  2. 已经放进均衡/大流量优选、但从没查过（或超过 12 小时没查）的节点：补查。
-//     以前只有测过下载的节点才查，没测过的节点反而「默认没问题」，不公平（第 11 版）。
+//  1. 只失败过 1 次的节点：尽快复查，确认是真连不上还是偶尔超时；
+//  2. 已确认有问题的节点超过 12 小时后也复查，避免一次短期故障永久封禁；
+//  3. 已经放进均衡/大流量优选、但从没查过或超过 12 小时没查的节点：补查。
 func (e *Engine) cfRecheck(ctx context.Context, v *groupsView) (changed, did bool) {
 	if e.cfg.CFCheckURL == "" {
 		return false, false
 	}
 	pick := e.cfRecheckPick(v)
-	if pick == "" || e.ctl.Select(GroupProbe, pick) != nil {
+	ctl := e.controller()
+	if pick == "" || ctl == nil || (e.yield && e.userBusy(ctx)) || ctl.Select(GroupProbe, pick) != nil {
 		return false, false
 	}
 	was := false
 	if ns := e.st.Nodes[pick]; ns != nil {
 		was = ns.CFBad
 	}
-	e.cfProbe(ctx, pick)
+	if e.cfProbe(ctx, pick) {
+		return false, false
+	}
 	e.mu.Lock()
 	now := e.st.Nodes[pick] != nil && e.st.Nodes[pick].CFBad
 	e.mu.Unlock()
@@ -453,23 +457,31 @@ func (e *Engine) cfRecheckPick(v *groupsView) string {
 			pick = n
 		}
 	}
-	if pick == "" {
-		for _, slots := range e.st.Tiers {
-			for _, n := range slots {
-				if n == "" || !v.alive[n] {
-					continue
-				}
-				if ns := e.st.Nodes[n]; ns == nil || e.now().Sub(ns.CFAt) > 12*time.Hour {
-					pick = n
-					break
-				}
+	if pick != "" {
+		return pick
+	}
+	now := e.now()
+	// 已确认失败的节点会被移出分档；仍须定期复查，成功后才有机会重新进入候选。
+	for _, n := range v.nodes {
+		if ns := e.st.Nodes[n]; ns != nil && (ns.CFBad || ns.CFFails >= 2) && v.alive[n] && cfCheckDue(ns.CFAt, now) {
+			return n
+		}
+	}
+	for _, slots := range e.st.Tiers {
+		for _, n := range slots {
+			if n == "" || !v.alive[n] {
+				continue
 			}
-			if pick != "" {
-				break
+			if ns := e.st.Nodes[n]; ns == nil || cfCheckDue(ns.CFAt, now) {
+				return n
 			}
 		}
 	}
-	return pick
+	return ""
+}
+
+func cfCheckDue(at, now time.Time) bool {
+	return at.IsZero() || at.After(now) || now.Sub(at) > 12*time.Hour
 }
 
 // excludedReasons：下载最快的几个节点为什么没进均衡优选（写进 status.txt，方便查原因）。

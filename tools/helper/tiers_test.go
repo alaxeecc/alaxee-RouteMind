@@ -170,6 +170,56 @@ func TestCFNeedsTwoFailures(t *testing.T) {
 	}
 }
 
+func TestConfirmedCFBadNodesAreRecheckedAfterCooldown(t *testing.T) {
+	e, v := tierEngine(t)
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	e.now = func() time.Time { return now }
+	e.st.Tiers = map[string][]string{} // 节点已从均衡/大流量档移出
+	e.st.Nodes["far-fast"] = &NodeStat{CFBad: true, CFFails: 2, CFAt: now.Add(-11 * time.Hour)}
+	if got := e.cfRecheckPick(v); got != "" {
+		t.Fatalf("confirmed failure must respect the retry cooldown, got %q", got)
+	}
+	now = now.Add(2 * time.Hour)
+	if got := e.cfRecheckPick(v); got != "far-fast" {
+		t.Fatalf("removed node should be retried after the cooldown, got %q", got)
+	}
+	e.noteCF("far-fast", false)
+	if got := e.cfRecheckPick(v); got != "" {
+		t.Fatalf("a failed retry should start a new cooldown, got %q", got)
+	}
+	now = now.Add(12*time.Hour + time.Second)
+	if got := e.cfRecheckPick(v); got != "far-fast" {
+		t.Fatalf("a still-bad node should remain eligible for periodic review, got %q", got)
+	}
+	e.noteCF("far-fast", true)
+	if e.st.Nodes["far-fast"].CFBad || e.st.Nodes["far-fast"].CFFails != 0 {
+		t.Fatal("a successful retry should clear the exclusion")
+	}
+	if isInf(e.costFor(v, "far-fast", Tiers[0])) {
+		t.Fatal("successful retry should make the node eligible for tier selection")
+	}
+}
+
+func TestCFCheckDueHandlesInvalidAndBoundaryTimes(t *testing.T) {
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		at   time.Time
+		want bool
+	}{
+		{name: "missing timestamp", at: time.Time{}, want: true},
+		{name: "future timestamp", at: now.Add(time.Minute), want: true},
+		{name: "exact cooldown", at: now.Add(-12 * time.Hour), want: false},
+		{name: "past cooldown", at: now.Add(-12*time.Hour - time.Nanosecond), want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cfCheckDue(tc.at, now); got != tc.want {
+				t.Fatalf("cfCheckDue(%v)=%v, want %v", tc.at, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestExcludedReasons(t *testing.T) {
 	e, v := tierEngine(t)
 	e.st.Nodes["far-fast"].CFBad = true

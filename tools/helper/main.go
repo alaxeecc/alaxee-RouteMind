@@ -8,8 +8,8 @@
 //     连不上 Cloudflare 上的网站的节点，都不放进这两档。
 //   - 网页竞速（第 8 版起，见 race.go，配合覆写 v17）：每条加密网页连接先走 Smart，迟迟没回应就马上经过替补节点再发一次，
 //     谁先回应用谁；并量出每条连接的等待时间，写进 status.txt 的「网页体检」。
-//   - 直连竞速（第 21 版起，见 direct.go，配合覆写 v21）：不被墙、经 Clash 直连出口验证能打开（证书必须正确、
-//     内容和经代理一样）的网站，网页连接同时走直连和 Smart，谁先回应用谁；经代理打不开的整个网站改走直连。
+//   - 直连竞速（第 21 版起，见 direct.go，配合覆写 v21）：经 Clash 直连出口做过证书校验和 HEAD 状态/跳转比较的网站，
+//     网页连接可同时尝试直连和 Smart，首个回应路径可能胜出；这里只比较响应特征，不核对页面正文。直连会暴露真实 IP。
 // 助手没在运行时，这些分组默认就是 SMART-NEXUS。
 //
 // 用法（Windows）：
@@ -23,6 +23,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -40,7 +41,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "22"
+const Version = "24"
 
 func main() {
 	var (
@@ -154,7 +155,6 @@ func runBackground(cfg Config, once bool) {
 			e.DLBan(n, until)
 		}
 		h.DL, h.OnDLBan, h.TopHas = dl, e.DLBan, e.TopHas
-		e.dlRel = dl.RelOf
 		rc := NewRacer(DefaultRaceConfig(), cfg.DataDir, logger.Printf, e.RaceBackups)
 		dr := NewDirect(DefaultDirectConfig(), cfg.DataDir, logger.Printf)
 		dr.Trouble = rc.TroubleSites
@@ -163,13 +163,17 @@ func runBackground(cfg Config, once bool) {
 		go h.Run(ctx)
 		go dr.Run(ctx)
 		e.statusExtra = func() string {
-			px, err := e.ctl.Proxies()
-			return Advice(px, err) + "\r\n" + rc.Report() + "\r\n" + dr.Report() + "\r\n" + dl.Report()
+			ctl := e.controller()
+			if ctl == nil {
+				return Advice(nil, errors.New("控制器未连接"))
+			}
+			px, err := ctl.BaseProxies()
+			return Advice(px, err) + "\r\n" + rc.Report() + "\r\n" + dr.Report() + "\r\n" + h.TransferReport() + "\r\n" + dl.Report()
 		}
 		e.raceLat = rc.NodeLatency
 		rc.IDMBusy = dl.Busy
 		go rc.Run(ctx)
-		go rc.WakeEntrances(ctx, func() *Ctl { return e.ctl })
+		go rc.WakeEntrances(ctx, e.controller)
 	}
 	if once {
 		e.yield = false
@@ -180,7 +184,7 @@ func runBackground(cfg Config, once bool) {
 		return
 	}
 	e.Run(ctx)
-	logger.Printf("收到退出信号，把分组交还给 Smart")
+	logger.Printf("收到退出信号，尝试恢复助手调整过的分组")
 	e.Reset()
 }
 
@@ -202,7 +206,7 @@ func interactive(cfg Config, self string) {
 	if instanceRunning() {
 		switch messageBox3(title, "测速助手（第 "+Version+" 版）正在后台运行。\n\n"+
 			"「是」：打开状态报告（最上面写着需要你做的事）\n"+
-			"「否」：卸载（下载和浏览器都会交还给 Smart 自动选择）\n"+
+			"「否」：卸载（会尝试恢复助手调整过的分组）\n"+
 			"「取消」：什么也不做") {
 		case 1:
 			openStatus(cfg)
@@ -236,7 +240,8 @@ func interactive(cfg Config, self string) {
 		return
 	}
 	messageBox(title, fmt.Sprintf("安装完成，已经在后台运行，以后开机会自动运行。\n\n"+
-		"它只在你连续 5 分钟没用网时测速；你一打开网页，半秒内就停，等你空闲了再接着测。\n"+
+		"测速会尽量安排在可见下载流量较低时；过程中也会抽样检查，检测到达到保护阈值的下载增量或检查异常时会放弃本次结果。\n"+
+		"内核快照有间隔，短连接或未被采到的活动可能漏掉，所以不能保证测速完全不占网或绝不影响浏览、下载。\n"+
 		"第一次要把所有节点测一遍，可能要分几次、几个小时才测完；测完一部分就会先用起来。\n"+
 		"之后，Clash Party「代理」页面的「测速第1名」分组会显示它选出的最快节点。\n\n"+
 		"测速结果：%s\n以后想看状态或卸载：再双击一次这个程序。", filepath.Join(cfg.DataDir, "status.txt")), false)
@@ -245,12 +250,13 @@ func interactive(cfg Config, self string) {
 func doUninstall(cfg Config, self string) {
 	if err := uninstall(self); err != nil {
 		messageBox(title, "卸载时出错："+err.Error(), false)
+		return
 	}
 	if ctl, err := Discover(); err == nil {
 		e := &Engine{cfg: Config{}, ctl: ctl, logf: func(string, ...any) {}, now: time.Now, st: &State{Nodes: map[string]*NodeStat{}}} // 不写文件（目录正在删除）
 		e.Reset()
 	}
-	messageBox(title, "已卸载。下载和浏览器都已交还给 Smart 自动选择。\n\n如果也不想要相关规则了，把覆写换回旧版即可（不换也不影响上网）。", false)
+	messageBox(title, "已执行卸载，并尝试恢复助手调整过的分组；无法确认每个分组是否恢复成功。\n\n若网络出现异常，可在 Clash Party 的覆写页关闭 RouteMind 覆写。", false)
 }
 
 func installedVersion(cfg Config) string {

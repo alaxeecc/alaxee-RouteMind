@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,9 +36,25 @@ type ProbeSpec struct {
 const warmupBytes = 384 << 10
 
 func Probe(ctx context.Context, s ProbeSpec) ProbeResult {
+	if ctx == nil {
+		return ProbeResult{Err: errors.New("测速上下文无效")}
+	}
+	if s.Streams <= 0 || s.MaxBytes <= 0 || s.MaxDur <= 0 || s.Timeout <= 0 {
+		return ProbeResult{Err: errors.New("测速参数必须为正数")}
+	}
 	pu, err := url.Parse(s.ProxyURL)
 	if err != nil {
 		return ProbeResult{Err: err}
+	}
+	if !strings.EqualFold(pu.Scheme, "http") || pu.Host == "" {
+		return ProbeResult{Err: errors.New("测速入口必须是有效的 HTTP 代理地址")}
+	}
+	target, err := url.Parse(s.TestURL)
+	if err != nil {
+		return ProbeResult{Err: err}
+	}
+	if !(strings.EqualFold(target.Scheme, "http") || strings.EqualFold(target.Scheme, "https")) || target.Host == "" {
+		return ProbeResult{Err: errors.New("测速地址必须是有效的 HTTP 或 HTTPS 地址")}
 	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyURL(pu),
@@ -67,7 +84,11 @@ func Probe(ctx context.Context, s ProbeSpec) ProbeResult {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			req, _ := http.NewRequestWithContext(ctx, "GET", s.TestURL, nil)
+			req, err := http.NewRequestWithContext(ctx, "GET", s.TestURL, nil)
+			if err != nil {
+				errs <- err
+				return
+			}
 			req.Header.Set("User-Agent", "Mozilla/5.0 RouteMind-Probe")
 			req.Header.Set("Cache-Control", "no-cache")
 			resp, err := client.Do(req)

@@ -76,25 +76,33 @@ type Heavy struct {
 	now  func() time.Time
 	ctl  *Ctl
 
-	mu      sync.Mutex
-	sites   map[string]*heavySite
-	prev    map[string]int64 // 连接 id → 上次看到的下载字节数
-	samples map[string][]heavySample
-	dirty   bool            // 需要存盘
-	pending map[string]bool // 规则集 → 列表变了，还没成功通知内核
-	warned  map[string]bool // 「覆写里没有这个规则集」只提示一次
+	mu                  sync.Mutex
+	shadow              transferShadow // 仅在内存观察，不参与决策
+	sites               map[string]*heavySite
+	prev                map[string]int64 // 连接 id → 上次看到的下载字节数
+	heavyRebaseline     bool             // 启动或观测中断后跳过首个累计计数
+	samples             map[string][]heavySample
+	dirty               bool            // 需要存盘
+	pending             map[string]bool // 规则集 → 列表变了，还没成功通知内核
+	warned              map[string]bool // 「覆写里没有这个规则集」只提示一次
+	providerDisabled    map[string]bool // 活动覆写标记的数据源冲突；不刷新相应 provider
+	providerCheckAt     time.Time
+	providerStateKnown  bool
+	providerCheckWarned bool
 
 	// guard.go
-	gcfg       GuardConfig
-	tracks     map[string]*connTrack
-	gevents    map[string][]gEvent
-	nfails     map[string][]gEvent
-	banned     map[string]time.Time
-	avoid      map[string]*avoidRec
-	guardDirty bool
-	toKill     []string
-	toBan      []string
-	OnBadNode  func(node string, until time.Time) // 节点经常卡住时通知测速助手换节点
+	gcfg            GuardConfig
+	tracks          map[string]*connTrack
+	guardRebaseline bool      // 启动或观测中断后，新快照先作为基线，不推断此前发生了什么
+	guardBaselineAt time.Time // 首份完整快照时刻；之后才创建的连接才可相信其 start 时间
+	gevents         map[string][]gEvent
+	nfails          map[string][]gEvent
+	banned          map[string]time.Time
+	avoid           map[string]*avoidRec
+	guardDirty      bool
+	toKill          []string
+	toBan           []string
+	OnBadNode       func(node string, until time.Time) // 节点经常卡住时通知测速助手换节点
 
 	// dlwatch.go
 	DL      *DLWatch
@@ -115,7 +123,8 @@ func (s *heavySite) class() string {
 func NewHeavy(cfg HeavyConfig, dir string, ctl *Ctl, logf func(string, ...any)) *Heavy {
 	h := &Heavy{cfg: cfg, dir: dir, ctl: ctl, logf: logf, now: time.Now,
 		sites: map[string]*heavySite{}, prev: map[string]int64{}, samples: map[string][]heavySample{},
-		pending: map[string]bool{}, warned: map[string]bool{},
+		heavyRebaseline: true, guardRebaseline: true,
+		pending: map[string]bool{}, warned: map[string]bool{}, providerDisabled: map[string]bool{},
 		gcfg: cfg.Guard, tracks: map[string]*connTrack{}, gevents: map[string][]gEvent{}, nfails: map[string][]gEvent{}, banned: map[string]time.Time{}}
 	if h.gcfg.StallAfter == 0 {
 		h.gcfg = DefaultGuardConfig()
@@ -125,6 +134,13 @@ func NewHeavy(cfg HeavyConfig, dir string, ctl *Ctl, logf func(string, ...any)) 
 		_ = json.Unmarshal(b, &h.sites)
 		if h.sites == nil {
 			h.sites = map[string]*heavySite{}
+		}
+		// 本地文件可能损坏或含 null 条目，不能让读取列表或淘汰时解引用空指针。
+		for k, site := range h.sites {
+			if site == nil {
+				delete(h.sites, k)
+				h.dirty = true
+			}
 		}
 	}
 	return h
@@ -169,13 +185,41 @@ func (h *Heavy) List(class ...string) []string {
 	return out
 }
 
+// TransferReport：仅供状态报告读取，影子统计不改变规则或选路。
+func (h *Heavy) TransferReport() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.shadow.report(h.now())
+}
+
+func processExeName(process string) string {
+	process = strings.TrimSpace(strings.ReplaceAll(process, `\`, "/"))
+	if i := strings.LastIndexByte(process, '/'); i >= 0 {
+		process = process[i+1:]
+	}
+	return process
+}
+
+func processIdentified(process string) bool {
+	name := processExeName(process)
+	return name != "" && !strings.EqualFold(name, "unknown")
+}
+
+func isIDMProcess(process string) bool {
+	return strings.EqualFold(processExeName(process), "IDMan.exe")
+}
+
 // skipConn：不参与统计的连接。
 func skipConn(c ConnInfo) bool {
 	if c.Metadata.InboundName == "rm-probe" || strings.HasPrefix(c.Metadata.InboundName, "rm-race") { // 测速、网页竞速自己出去的连接（浏览器那条另算）
 		return true
 	}
+	if len(c.Chains) == 0 {
+		return true // 缺少路线链时无法归类，不能用于网站分档或连接保护
+	}
 	for _, ch := range c.Chains {
-		if ch == GroupProbe {
+		if ch == GroupProbe || ch == GroupDL {
+			// 即使缺少进程名，下载分组的连接也不能交给网页保护关闭。
 			return true
 		}
 	}
@@ -185,7 +229,7 @@ func skipConn(c ConnInfo) bool {
 			return true
 		}
 	}
-	return strings.EqualFold(c.Metadata.Process, "IDMan.exe")
+	return isIDMProcess(c.Metadata.Process)
 }
 
 // Observe：处理一次连接快照，返回列表有没有变。
@@ -193,6 +237,7 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 	now := h.now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.shadow.observe(now, conns)
 	gChanged, bans, kill := h.guardObserve(conns, now)
 	h.toBan = append(h.toBan, bans...)
 	h.toKill = append(h.toKill, kill...)
@@ -200,7 +245,9 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 	for _, c := range conns {
 		next[c.ID] = c.Download
 		d := c.Download
-		if p, ok := h.prev[c.ID]; ok {
+		if h.heavyRebaseline {
+			d = 0 // 中断期间的累计量无法归到当前窗口
+		} else if p, ok := h.prev[c.ID]; ok {
 			d = c.Download - p
 		}
 		if d <= 0 || skipConn(c) {
@@ -217,13 +264,15 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 		h.samples[key] = append(h.samples[key], heavySample{now, d})
 	}
 	h.prev = next
+	h.heavyRebaseline = false
 
 	changed := gChanged
 	for key, ss := range h.samples {
 		var sum int64
 		kept := ss[:0]
 		for _, s := range ss {
-			if now.Sub(s.at) <= h.cfg.Window {
+			age := now.Sub(s.at)
+			if age >= 0 && age <= h.cfg.Window {
 				kept = append(kept, s)
 				sum += s.n
 			}
@@ -276,11 +325,18 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 			changed = true
 		}
 	}
-	for len(h.sites) > h.cfg.Max {
-		oldest, ot := "", now
+	maxSites := h.cfg.Max
+	if maxSites < 0 {
+		maxSites = 0
+	}
+	for len(h.sites) > maxSites {
+		// 不假设记录时间早于当前时间：系统时钟回拨或记录恰在本次创建时也要能安全淘汰。
+		oldest := ""
+		var ot time.Time
+		found := false
 		for k, s := range h.sites {
-			if s.Last.Before(ot) {
-				oldest, ot = k, s.Last
+			if !found || s.Last.Before(ot) || (s.Last.Equal(ot) && k < oldest) {
+				oldest, ot, found = k, s.Last, true
 			}
 		}
 		h.markChanged(h.sites[oldest].class())
@@ -293,8 +349,31 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 	return changed
 }
 
+// guardClosable 仅允许当前快照中唯一、仍属于分档、不受 skipConn 保护且进程身份已知的连接。
+// 之前排队后元数据可能改变；缺失或重复 ID 时宁可不关闭。未知进程可能是下载，不能安全地断开。
+func guardClosable(ids []string, conns []ConnInfo) []string {
+	counts := make(map[string]int, len(conns))
+	eligible := make(map[string]bool, len(conns))
+	for _, c := range conns {
+		if c.ID == "" {
+			continue
+		}
+		counts[c.ID]++
+		eligible[c.ID] = processIdentified(c.Metadata.Process) && !skipConn(c) && tierChain(c.Chains)
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, id := range ids {
+		if id != "" && !seen[id] && counts[id] == 1 && eligible[id] {
+			out = append(out, id)
+			seen[id] = true
+		}
+	}
+	return out
+}
+
 // act：关掉卡住的连接、通知测速助手换掉经常卡住的节点。
-func (h *Heavy) act() {
+func (h *Heavy) act(conns []ConnInfo, refreshed bool) {
 	h.mu.Lock()
 	kill, bans := h.toKill, h.toBan
 	h.toKill, h.toBan = nil, nil
@@ -308,26 +387,171 @@ func (h *Heavy) act() {
 			h.OnBadNode(n, until[n])
 		}
 	}
-	for _, id := range kill {
-		_ = h.ctl.CloseConnection(id)
+	// 列表刷新失败时不要为了让连接重试而关闭它；不延后执行，避免对旧连接做迟到的操作。
+	if refreshed {
+		for _, id := range guardClosable(kill, conns) {
+			_ = h.ctl.CloseConnection(id)
+		}
 	}
 }
 
-func (h *Heavy) markChanged(class string) { h.pending[ruleSetOf(class)] = true }
+func (h *Heavy) markPendingLocked(name string) {
+	// Keep changes made during a provider conflict pending. They cannot be
+	// refreshed yet, but notify must not report success and let guard actions
+	// close connections against a route list the kernel has not consumed.
+	h.pending[name] = true
+}
 
-// notify：让内核马上重读变了的规则集。
-func (h *Heavy) notify() {
+func (h *Heavy) markChanged(class string) { h.markPendingLocked(ruleSetOf(class)) }
+
+// syncProviderConflicts reads RouteMind's hidden conflict markers from /proxies.
+// If that state is unavailable, fail closed and do not refresh any pending provider.
+func (h *Heavy) syncProviderConflicts(now time.Time) (known bool, blockedPending bool) {
+	const checkEvery = 30 * time.Second
+	h.mu.Lock()
+	pendingRefresh := false
+	blockedPendingCached := false
+	for name, pending := range h.pending {
+		if !pending {
+			continue
+		}
+		if h.providerDisabled[name] {
+			// The cache can suppress a list change without issuing a PUT. Keep
+			// notify unsuccessful so act does not close connections against stale rules.
+			blockedPendingCached = true
+			continue
+		}
+		pendingRefresh = true
+	}
+	mustCheckBeforeRefresh := h.providerStateKnown && pendingRefresh
+	if !mustCheckBeforeRefresh && !h.providerCheckAt.IsZero() && !now.Before(h.providerCheckAt) && now.Sub(h.providerCheckAt) < checkEvery {
+		known := h.providerStateKnown
+		h.mu.Unlock()
+		return known, blockedPendingCached
+	}
+	ctl := h.ctl
+	h.providerCheckAt = now
+	h.mu.Unlock()
+	if ctl == nil {
+		h.mu.Lock()
+		h.providerStateKnown = false
+		warn := !h.providerCheckWarned
+		h.providerCheckWarned = true
+		h.mu.Unlock()
+		if warn && h.logf != nil {
+			h.logf("无法读取活动覆写的规则集状态；暂不刷新动态 provider")
+		}
+		return false, false
+	}
+	px, err := ctl.BaseProxies()
+	if err != nil {
+		h.mu.Lock()
+		h.providerStateKnown = false
+		warn := !h.providerCheckWarned
+		h.providerCheckWarned = true
+		h.mu.Unlock()
+		if warn && h.logf != nil {
+			h.logf("无法读取活动覆写的规则集状态（%v）；暂不刷新动态 provider", err)
+		}
+		return false, false
+	}
+	version := overrideVersionIn(px)
+	if version < OverrideVersion {
+		h.mu.Lock()
+		h.providerStateKnown = false
+		warn := !h.providerCheckWarned
+		h.providerCheckWarned = true
+		h.mu.Unlock()
+		if warn && h.logf != nil {
+			h.logf("活动覆写版本 v%d 不支持 provider 冲突状态检查（需要 v%d 或更新）；暂不刷新动态 provider", version, OverrideVersion)
+		}
+		return false, false
+	}
+	conflicts := providerConflictsIn(px)
+	names := []string{RuleSetHeavy, RuleSetMedium, RuleSetDirect}
+	changed := make(map[string]bool)
+	h.mu.Lock()
+	for _, name := range names {
+		wasDisabled := h.providerDisabled[name]
+		disabled := conflicts[name]
+		h.providerDisabled[name] = disabled
+		if disabled {
+			// Retain an unrefreshed local list across conflict-state cache checks.
+			// notify must keep returning false so Guard cannot act on stale rules;
+			// a later clean status read will retry the latest list automatically.
+			blockedPending = blockedPending || h.pending[name]
+		} else if wasDisabled {
+			h.pending[name] = true
+		}
+		changed[name] = wasDisabled != disabled
+	}
+	h.providerStateKnown = true
+	h.providerCheckWarned = false
+	h.mu.Unlock()
+	if h.logf != nil {
+		for _, name := range names {
+			if changed[name] && conflicts[name] {
+				h.logf("活动覆写标记 %s 数据源冲突：保留并记录本机列表，但不刷新该 provider", name)
+			} else if changed[name] {
+				h.logf("活动覆写已清除 %s 数据源冲突标记；重新启用本机列表刷新", name)
+			}
+		}
+	}
+	return true, blockedPending
+}
+
+// notify：通知内核重读变了的规则集；返回本轮所有通知是否成功（成功也不证明目标一定改路）。
+func (h *Heavy) notify() bool {
+	known, blockedPending := h.syncProviderConflicts(h.now())
+	if !known {
+		return false
+	}
+	allOK := !blockedPending
 	h.mu.Lock()
 	var names []string
 	for n, p := range h.pending {
-		if p {
-			names = append(names, n)
+		if !p {
+			continue
 		}
+		if h.providerDisabled[n] {
+			// A local change may arrive after the state snapshot above; it still
+			// makes this batch unsuccessful even though no PUT is sent for it.
+			allOK = false
+			continue
+		}
+		names = append(names, n)
 	}
+	ctl := h.ctl
 	h.mu.Unlock()
 	sort.Strings(names)
+	if ctl == nil && len(names) > 0 {
+		return false
+	}
 	for _, name := range names {
-		err := h.ctl.RefreshRuleProvider(name)
+		// A controller reload can race a multi-provider refresh batch. Re-read the
+		// active override immediately before each PUT, not just once at batch start.
+		known, blocked := h.syncProviderConflicts(h.now())
+		if !known {
+			return false
+		}
+		if blocked {
+			allOK = false
+		}
+		h.mu.Lock()
+		if !h.pending[name] || h.providerDisabled[name] {
+			h.mu.Unlock()
+			continue
+		}
+		ctl = h.ctl
+		h.mu.Unlock()
+		if ctl == nil {
+			allOK = false
+			continue
+		}
+		err := ctl.RefreshRuleProvider(name)
+		if err != nil {
+			allOK = false
+		}
 		h.mu.Lock()
 		switch {
 		case err == nil:
@@ -347,6 +571,38 @@ func (h *Heavy) notify() {
 		}
 		h.mu.Unlock()
 	}
+	return allOK
+}
+
+func writeRuleList(w http.ResponseWriter, list []string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if len(list) > 0 {
+		_, _ = w.Write([]byte(strings.Join(list, "\n") + "\n"))
+	}
+}
+
+func (h *Heavy) ruleHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/RouteMind.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte(OverrideScript(h.dir)))
+	})
+	mux.HandleFunc("/direct.txt", func(w http.ResponseWriter, r *http.Request) {
+		var list []string
+		if h.Direct != nil {
+			list = h.Direct.List()
+		}
+		writeRuleList(w, list)
+	})
+	for path, class := range map[string]string{"/heavy.txt": ClassHeavy, "/medium.txt": ClassMedium} {
+		class := class
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			writeRuleList(w, h.List(class))
+		})
+	}
+	return mux
 }
 
 func (h *Heavy) serve(ctx context.Context) {
@@ -355,30 +611,7 @@ func (h *Heavy) serve(ctx context.Context) {
 		h.logf("大流量网站列表：端口 %d 被占用（%v），内核会继续用上次的列表", h.cfg.Port, err)
 		return
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/RouteMind.js", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(OverrideScript(h.dir)))
-	})
-	mux.HandleFunc("/direct.txt", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		if h.Direct != nil {
-			if list := h.Direct.List(); len(list) > 0 {
-				_, _ = w.Write([]byte(strings.Join(list, "\n") + "\n"))
-			}
-		}
-	})
-	for path, class := range map[string]string{"/heavy.txt": ClassHeavy, "/medium.txt": ClassMedium} {
-		class := class
-		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			if list := h.List(class); len(list) > 0 {
-				_, _ = w.Write([]byte(strings.Join(list, "\n") + "\n"))
-			}
-		})
-	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: h.ruleHandler(), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()
@@ -392,9 +625,10 @@ func (h *Heavy) Run(ctx context.Context) {
 	go h.serve(ctx)
 	h.mu.Lock()
 	if h.Direct != nil {
-		h.pending[RuleSetDirect] = true
+		h.markPendingLocked(RuleSetDirect)
 	}
-	h.pending[RuleSetHeavy], h.pending[RuleSetMedium] = true, true // 启动时通知一次：内核可能比助手先启动，取列表失败过
+	h.markPendingLocked(RuleSetHeavy)
+	h.markPendingLocked(RuleSetMedium) // 启动时通知一次：内核可能比助手先启动，取列表失败过
 	h.mu.Unlock()
 	if n := len(h.List()); n > 0 {
 		h.logf("已记住的网站：大流量 %d 个，均衡 %d 个", len(h.List(ClassHeavy)), len(h.List(ClassMedium)))
@@ -412,13 +646,21 @@ func (h *Heavy) Run(ctx context.Context) {
 		}
 		conns, err := h.ctl.Connections()
 		if err != nil {
+			h.observationGap()
+			if h.Direct != nil {
+				h.Direct.observationGap()
+			}
+			if h.DL != nil {
+				h.DL.observationGap()
+			}
 			if fails++; fails >= 6 {
 				if c, err2 := Discover(); err2 == nil {
-					h.ctl = c
 					h.mu.Lock()
-					h.pending[RuleSetHeavy], h.pending[RuleSetMedium] = true, true // 可能是内核重启了
+					h.ctl = c
+					h.markPendingLocked(RuleSetHeavy) // 可能是内核重启了
+					h.markPendingLocked(RuleSetMedium)
 					if h.Direct != nil {
-						h.pending[RuleSetDirect] = true
+						h.markPendingLocked(RuleSetDirect)
 					}
 					h.prev = map[string]int64{}
 					h.mu.Unlock()
@@ -432,7 +674,7 @@ func (h *Heavy) Run(ctx context.Context) {
 			h.Direct.Observe(conns)
 			if h.Direct.TakeChanged() {
 				h.mu.Lock()
-				h.pending[RuleSetDirect] = true
+				h.markPendingLocked(RuleSetDirect)
 				h.mu.Unlock()
 			}
 		}
@@ -440,8 +682,8 @@ func (h *Heavy) Run(ctx context.Context) {
 			h.save()
 			lastSave = h.now()
 		}
-		h.notify() // 先让内核换掉列表，再关卡住的连接（浏览器重试时就走 Smart 了）
-		h.act()
+		refreshed := h.notify() // 通知失败时不主动关闭已有连接；成功也不保证新连接会改路。
+		h.act(conns, refreshed)
 		if h.DL != nil {
 			bans, kill := h.DL.Observe(conns, h.TopHas)
 			for n, until := range bans {

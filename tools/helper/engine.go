@@ -2,13 +2,13 @@ package main
 
 // 调度 + 打分 + 选优。
 //
-// 轮次：
-//   完整测速：所有「活着」的节点各测一次（每份数据量较小）。启动后做一次，之后每 6 小时（且最近有在用网）一次。
-//   快速复测：当前排名前 5 + 2 个「很久没测/从没测过」的节点。每 30 分钟一次，但只在这段时间里确实用过网时才测。
-//   用户正在大量下载（> 1.5 MB/s）时推迟，不跟用户抢带宽。
-// 打分：每个节点的下载速度取指数滑动平均（新结果占 50%），太久没测的打折，连续失败的清零。
-// 选优：测速第1名 / RM-第2名 / RM-第3名 设成得分最高的三个节点（给 IDM 下载）。第 1 名有防抖：新节点要快 20% 以上才换。
-//       浏览器用的 6 个位置见 browse.go（吞吐量过门槛后按延迟挑）。
+// 默认调度：
+//   完整轮：启动后首次进行；被中断时继续。之后需累计观察到至少 20 MiB 的下载使用量，并到 12 小时周期才触发。
+//   快速轮：有足够使用量后每 60 分钟触发；默认取前 6 个有分节点、2 个探索节点，并补上当前浏览器候选。
+//   两类测速都尽量避开可见下载活动；通常等待 5 分钟低流量，但节点成绩不足或轮次久未执行时会跳过这段等待。
+//   过程中的活动检查是抽样，可能漏掉短连接，不能保证测速完全不占网或绝不影响用户流量。
+// 打分：下载速度取指数滑动平均（新结果占 50%）；超过 6/24 小时后分档折扣，两次连续失败后不参与正分排序。
+// 选优：下载池按测速成绩排序，第 1 名有防抖；IDM 相对速率仅作诊断报告，不参与路线决策。浏览器候选还结合吞吐量门槛与延迟（见 browse.go）。
 
 import (
 	"context"
@@ -49,9 +49,8 @@ type Config struct {
 	QuickEvery   time.Duration
 	FullEvery    time.Duration
 	ActiveBytes  int64   // 距离上次测速，用户至少用了这么多流量，才值得再测
-	IdleRate     float64 // 用户下载速度低于这个（字节/秒）才算「没在用网」，才开始测
-	IdleMinute   float64 // 上一分钟的平均下载速度也要低于这个
-	YieldRate    float64 // 测速途中，两次测速的间隙里发现用户流量超过这个，就马上停
+	IdleRate     float64 // 3 秒当前下载速度低于这个（字节/秒），才继续准备测速
+	YieldRate    float64 // 快速活动检查中，平均下载速率超过这个时让路
 	Gap          time.Duration
 	QuietRate    float64       // 每分钟平均低于这个（字节/秒）才算「安静」
 	QuietFor     time.Duration // 要连续安静这么久才开始测（读网页时停几秒不算空闲）
@@ -88,7 +87,6 @@ func DefaultConfig() Config {
 		FullEvery:    12 * time.Hour,
 		ActiveBytes:  20 << 20,
 		IdleRate:     100 << 10,
-		IdleMinute:   150 << 10,
 		YieldRate:    60 << 10,
 		Gap:          1500 * time.Millisecond,
 		QuietRate:    50 << 10,
@@ -110,33 +108,39 @@ func DefaultConfig() Config {
 }
 
 type NodeStat struct {
-	EWMA       float64   `json:"ewma"`
-	LastMbps   float64   `json:"last_mbps"`
-	Samples    int       `json:"samples"`
-	Fails      int       `json:"fails"`
-	LastTested time.Time `json:"last_tested"`
-	LatMs      float64   `json:"lat_ms"`    // 实测延迟（毫秒，滑动平均）
-	LatFails   int       `json:"lat_fails"` // 连续几次量不出延迟
-	TTFBMs     float64   `json:"ttfb_ms"`   // 测速时的首字节时间（毫秒，滑动平均）；量不出延迟时拿它代替
-	CFBad      bool      `json:"cf_bad"`    // 连续 2 次检查都连不上托管在 Cloudflare 上的网站（第 11 版起要 2 次）
-	CFFails    int       `json:"cf_fails"`  // 连续几次 Cloudflare 检查失败
-	CFAt       time.Time `json:"cf_at"`     // 上次做 Cloudflare 检查的时间
+	EWMA         float64   `json:"ewma"`
+	LastMbps     float64   `json:"last_mbps"`
+	Samples      int       `json:"samples"`
+	Fails        int       `json:"fails"`
+	LastTested   time.Time `json:"last_tested"`
+	LastSuccess  time.Time `json:"last_success,omitempty"`       // 最近成功测速；旧记录未保存，暂用 LastTested 兼容
+	SuccessKnown bool      `json:"success_time_known,omitempty"` // 区分已知无有效时间与旧版未记录
+	LatMs        float64   `json:"lat_ms"`                       // 实测延迟（毫秒，滑动平均）
+	LatFails     int       `json:"lat_fails"`                    // 连续几次量不出延迟
+	TTFBMs       float64   `json:"ttfb_ms"`                      // 测速时的首字节时间（毫秒，滑动平均）；量不出延迟时拿它代替
+	CFBad        bool      `json:"cf_bad"`                       // 连续 2 次检查都连不上托管在 Cloudflare 上的网站（第 11 版起要 2 次）
+	CFFails      int       `json:"cf_fails"`                     // 连续几次 Cloudflare 检查失败
+	CFAt         time.Time `json:"cf_at"`                        // 上次做 Cloudflare 检查的时间
 }
 
+const downloadPoolPolicyVersion = 1
+
 type State struct {
-	Nodes     map[string]*NodeStat `json:"nodes"`
-	LastFull  time.Time            `json:"last_full"`
-	FullStart time.Time            `json:"full_start"` // 非零 = 有一轮完整测速做到一半（被用户用网打断），下次接着测
-	LastRound time.Time            `json:"last_round"`
-	DownMark  int64                `json:"down_mark"`
-	Top       []string             `json:"top"`
-	Browse    []string             `json:"browse"`
-	BrowseOn  bool                 `json:"browse_on"` // 已经把 PROXY 之类的分组切到「浏览优选」
-	Tiers     map[string][]string  `json:"tiers"`     // 均衡优选 / 大流量优选 的位置（见 tiers.go）
+	Nodes          map[string]*NodeStat `json:"nodes"`
+	LastFull       time.Time            `json:"last_full"`
+	FullStart      time.Time            `json:"full_start"` // 非零 = 有一轮完整测速做到一半（被用户用网打断），下次接着测
+	LastRound      time.Time            `json:"last_round"`
+	DownMark       int64                `json:"down_mark"`
+	Top            []string             `json:"top"`
+	Browse         []string             `json:"browse"`
+	BrowseOn       bool                 `json:"browse_on"`                 // 已经把 PROXY 之类的分组切到「浏览优选」
+	Tiers          map[string][]string  `json:"tiers"`                     // 均衡优选 / 大流量优选 的位置（见 tiers.go）
+	DownloadPolicy int                  `json:"download_policy,omitempty"` // 选路策略版本：变更时使旧下载池 incumbent 失效
 }
 
 type Engine struct {
 	cfg   Config
+	ctlMu sync.RWMutex
 	ctl   *Ctl
 	st    *State
 	mu    sync.Mutex
@@ -152,7 +156,6 @@ type Engine struct {
 	raceBackups atomic.Value                // []string：网页竞速的替补（= 均衡优选的前两名），见 race.go
 	statusExtra func() string               // 体检报告（race.go），写在 status.txt 最前面
 	raceLat     func(string) (float64, int) // 节点在真实网页上的回应时间（race.go NodeLatency）
-	dlRel       func(string) (float64, int) // 节点在 IDM 真实下载里每条连接相对最快节点的速度（dlwatch.go RelOf）
 	statusBody  string                      // 上次写的测速部分
 	statusAt    time.Time
 	lastSteer   time.Time
@@ -177,6 +180,18 @@ func NewEngine(cfg Config, ctl *Ctl, logger *log.Logger) *Engine {
 	return e
 }
 
+func (e *Engine) controller() *Ctl {
+	e.ctlMu.RLock()
+	defer e.ctlMu.RUnlock()
+	return e.ctl
+}
+
+func (e *Engine) setController(ctl *Ctl) {
+	e.ctlMu.Lock()
+	e.ctl = ctl
+	e.ctlMu.Unlock()
+}
+
 func (e *Engine) statePath() string { return filepath.Join(e.cfg.DataDir, "state.json") }
 
 func (e *Engine) loadState() *State {
@@ -192,6 +207,10 @@ func (e *Engine) loadState() *State {
 			}
 		}
 	}
+	if st.DownloadPolicy != downloadPoolPolicyVersion {
+		st.Top = nil // do not carry a download-pool incumbent across policy versions
+		st.DownloadPolicy = downloadPoolPolicyVersion
+	}
 	return st
 }
 
@@ -203,13 +222,25 @@ func (e *Engine) saveState() {
 	}
 }
 
-// Score：用来排名的分数（Mbps）。
+// successTime 兼容未记录成功时间的旧文件；旧 LastTested 可能是失败时间，不能保证其准确。
+func (ns *NodeStat) successTime() time.Time {
+	if ns.SuccessKnown || !ns.LastSuccess.IsZero() {
+		return ns.LastSuccess
+	}
+	return ns.LastTested
+}
+
+// Score：用来排名的分数（Mbps）。无效或未来时间的记录视为未知。
 func (e *Engine) Score(name string) float64 {
 	ns := e.st.Nodes[name]
-	if ns == nil || ns.Samples == 0 || ns.Fails >= 2 {
+	if ns == nil || ns.Samples <= 0 || ns.Fails >= 2 || ns.EWMA <= 0 || math.IsNaN(ns.EWMA) || math.IsInf(ns.EWMA, 0) {
 		return 0
 	}
-	age := e.now().Sub(ns.LastTested)
+	at, now := ns.successTime(), e.now()
+	if at.IsZero() || at.After(now) {
+		return 0
+	}
+	age := now.Sub(at)
 	f := 1.0
 	switch {
 	case age > 24*time.Hour:
@@ -226,12 +257,23 @@ func (e *Engine) record(name string, r ProbeResult) {
 		ns = &NodeStat{}
 		e.st.Nodes[name] = ns
 	}
-	ns.LastTested = e.now()
-	if r.Err != nil || r.Mbps <= 0 {
+	now := e.now()
+	// 为旧文件保留上一次已知时间，避免本次失败把旧分数刷新成新鲜分数。
+	previous := ns.successTime()
+	if !ns.SuccessKnown {
+		ns.LastSuccess = previous
+		ns.SuccessKnown = true
+	}
+	ns.LastTested = now
+	if r.Err != nil || r.Mbps <= 0 || math.IsNaN(r.Mbps) || math.IsInf(r.Mbps, 0) {
 		ns.Fails++
 		ns.LastMbps = 0
 		return
 	}
+	if previous.IsZero() || previous.After(now) || ns.EWMA <= 0 || math.IsNaN(ns.EWMA) || math.IsInf(ns.EWMA, 0) || ns.Samples < 0 {
+		ns.Samples, ns.EWMA = 0, 0
+	}
+	ns.LastSuccess = now
 	ns.Fails = 0
 	ns.LastMbps = r.Mbps
 	if t := float64(r.TTFB.Milliseconds()); t > 0 {
@@ -269,10 +311,30 @@ type selInfo struct {
 var ErrNoGroups = errors.New("没找到 RM-测速 / 测速第1名 分组：请先换上新版覆写（v10）")
 
 func (e *Engine) view() (*groupsView, error) {
-	px, err := e.ctl.Proxies()
+	ctl := e.controller()
+	if ctl == nil {
+		return nil, errors.New("控制器未连接")
+	}
+	px, err := ctl.Proxies()
 	if err != nil {
 		return nil, err
 	}
+	v, err := groupsViewFrom(px)
+	if err != nil {
+		return nil, err
+	}
+	// 两个接口虽都返回成功，仍可能在配置重载之间读到不一致的成员。
+	// 不把缺失成员的快照用于测速或选路；退出恢复不依赖此检查。
+	for _, n := range px[GroupProbe].All {
+		if _, ok := px[n]; n == "" || !ok {
+			return nil, errors.New("测速分组与节点列表不一致，暂不重新选路")
+		}
+	}
+	return v, nil
+}
+
+// groupsViewFrom 只解析给定快照；选择节点必须用完整的 Proxies，而退出重置仅依赖已有分组。
+func groupsViewFrom(px map[string]ProxyInfo) (*groupsView, error) {
 	pg, ok := px[GroupProbe]
 	if !ok || len(pg.All) == 0 {
 		return nil, ErrNoGroups
@@ -281,7 +343,8 @@ func (e *Engine) view() (*groupsView, error) {
 	if !ok || len(t1.All) == 0 {
 		return nil, ErrNoGroups
 	}
-	v := &groupsView{alive: map[string]bool{}, delay: map[string]int{}, fallback: t1.All[0], topAll: map[string]map[string]bool{}, topNow: map[string]string{},
+	fallback := smartFallback(px, t1.All)
+	v := &groupsView{alive: map[string]bool{}, delay: map[string]int{}, fallback: fallback, topAll: map[string]map[string]bool{}, topNow: map[string]string{},
 		provider: map[string]string{}, selectors: map[string]selInfo{}}
 	ours := map[string]bool{GroupProbe: true}
 	v.dlType = px[GroupDL].Type
@@ -323,6 +386,31 @@ func (e *Engine) view() (*groupsView, error) {
 	return v, nil
 }
 
+// smartFallback：如果测速第 1 名里有明确的 Smart 分组，就用它作回退，而不是依赖列表顺序。
+// 某些旧配置或不完整快照里可能没有 Smart 成员；这种情况下保留原来的首成员兜底。
+func smartFallback(px map[string]ProxyInfo, members []string) string {
+	if len(members) == 0 {
+		return ""
+	}
+	fallback, smart := members[0], ""
+	for _, name := range members {
+		info, ok := px[name]
+		if !ok || !strings.EqualFold(info.Type, "Smart") {
+			continue
+		}
+		if name == "SMART-NEXUS" {
+			return name
+		}
+		if smart == "" {
+			smart = name
+		}
+	}
+	if smart != "" {
+		return smart
+	}
+	return fallback
+}
+
 // pickURL：每一轮固定用同一个测试文件，保证节点之间可比。
 func (e *Engine) pickURL(ctx context.Context, tryNodes []string) (string, error) {
 	if e.urlOK != "" && e.now().Sub(e.urlAt) < 6*time.Hour {
@@ -336,12 +424,22 @@ func (e *Engine) pickURL(ctx context.Context, tryNodes []string) (string, error)
 }
 
 func (e *Engine) pickURLNow(ctx context.Context, tryNodes []string) (string, error) {
+	ctl := e.controller()
+	if ctl == nil {
+		return "", errors.New("控制器未连接")
+	}
 	for _, u := range e.cfg.TestURLs {
 		for _, n := range tryNodes {
-			if err := e.ctl.Select(GroupProbe, n); err != nil {
+			if e.yield && e.userBusy(ctx) {
+				return "", ErrYield
+			}
+			if err := ctl.Select(GroupProbe, n); err != nil {
 				return "", err
 			}
-			r := e.probe(ctx, e.spec(u, 1<<20, 2*time.Second, 1))
+			r, yielded := e.guardedProbe(ctx, e.spec(u, 1<<20, 2*time.Second, 1))
+			if yielded {
+				return "", ErrYield
+			}
 			if r.Err == nil {
 				return u, nil
 			}
@@ -412,7 +510,7 @@ func (e *Engine) chooseTargets(v *groupsView, full bool) []string {
 		out = append(out, rest[i])
 		picked[rest[i]] = true
 	}
-	// 浏览器正在用的节点也要复测（它们是按延迟挑的，不一定在下载前 5 名里）
+	// 当前浏览器候选也会复测（它们按浏览器条件挑选，未必在下载测速排名里）。
 	for _, n := range e.st.Browse {
 		if n != "" && !picked[n] && v.alive[n] {
 			out = append(out, n)
@@ -431,65 +529,124 @@ func (e *Engine) lastTested(n string) time.Time {
 
 // userBusy：不测速的时候量一小段时间的下载量，这时的流量全是用户自己的。
 func (e *Engine) userBusy(ctx context.Context) bool {
-	a, err := e.ctl.UserActivity()
+	ctl := e.controller()
+	if ctx.Err() != nil || ctl == nil {
+		return true
+	}
+	a, err := ctl.UserActivity()
 	if err != nil {
-		return false
+		return true // 看不到用户活动时，不把未知当空闲
 	}
 	select {
 	case <-ctx.Done():
 		return true
 	case <-time.After(e.cfg.Gap):
 	}
-	b, err := e.ctl.UserActivity()
-	if err != nil {
-		return false
+	b, err := ctl.UserActivity()
+	if err != nil || ctx.Err() != nil || e.cfg.Gap <= 0 || activityReset(a, b) {
+		return true
 	}
 	return float64(activityDelta(a, b))/e.cfg.Gap.Seconds() > e.cfg.YieldRate
 }
 
-// guardedProbe：测速的同时每 0.4 秒看一眼用户的连接；用户一开网页（新连接或有下载），立刻停下。
-func (e *Engine) guardedProbe(ctx context.Context, spec ProbeSpec) (ProbeResult, bool) {
+// activityReset：控制器重启、连接集合变化或计数回退时，观测失去连续性，按未知处理。
+func activityReset(prev, cur map[string]int64) bool {
+	if len(prev) != len(cur) {
+		return true
+	}
+	for id, n := range cur {
+		old, ok := prev[id]
+		if !ok || n < 0 || n < old {
+			return true
+		}
+	}
+	return false
+}
+
+// guardedOperation：开始前取得活动快照；观测失败、计数回退或用户活动时取消操作。
+// 只能观察采样到的连接，不能保证不影响用户；初始空闲由调用者另外检查。
+func (e *Engine) guardedOperation(ctx context.Context, run func(context.Context)) bool {
 	if !e.yield {
-		return e.probe(ctx, spec), false
+		run(ctx) // 显式调试模式
+		return false
+	}
+	ctl := e.controller()
+	if ctx.Err() != nil || ctl == nil {
+		return true
+	}
+	prev, err := ctl.UserActivity()
+	if err != nil || ctx.Err() != nil {
+		return true
 	}
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var yielded atomic.Bool
 	done := make(chan struct{})
+	type observation struct {
+		prev    map[string]int64
+		yielded bool
+	}
+	finished := make(chan observation, 1)
 	go func() {
-		prev, err := e.ctl.UserActivity()
-		if err != nil {
-			return
-		}
+		state := observation{prev: prev}
+		defer func() { finished <- state }()
 		t := time.NewTicker(400 * time.Millisecond)
 		defer t.Stop()
 		for {
 			select {
 			case <-done:
 				return
+			case <-pctx.Done():
+				state.yielded = true
+				return
 			case <-t.C:
 			}
-			cur, err := e.ctl.UserActivity()
-			if err != nil {
-				continue
-			}
-			if activityDelta(prev, cur) > e.cfg.YieldBytes {
-				yielded.Store(true)
+			cur, err := ctl.UserActivity()
+			if err != nil || pctx.Err() != nil || activityReset(state.prev, cur) || activityDelta(state.prev, cur) > e.cfg.YieldBytes {
+				state.yielded = true
 				cancel()
 				return
 			}
-			prev = cur
+			state.prev = cur
 		}
 	}()
-	r := e.probe(pctx, spec)
+	run(pctx)
 	close(done)
-	return r, yielded.Load()
+	var state observation
+	select {
+	case state = <-finished:
+	case <-time.After(time.Second):
+		// 命名管道调用可能被内核阻塞；不无限等待，也不采用无法验证的测速结果。
+		cancel()
+		return true
+	}
+	if state.yielded || ctx.Err() != nil {
+		return true
+	}
+	// 短测速可能在第一次 0.4 秒轮询前结束，额外核对收尾快照。
+	cur, err := ctl.UserActivity()
+	if err != nil || ctx.Err() != nil || activityReset(state.prev, cur) || activityDelta(state.prev, cur) > e.cfg.YieldBytes {
+		return true
+	}
+	return false
+}
+
+// guardedProbe 只有通过收尾检查后才返回测量结果。
+func (e *Engine) guardedProbe(ctx context.Context, spec ProbeSpec) (ProbeResult, bool) {
+	var result ProbeResult
+	if e.guardedOperation(ctx, func(probeCtx context.Context) { result = e.probe(probeCtx, spec) }) {
+		return ProbeResult{Err: ErrYield}, true
+	}
+	return result, false
 }
 
 func (e *Engine) Round(ctx context.Context, full bool) error {
 	v, err := e.view()
 	if err != nil {
 		return err
+	}
+	ctl := e.controller()
+	if ctl == nil {
+		return errors.New("控制器未连接")
 	}
 	if full && e.st.FullStart.IsZero() {
 		e.st.FullStart = e.now()
@@ -498,7 +655,7 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 	if len(targets) == 0 {
 		if full { // 上次已经测到最后一个了
 			e.st.LastFull, e.st.FullStart = e.now(), time.Time{}
-			return e.Steer(v)
+			return e.Steer(nil)
 		}
 		return errors.New("没有可测的节点")
 	}
@@ -527,24 +684,26 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 		if e.yield && e.userBusy(ctx) {
 			e.st.LastRound = e.now()
 			e.logf("%s暂停：已测 %d / %d，%v", kind, done, len(targets), ErrYield)
-			if err := e.Steer(v); err != nil {
+			if err := e.Steer(nil); err != nil {
 				return err
 			}
 			return ErrYield
 		}
 		done++
-		if err := e.ctl.Select(GroupProbe, n); err != nil {
+		if err := ctl.Select(GroupProbe, n); err != nil {
 			return err
 		}
-		if measureLat {
-			e.latProbe(ctx, n)
+		if measureLat && e.latProbe(ctx, n) {
+			return ErrYield
 		}
-		e.cfProbe(ctx, n)
+		if e.cfProbe(ctx, n) {
+			return ErrYield
+		}
 		r, yielded := e.guardedProbe(ctx, e.spec(u, maxBytes, dur, e.cfg.Streams))
 		if yielded { // 测到一半用户开始用网：这次结果作废（不算失败），先让路
 			e.st.LastRound = e.now()
 			e.logf("%s暂停：已测 %d / %d，%v", kind, done-1, len(targets), ErrYield)
-			if err := e.Steer(v); err != nil {
+			if err := e.Steer(nil); err != nil {
 				return err
 			}
 			return ErrYield
@@ -571,7 +730,7 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 	if okCount == 0 {
 		e.urlOK = "" // 一个都没测成：下次重新挑测试文件
 	}
-	return e.Steer(v)
+	return e.Steer(nil)
 }
 
 // Ranking：按分数从高到低，只含分数 > 0 的节点。
@@ -588,7 +747,7 @@ func (e *Engine) Ranking(nodes []string) []string {
 
 // Steer：把 测速第1名/第2名/第3名 设成当前最快的节点。
 func (e *Engine) Steer(v *groupsView) error {
-	e.lastSteer = e.now()
+	var ctl *Ctl
 	if v == nil {
 		var err error
 		if v, err = e.view(); err != nil {
@@ -611,26 +770,20 @@ func (e *Engine) Steer(v *groupsView) error {
 			dlRank = append(dlRank, n)
 		}
 	}
-	// 第 17 版：按 IDM 真实下载里量到的「每条连接有多快」排序，没量过的按测速成绩估（最多算一半）。
-	// v16 的数据：测速前几名真下载时有的每条只有几十 KB，比同一下载里最快的慢 10 倍以上（一晚上 24 次）。
+	// IDM 相对速率保留为诊断数据，不参与路线决策：同主机、稳定连接集合也不能证明不同路径属于同一文件或需求。
 	dlEst := e.dlEstimator(dlRank)
-	sort.SliceStable(dlRank, func(i, j int) bool { return dlEst(dlRank[i]) > dlEst(dlRank[j]) })
 	for _, n := range rank {
 		if !e.isDLBanned(n) && !v.alive[n] && !backup[n] {
 			dlRank = append(dlRank, n)
 		}
 	}
-	// 明显慢的不用：真下载量过、每条不到最快节点 30% 的；没量过、测速不到第 1 名 30% 的；内核判定不可用的。
-	// IDM 下到最后剩的那一段如果落在慢节点上，整个下载就拖在最后（第 15 版）。
+	// 启发式得分明显偏低或内核不可用的节点优先放后；如果合格节点不足，后续仍可能填入这些候选。
+	// IDM 的并发分片和剩余任务量未知，因此这个排序不保证总耗时或最终下载速度。
 	weak := func(n string) bool {
 		if !v.alive[n] {
 			return true
 		}
-		if e.dlRel != nil {
-			if r, cnt := e.dlRel(n); cnt >= 2 {
-				return r < 0.3
-			}
-		}
+		// 硬性弱档只依据主动测速分数；内核不可用的候选在上面的分支已单独排后。
 		return dlEst(n) < 0.15
 	}
 	want := make([]string, len(TopGroups))
@@ -665,8 +818,8 @@ func (e *Engine) Steer(v *groupsView) error {
 			j++
 		}
 	}
-	// 不慢的不够 6 个：空位重复放不慢的（先每个最多占 2 个位置——尽量多几个不同的节点，
-	// 才能在同一个下载里比出谁快，一个节点出问题也不会拖住整个下载）
+	// 不慢的候选不足 6 个时先重复放；多个不同节点可让 IDM 有机会把并行连接分散到不同路径，
+	// 但无法保证同一个任务会使用这些路径，也不保证因此更快。
 	for k := 0; j < len(want) && k < len(good); k++ {
 		if used[good[k]] < 2 {
 			want[j] = good[k]
@@ -699,7 +852,13 @@ func (e *Engine) Steer(v *groupsView) error {
 		if v.topNow[g] == target {
 			continue
 		}
-		if err := e.ctl.Select(g, target); err != nil {
+		if ctl == nil {
+			ctl = e.controller()
+			if ctl == nil {
+				return errors.New("控制器未连接")
+			}
+		}
+		if err := ctl.Select(g, target); err != nil {
 			return err
 		}
 		e.logf("%s → %s（%.1f Mbps）", g, target, e.Score(target))
@@ -714,23 +873,17 @@ func (e *Engine) Steer(v *groupsView) error {
 	}
 	e.saveState()
 	e.writeStatus(v, rank)
+	e.lastSteer = e.now()
 	return nil
 }
 
-// dlEstimator：下载池排序用的分数（0～1）。IDM 真实下载里量过 2 次以上的，用量到的
-// 「每条连接 ÷ 同一下载最快节点的每条连接」；没量过的按测速成绩估：测速第 1 名算 0.5，其余按比例，
-// 这样没试过的快节点也有机会进来试（量过、确实快的排在它们前面，量过、确实慢的排在后面）。
+// dlEstimator：下载池「弱候选」判断用的探测速率分数（0～0.5），不读取 IDM 相对值。
 func (e *Engine) dlEstimator(nodes []string) func(string) float64 {
 	top := 0.0
 	for _, n := range nodes {
 		top = math.Max(top, e.Score(n))
 	}
 	return func(n string) float64 {
-		if e.dlRel != nil {
-			if v, cnt := e.dlRel(n); cnt >= 2 {
-				return v
-			}
-		}
 		if top <= 0 {
 			return 0
 		}
@@ -740,13 +893,22 @@ func (e *Engine) dlEstimator(nodes []string) func(string) float64 {
 
 // Reset：退出/卸载时把分组交还给 Smart。
 func (e *Engine) Reset() {
-	v, err := e.view()
+	// 重置只需要已有分组及其成员，不需要订阅源节点清单；失败时仍不能保证重置成功。
+	ctl := e.controller()
+	if ctl == nil {
+		return
+	}
+	px, err := ctl.BaseProxies()
+	if err != nil {
+		return
+	}
+	v, err := groupsViewFrom(px)
 	if err != nil {
 		return
 	}
 	for _, g := range TopGroups {
 		if v.topNow[g] != v.fallback && v.topAll[g][v.fallback] {
-			_ = e.ctl.Select(g, v.fallback)
+			_ = ctl.Select(g, v.fallback)
 		}
 	}
 	e.resetBrowse(v)
@@ -855,7 +1017,11 @@ func fmtTime(t time.Time) string {
 
 // trafficRate：用户当前的下载速度（字节/秒），量 3 秒。
 func (e *Engine) trafficRate(ctx context.Context) (float64, int64, error) {
-	a, err := e.ctl.DownloadTotal()
+	ctl := e.controller()
+	if ctl == nil {
+		return 0, 0, errors.New("控制器未连接")
+	}
+	a, err := ctl.DownloadTotal()
 	if err != nil {
 		return 0, 0, err
 	}
@@ -864,7 +1030,7 @@ func (e *Engine) trafficRate(ctx context.Context) (float64, int64, error) {
 		return 0, a, ctx.Err()
 	case <-time.After(3 * time.Second):
 	}
-	b, err := e.ctl.DownloadTotal()
+	b, err := ctl.DownloadTotal()
 	if err != nil {
 		return 0, a, err
 	}
@@ -901,6 +1067,47 @@ func (e *Engine) Decide(down int64, started time.Time) (run bool, full bool) {
 	return false, false
 }
 
+// resetQuietObservation：控制器不可用时，未知时段不能累计为“连续安静”。
+func (e *Engine) resetQuietObservation() {
+	e.prevAt = time.Time{}
+	e.quietSince = time.Time{}
+}
+
+// observeQuietTrafficTotal 只用相邻、单调且间隔有限的总下载计数窗口建立安静期。
+func (e *Engine) observeQuietTrafficTotal(down int64, at time.Time) float64 {
+	var rate float64
+	if !e.prevAt.IsZero() {
+		dt := at.Sub(e.prevAt)
+		maxGap := 2 * e.cfg.Tick
+		if maxGap <= 0 {
+			maxGap = 2 * time.Minute
+		}
+		if dt <= 0 || dt > maxGap || down < e.prevTotal {
+			e.quietSince = time.Time{}
+		} else {
+			rate = float64(down-e.prevTotal) / dt.Seconds()
+		}
+	}
+	e.prevTotal, e.prevAt = down, at
+	if e.quietSince.IsZero() || rate > e.cfg.QuietRate {
+		e.quietSince = at
+	}
+	return rate
+}
+
+// acceptQuietTrafficRate：三秒瞬时采样检测到活动时重启安静计时；采样失败则清掉基线。
+func (e *Engine) acceptQuietTrafficRate(rate float64, err error, at time.Time) bool {
+	if err != nil {
+		e.resetQuietObservation()
+		return false
+	}
+	if rate > e.cfg.IdleRate {
+		e.quietSince = at
+		return false
+	}
+	return true
+}
+
 func (e *Engine) Run(ctx context.Context) {
 	started := e.now()
 	backoff := time.Duration(0)
@@ -915,10 +1122,16 @@ func (e *Engine) Run(ctx context.Context) {
 		if e.statusExtra != nil && e.now().Sub(e.statusAt) > 10*time.Minute {
 			e.flushStatus()
 		}
-		if _, err := e.ctl.Version(); err != nil {
+		ctl := e.controller()
+		if ctl == nil {
+			e.resetQuietObservation()
+			continue
+		}
+		if _, err := ctl.Version(); err != nil {
+			e.resetQuietObservation()
 			e.logf("连不上内核：%v（%s 后重试）", err, e.cfg.Tick)
 			if c, err2 := Discover(); err2 == nil {
-				e.ctl = c
+				e.setController(c)
 				e.logf("重新连上内核：%s", c.Desc)
 			}
 			continue
@@ -934,7 +1147,7 @@ func (e *Engine) Run(ctx context.Context) {
 					break
 				}
 			}
-			if e.tiersDrifted(v) || e.tiersHaveBanned(v) || e.topHasDLBanned() || e.topHasSlow() || e.now().Sub(e.lastSteer) > 10*time.Minute {
+			if e.tiersDrifted(v) || e.tiersHaveBanned(v) || e.topHasDLBanned() || e.now().Sub(e.lastSteer) > 10*time.Minute {
 				_ = e.Steer(v) // 每 10 分钟也重新挑一次（还没有下载成绩时按内核延迟挑，延迟会变）
 			}
 			for i, g := range e.browseSlots(v) {
@@ -944,6 +1157,7 @@ func (e *Engine) Run(ctx context.Context) {
 				}
 			}
 		} else if errors.Is(err, ErrNoGroups) {
+			e.resetQuietObservation()
 			e.logf("%v", err)
 			backoff = 5 * time.Minute
 			continue
@@ -963,21 +1177,13 @@ func (e *Engine) Run(ctx context.Context) {
 				}
 			}
 		}
-		down, err := e.ctl.DownloadTotal()
+		down, err := ctl.DownloadTotal()
 		if err != nil {
+			e.resetQuietObservation()
 			continue
 		}
-		// 上一分钟用户的平均下载速度（内核重启、计数变小时当作 0）
-		minuteRate := 0.0
-		if !e.prevAt.IsZero() && down >= e.prevTotal {
-			if sec := e.now().Sub(e.prevAt).Seconds(); sec > 0 {
-				minuteRate = float64(down-e.prevTotal) / sec
-			}
-		}
-		e.prevTotal, e.prevAt = down, e.now()
-		if e.quietSince.IsZero() || minuteRate > e.cfg.QuietRate {
-			e.quietSince = e.now() // 刚才还在用网（看视频、下载、刷网页）
-		}
+		// 只把间隔不长、计数单调的窗口当作连续安静观察；漏采/回退后重新计时。
+		e.observeQuietTrafficTotal(down, e.now())
 		run, full := e.Decide(down, started)
 		if !run {
 			continue
@@ -986,7 +1192,7 @@ func (e *Engine) Run(ctx context.Context) {
 			continue // 要连续安静几分钟才测；读网页时停几秒不算。还没测出成绩时不等（每个节点测之前、测的途中都会看你在不在用网）
 		}
 		rate, _, err := e.trafficRate(ctx)
-		if err != nil || rate > e.cfg.IdleRate {
+		if !e.acceptQuietTrafficRate(rate, err, e.now()) {
 			continue
 		}
 		if err := e.Round(ctx, full); err != nil && !errors.Is(err, ErrYield) {
@@ -995,7 +1201,7 @@ func (e *Engine) Run(ctx context.Context) {
 		} else if err == nil {
 			e.lastErr = ""
 		}
-		if d, err := e.ctl.DownloadTotal(); err == nil {
+		if d, err := ctl.DownloadTotal(); err == nil {
 			e.st.DownMark = d // 测速自己用掉的流量不算「用户在用网」
 			e.prevTotal, e.prevAt = d, e.now()
 		}
@@ -1004,7 +1210,7 @@ func (e *Engine) Run(ctx context.Context) {
 	}
 }
 
-// hungry：有下载成绩的节点太少（比如装好以后一直没等到连续 5 分钟不用网）。
+// hungry：当前有正分的节点少于配置的 HungryMin；这是调度信号，不代表所有其余节点都不可用。
 func (e *Engine) hungry() bool {
 	n := 0
 	for name := range e.st.Nodes {
@@ -1015,8 +1221,8 @@ func (e *Engine) hungry() bool {
 	return n < e.cfg.HungryMin
 }
 
-// needMeasure：不用等「连续 5 分钟不用网」也该测的时候：还没测出成绩，或者最近 12 小时一次都没测成
-// （有人一直在用网，从不空闲；只要此刻没在下载就测一个节点，你一用网就停）。
+// needMeasure：节点正分不足，或距上次测速尝试已超过完整轮周期时，跳过 5 分钟安静等待。
+// 这仍须通过后面的低流量检查；测量期间的活动保护也是抽样，不能保证完全不占网。
 func (e *Engine) needMeasure() bool {
 	return e.hungry() || e.now().Sub(e.st.LastRound) > e.cfg.FullEvery
 }

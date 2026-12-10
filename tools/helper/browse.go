@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -33,31 +34,43 @@ var BrowseSlots = []string{"RM-浏览1", "RM-浏览2", "RM-浏览3", "RM-浏览4
 // latProbe：经过测速入口（此时 RM-测速 已切到要测的节点），用全新连接访问 2 次很小的网址，
 // 量「开一个新连接、拿到第一个回应要多久」——这正是打开网页时的等待。不经过内核的 delay 接口，
 // 所以不会改动节点的「可用」状态，也能测订阅源里的节点。
-func (e *Engine) latProbe(ctx context.Context, name string) {
+// 返回 true 表示安全监控要求让路；被取消或不可信的结果不改变节点记录。
+func (e *Engine) latProbe(ctx context.Context, name string) bool {
 	if e.cfg.LatencyURL == "" {
-		return
+		return false
 	}
-	pu, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", e.cfg.ProbePort))
-	tr := &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true}
-	defer tr.CloseIdleConnections()
-	cl := &http.Client{Transport: tr, Timeout: 3 * time.Second}
-	sum, okN := 0.0, 0
-	for k := 0; k < 2; k++ {
-		req, err := http.NewRequestWithContext(ctx, "GET", e.cfg.LatencyURL, nil)
-		if err != nil {
-			return
+	var sum float64
+	var okN int
+	var attempted bool
+	yielded := e.guardedOperation(ctx, func(probeCtx context.Context) {
+		pu, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", e.cfg.ProbePort))
+		tr := &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		cl := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+		for k := 0; k < 2; k++ {
+			req, err := http.NewRequestWithContext(probeCtx, "GET", e.cfg.LatencyURL, nil)
+			if err != nil {
+				return
+			}
+			attempted = true
+			t0 := time.Now()
+			resp, err := cl.Do(req)
+			if err != nil {
+				continue
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			if resp.StatusCode < 500 {
+				sum += float64(time.Since(t0).Milliseconds())
+				okN++
+			}
 		}
-		t0 := time.Now()
-		resp, err := cl.Do(req)
-		if err != nil {
-			continue
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
-		if resp.StatusCode < 500 {
-			sum += float64(time.Since(t0).Milliseconds())
-			okN++
-		}
+	})
+	if yielded || ctx.Err() != nil {
+		return true
+	}
+	if !attempted {
+		return false
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -68,7 +81,7 @@ func (e *Engine) latProbe(ctx context.Context, name string) {
 	}
 	if okN == 0 {
 		ns.LatFails++
-		return
+		return false
 	}
 	ns.LatFails = 0
 	ms := sum / float64(okN)
@@ -77,6 +90,7 @@ func (e *Engine) latProbe(ctx context.Context, name string) {
 	} else {
 		ns.LatMs = 0.5*ns.LatMs + 0.5*ms
 	}
+	return false
 }
 
 func (e *Engine) browseFloor(nodes []string) float64 {
@@ -205,6 +219,7 @@ func (e *Engine) steerBrowse(v *groupsView) error {
 	if len(slots) == 0 {
 		return nil
 	}
+	var ctl *Ctl
 	want := e.chooseBrowse(v)
 	filled := 0
 	for i, g := range slots {
@@ -217,7 +232,13 @@ func (e *Engine) steerBrowse(v *groupsView) error {
 		if !v.topAll[g][target] || v.topNow[g] == target {
 			continue
 		}
-		if err := e.ctl.Select(g, target); err != nil {
+		if ctl == nil {
+			ctl = e.controller()
+			if ctl == nil {
+				return errors.New("控制器未连接")
+			}
+		}
+		if err := ctl.Select(g, target); err != nil {
 			return err
 		}
 		v.topNow[g] = target
@@ -233,14 +254,18 @@ func (e *Engine) steerBrowse(v *groupsView) error {
 }
 
 func (e *Engine) resetBrowse(v *groupsView) {
+	ctl := e.controller()
+	if ctl == nil {
+		return
+	}
 	for _, g := range e.browseSlots(v) {
 		if v.topNow[g] != v.fallback && v.topAll[g][v.fallback] {
-			_ = e.ctl.Select(g, v.fallback)
+			_ = ctl.Select(g, v.fallback)
 		}
 	}
 	for g, info := range v.selectors {
 		if info.now == GroupBrowse && info.has[v.fallback] {
-			_ = e.ctl.Select(g, v.fallback)
+			_ = ctl.Select(g, v.fallback)
 		}
 	}
 	e.st.BrowseOn = false

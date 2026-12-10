@@ -2,12 +2,13 @@
 
 RouteMind 是配合 Windows 上的 Clash Party / Mihomo 使用的本地测速和选路工具。目标是让网页、视频和下载尽可能稳定、顺畅，不要求用户自己挑节点。
 
-**当前代码：测速助手 v22 + 覆写 v22。** 这是已经实现的方案，不再只是最初的项目提案；实际效果仍需在用户自己的网络上验证。仓库中的版本不代表用户电脑已安装或启用。
+**已发布程序：测速助手 v22 + 覆写 v22；当前工作区源码和内置覆写为未发布的 v24 开发版。** v24 是通过离线回归后的版本迭代，并已生成 Windows amd64 测试候选包 `tools/helper/test-build/routemind-helper-v24-test.zip`；它不是正式发布，真实 Mihomo、Windows / Clash Party 和 IDM 效果仍未验证。仓库中的版本不代表用户电脑已安装或启用。
 
 ## 从哪里开始
 
 - **用户安装、查看状态、更新和卸载**：[使用说明](docs/USER_GUIDE.md)
 - **整个仓库的现状、模块、风险和待验证问题**：[仓库梳理](docs/REPOSITORY_REVIEW.md)
+- **核心规则和选路逻辑审查及改进设计**：[核心选路审查](docs/CORE_ROUTING_REVIEW.md)
 - **项目当前检查点**：[PROJECT_STATE.md](PROJECT_STATE.md)
 - **关键环境观察与历史教训**：[ENV_FINDINGS.md](docs/ENV_FINDINGS.md)
 - **开发与工具说明**：[tools/README.md](tools/README.md)

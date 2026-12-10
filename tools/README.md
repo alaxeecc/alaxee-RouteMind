@@ -4,13 +4,14 @@
 
 ## 测速助手 `helper/`
 
-Windows 程序在 `helper/release/`；源代码、单元测试及联调工具都在 `helper/`。当前 v22 的程序和覆写配合使用。程序会访问内核控制接口、测节点、更新专用分组及规则，产生额外网络请求和流量；不是只读程序。
+Windows 程序在 `helper/release/`；源代码、单元测试及联调工具都在 `helper/`。已发布程序与覆写为 v22；工作区源码与覆写是未发布的 v23，尚未构建发布包。程序会访问内核控制接口、测节点、更新专用分组及规则，产生额外网络请求和流量；不是只读程序。
 
 开发者在 `tools/helper` 下执行：
 
 ```sh
 go test ./...
 go vet ./...
+node e2e/rules.test.js  # 离线覆写规则回归（需要 Node.js）
 GOOS=windows GOARCH=amd64 go vet ./...
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags '-H windowsgui -s -w' -o release/routemind-helper.exe .
 ```

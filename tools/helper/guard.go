@@ -13,7 +13,9 @@ package main
 // 同一个网站 3 分钟内卡住 2 次（且没有正常过）或卡住 3 次 → 马上把它交还给 Smart（移出列表），
 //   并关掉它卡住的连接，让浏览器立刻重试（重试的连接就走 Smart 了）；之后 1 天内不再归档，再犯就 2 天、4 天……最多 14 天。
 // 同一个节点 10 分钟内让 2 个不同网站卡住、或卡住 4 次 → 6 小时内不放进这两档（测速助手换下一个节点）。
-// 如果同一时间走 Smart 的连接也大量卡住，说明是整个网络的问题（不是节点挑错了），这时不记。
+// 同一时间若多条走 Smart 的连接也卡住，本轮分档连接的失败可能有共同影响因素；保守地不单独归因给分档节点。
+// 这只是减少误归因的过滤条件，不足以确认是网络、网站、服务器或某个节点的问题。
+// 助手启动或连接快照恢复后，已有连接的累计字节与旧上传不算当前证据；观察到新的上传增量后才开始计时，未知连接不据此关闭。
 
 import (
 	"encoding/json"
@@ -48,9 +50,15 @@ const (
 type connTrack struct {
 	key, node string
 	tier      bool
+	start     time.Time // raw connection start, used to detect id reuse
 	first     time.Time
 	up, down  int64
-	judged    bool
+	// freshOnly marks tracks first seen at startup or after a snapshot gap. Their
+	// lifetime counters are only a baseline, not evidence of current progress.
+	freshOnly  bool
+	uploadSeen bool
+	freshDown  int64
+	judged     bool
 }
 
 type gEvent struct {
@@ -59,6 +67,11 @@ type gEvent struct {
 	key  string
 	node string
 	id   string
+}
+
+func guardEventInWindow(now, at time.Time, window time.Duration) bool {
+	age := now.Sub(at)
+	return !at.IsZero() && age >= 0 && age <= window
 }
 
 type avoidRec struct {
@@ -98,6 +111,23 @@ func (h *Heavy) avoided(key string, now time.Time) bool {
 	return a != nil && now.Before(a.Until)
 }
 
+// observationGap：连接快照中断，不把观测盲区推断为连接关闭或本窗口下载量。
+// 不撤销已经执行或保存的保护决定，也不触碰正在使用的连接。
+func (h *Heavy) observationGap() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.tracks = map[string]*connTrack{}
+	h.gevents = map[string][]gEvent{}
+	h.nfails = map[string][]gEvent{}
+	h.guardRebaseline = true
+	h.guardBaselineAt = time.Time{}
+	h.prev = map[string]int64{}
+	h.samples = map[string][]heavySample{}
+	h.heavyRebaseline = true
+	h.shadow.prev = nil
+	h.shadow.at = time.Time{}
+}
+
 // guardObserve：在 h.mu 里调用。返回列表有没有变、要拉黑的节点、要关掉的连接。
 func (h *Heavy) guardObserve(conns []ConnInfo, now time.Time) (changed bool, bans []string, kill []string) {
 	g := h.gcfg
@@ -107,37 +137,72 @@ func (h *Heavy) guardObserve(conns []ConnInfo, now time.Time) (changed bool, ban
 	for _, c := range conns {
 		seen[c.ID] = true
 		if skipConn(c) || strings.EqualFold(c.Metadata.Network, "udp") {
-			continue // UDP（QUIC）失败时浏览器会马上改用 TCP，用户感觉不到，不算
+			delete(h.tracks, c.ID) // 路线不可归类或已转为 UDP 时，不保留旧保护证据
+			continue               // UDP（QUIC）失败时浏览器会马上改用 TCP，用户感觉不到，不算
 		}
-		tier := tierChain(c.Chains)
+		host := c.Metadata.Host
+		if host == "" {
+			host = c.Metadata.SniffHost
+		}
+		key, node, tier, start := heavyKey(host), c.Chains[0], tierChain(c.Chains), c.Start()
 		t := h.tracks[c.ID]
+		identityChanged := false
+		if t != nil && (t.key != key || t.node != node || t.tier != tier || !t.start.Equal(start) || c.Upload < t.up || c.Download < t.down) {
+			// 控制器可能复用连接 ID、改路线或重置计数；旧上传/年龄不能归到新连接。
+			delete(h.tracks, c.ID)
+			t = nil
+			identityChanged = true
+		}
 		if t == nil {
-			host := c.Metadata.Host
-			if host == "" {
-				host = c.Metadata.SniffHost
+			first := start
+			freshOnly := identityChanged || h.guardRebaseline || first.IsZero() || first.After(now)
+			// 如果首份完整快照为空，之后才出现的连接仍可能早已存在；只有
+			// start 严格晚于基线快照，才把它当作助手启动后创建的连接。
+			if !freshOnly && !h.guardBaselineAt.IsZero() && !first.After(h.guardBaselineAt) {
+				freshOnly = true
 			}
-			first := c.Start()
-			if first.IsZero() || first.After(now) {
+			if freshOnly {
 				first = now
 			}
-			node := ""
-			if len(c.Chains) > 0 {
-				node = c.Chains[0]
-			}
-			t = &connTrack{key: heavyKey(host), node: node, tier: tier, first: first}
+			t = &connTrack{key: key, node: node, tier: tier, start: start, first: first,
+				up: c.Upload, down: c.Download, freshOnly: freshOnly}
 			h.tracks[c.ID] = t
+		}
+		// 启动/恢复后的第一份快照只提供累计计数基线。只有之后观察到的新流量
+		// 才能证明正在传输；历史流量或连接年龄不能被当作当前成功/卡顿证据。
+		if t.freshOnly {
+			if c.Download > t.down {
+				delta := c.Download - t.down
+				if delta >= okBytes-t.freshDown {
+					t.freshDown = okBytes
+				} else {
+					t.freshDown += delta
+				}
+			}
+			if c.Upload > t.up {
+				t.uploadSeen = true
+				if t.freshDown < replyBytes {
+					t.first = now // 观察到新的上传增量后才开始计等待时间
+				}
+			}
 		}
 		t.up, t.down = c.Upload, c.Download
 		if t.judged {
 			continue
 		}
+		down := t.down
+		uploadSeen := t.up > 0
+		if t.freshOnly {
+			down = t.freshDown
+			uploadSeen = t.uploadSeen
+		}
 		switch {
-		case t.down >= okBytes:
+		case down >= okBytes:
 			t.judged = true
 			if t.tier {
 				fresh = append(fresh, gEvent{at: now, ok: true, key: t.key, node: t.node, id: c.ID})
 			}
-		case t.up > 0 && t.down < replyBytes && now.Sub(t.first) >= g.StallAfter:
+		case uploadSeen && down < replyBytes && now.Sub(t.first) >= g.StallAfter:
 			t.judged = true
 			if t.tier {
 				fresh = append(fresh, gEvent{at: now, key: t.key, node: t.node, id: c.ID})
@@ -146,6 +211,10 @@ func (h *Heavy) guardObserve(conns []ConnInfo, now time.Time) (changed bool, ban
 			}
 		}
 	}
+	if h.guardRebaseline || h.guardBaselineAt.IsZero() {
+		h.guardBaselineAt = now
+	}
+	h.guardRebaseline = false // 第一次完整快照已建立基线
 	// 已经断开的连接：发了请求却没收到任何回应就断了 = 卡住（其实是被对面掐断）
 	for id, t := range h.tracks {
 		if seen[id] {
@@ -155,13 +224,25 @@ func (h *Heavy) guardObserve(conns []ConnInfo, now time.Time) (changed bool, ban
 		if t.judged || !t.tier {
 			continue
 		}
+		if t.freshOnly {
+			// 若基线连接在观察到新的请求之前消失，无法判断它是失败还是已正常空闲/完成。
+			if !t.uploadSeen {
+				continue
+			}
+			if t.freshDown < replyBytes {
+				fresh = append(fresh, gEvent{at: now, key: t.key, node: t.node})
+			} else {
+				fresh = append(fresh, gEvent{at: now, ok: true, key: t.key, node: t.node})
+			}
+			continue
+		}
 		if t.up > 0 && t.down < replyBytes {
 			fresh = append(fresh, gEvent{at: now, key: t.key, node: t.node})
 		} else if t.down >= replyBytes {
 			fresh = append(fresh, gEvent{at: now, ok: true, key: t.key, node: t.node})
 		}
 	}
-	if nonTierStalled >= 3 { // 走 Smart 的也在卡：整个网络的问题，不怪这两档的节点
+	if nonTierStalled >= 3 { // 同期也有多条非分档连接卡住：不单独归因本批分档失败
 		kept := fresh[:0]
 		for _, ev := range fresh {
 			if ev.ok {
@@ -183,7 +264,7 @@ func (h *Heavy) guardObserve(conns []ConnInfo, now time.Time) (changed bool, ban
 		kept := evs[:0]
 		fails, oks := 0, 0
 		for _, ev := range evs {
-			if now.Sub(ev.at) <= g.SiteWindow {
+			if guardEventInWindow(now, ev.at, g.SiteWindow) {
 				kept = append(kept, ev)
 				if ev.ok {
 					oks++
@@ -238,7 +319,7 @@ func (h *Heavy) guardObserve(conns []ConnInfo, now time.Time) (changed bool, ban
 		kept := evs[:0]
 		sites := map[string]bool{}
 		for _, ev := range evs {
-			if now.Sub(ev.at) <= g.NodeWindow {
+			if guardEventInWindow(now, ev.at, g.NodeWindow) {
 				kept = append(kept, ev)
 				sites[ev.key] = true
 			}

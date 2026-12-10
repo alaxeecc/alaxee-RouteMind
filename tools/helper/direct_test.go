@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -115,6 +116,31 @@ func TestDirectLegOnlyAfterVerification(t *testing.T) {
 	}
 }
 
+func TestDirectVerificationRequiresStableRedirect(t *testing.T) {
+	now := time.Date(2026, 11, 22, 20, 0, 0, 0, time.UTC)
+	d := newTestDirect(&now, &fakeProbe{})
+	directCalls := 0
+	d.Probe = func(_ context.Context, port int, _ string) probeRes {
+		if port == d.cfg.Port {
+			directCalls++
+			loc := "https://unstable.example/region-a/"
+			if directCalls == 2 {
+				loc = "https://unstable.example/region-b/"
+			}
+			return probeRes{status: 302, loc: loc, dur: 200 * time.Millisecond}
+		}
+		return probeRes{status: 302, loc: "https://unstable.example/region-a/", dur: 300 * time.Millisecond}
+	}
+	d.Leg("unstable.example", "unstable.example")
+	drain(d)
+	if s := d.Sites["unstable.example"]; s == nil || s.State == dsOK {
+		t.Fatal("inconsistent direct redirects must not pass verification")
+	}
+	if d.Leg("unstable.example", "unstable.example") {
+		t.Fatal("unstable direct target must not be raced")
+	}
+}
+
 func TestDirectRaceFailuresPause(t *testing.T) {
 	now := time.Date(2026, 11, 22, 20, 0, 0, 0, time.UTC)
 	fp := &fakeProbe{direct: map[string]probeRes{"x.example": ok200(200)}, proxy: map[string]probeRes{"x.example": ok200(800)}}
@@ -172,7 +198,8 @@ func TestDirectWholeSiteOnlyWhenProxyBroken(t *testing.T) {
 	if !d.TakeChanged() {
 		t.Fatal("change not flagged")
 	}
-	// 整个网站直连时卡住 2 次 → 撤回并暂停
+	// 整个网站直连时卡住 2 次 → 撤回并暂停；模拟助手已稳定观察一段时间。
+	d.rebaseline = false
 	conn := func(id string) ConnInfo {
 		c := ConnInfo{ID: id, Upload: 600, RulePayload: RuleSetDirect, StartRaw: now.Format(time.RFC3339Nano)}
 		c.Metadata.Host = "cf.example"
@@ -204,11 +231,189 @@ func TestDirectWholeSiteOnlyWhenProxyBroken(t *testing.T) {
 	}
 }
 
+func TestDirectPromotePersistsWholeSiteTransitions(t *testing.T) {
+	now := time.Date(2026, 11, 22, 20, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	cfg := DefaultDirectConfig()
+	d := NewDirect(cfg, dir, func(string, ...any) {})
+	d.now = func() time.Time { return now }
+	d.Sites["proxy-broken.example"] = &dsite{Host: "proxy-broken.example", State: dsOK, Until: now.Add(time.Hour), ProxyBad: true}
+	d.promote()
+	until := d.Sites["proxy-broken.example"].Whole
+	if until.IsZero() {
+		t.Fatal("site should be promoted to whole-site direct")
+	}
+
+	reopened := NewDirect(cfg, dir, func(string, ...any) {})
+	reopened.now = func() time.Time { return now }
+	reopenedSite := reopened.Sites["proxy-broken.example"]
+	if reopenedSite == nil || !reopenedSite.Whole.Equal(until) {
+		var got time.Time
+		if reopenedSite != nil {
+			got = reopenedSite.Whole
+		}
+		t.Fatalf("promotion was not persisted: got %v want %v", got, until)
+	}
+
+	now = until.Add(time.Second)
+	reopened.promote()
+	reopenedAgain := NewDirect(cfg, dir, func(string, ...any) {})
+	if site := reopenedAgain.Sites["proxy-broken.example"]; site == nil || !site.Whole.IsZero() {
+		var got time.Time
+		if site != nil {
+			got = site.Whole
+		}
+		t.Fatalf("expired whole-site direct rule was not persisted as removed: %v", got)
+	}
+}
+
+func TestDirectFutureStallTimestampDoesNotRevokeWholeSite(t *testing.T) {
+	now := time.Date(2026, 11, 22, 20, 0, 0, 0, time.UTC)
+	d := NewDirect(DefaultDirectConfig(), "", t.Logf)
+	d.now = func() time.Time { return now }
+	d.Sites["example.test"] = &dsite{Host: "example.test", State: dsOK, Whole: now.Add(time.Hour)}
+	d.stalls["example.test"] = []time.Time{now.Add(time.Hour)}
+
+	d.mu.Lock()
+	d.stallLocked("example.test", now)
+	d.mu.Unlock()
+	if d.Sites["example.test"].Whole.IsZero() || len(d.stalls["example.test"]) != 1 || !d.stalls["example.test"][0].Equal(now) {
+		t.Fatalf("future stall timestamp triggered revocation: site=%+v stalls=%v", d.Sites["example.test"], d.stalls)
+	}
+}
+
 func TestNormLoc(t *testing.T) {
 	if normLoc("a.com", "https://www.a.com/x/") != normLoc("a.com", "http://a.com/x") {
 		t.Fatal("www/scheme/trailing slash should not matter")
 	}
 	if normLoc("a.com", "/cn/") == normLoc("a.com", "/us/") {
 		t.Fatal("different paths must differ")
+	}
+}
+
+func TestDirectObservationGapRebaseline(t *testing.T) {
+	for _, remain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("connections-remain-%v", remain), func(t *testing.T) {
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			d := NewDirect(DefaultDirectConfig(), "", t.Logf)
+			d.now = func() time.Time { return now }
+			d.Sites["example.test"] = &dsite{Host: "example.test", State: dsOK, Until: now.Add(time.Hour), Whole: now.Add(time.Hour)}
+			mk := func(id string) ConnInfo {
+				c := ConnInfo{ID: id, Upload: 600, StartRaw: now.Format(time.RFC3339Nano), RulePayload: RuleSetDirect}
+				c.Metadata.Host = "example.test"
+				return c
+			}
+			a, b := mk("a"), mk("b")
+			d.Observe([]ConnInfo{a, b})
+			d.stalls["example.test"] = []time.Time{now}
+			d.observationGap()
+			now = now.Add(20 * time.Second)
+			var snapshot []ConnInfo
+			if remain {
+				snapshot = []ConnInfo{a, b}
+			}
+			d.Observe(snapshot)
+			if len(d.List()) != 1 || len(d.stalls) != 0 || d.TakeChanged() {
+				t.Fatalf("gap must not revoke direct: list=%v", d.List())
+			}
+			if remain {
+				now = now.Add(9 * time.Second)
+				d.Observe(snapshot)
+				if len(d.List()) != 1 || d.TakeChanged() {
+					t.Fatal("old idle connections after a gap should remain unknown")
+				}
+				a.Upload++
+				b.Upload++
+				snapshot = []ConnInfo{a, b}
+				d.Observe(snapshot)
+				now = now.Add(9 * time.Second)
+				d.Observe(snapshot)
+				if len(d.List()) != 0 || !d.TakeChanged() {
+					t.Fatal("unanswered upload activity observed after the gap should revoke direct")
+				}
+			}
+		})
+	}
+}
+
+func TestDirectStartupDoesNotImmediatelyJudgeOldConnections(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	d := NewDirect(DefaultDirectConfig(), "", t.Logf)
+	d.now = func() time.Time { return now }
+	d.Sites["example.test"] = &dsite{Host: "example.test", State: dsOK, Until: now.Add(time.Hour), Whole: now.Add(time.Hour)}
+	mk := func(id string) ConnInfo {
+		c := ConnInfo{ID: id, Upload: 600, Download: 4 << 20, StartRaw: now.Add(-time.Hour).Format(time.RFC3339Nano), RulePayload: RuleSetDirect}
+		c.Metadata.Host = "example.test"
+		return c
+	}
+	list := []ConnInfo{mk("a"), mk("b"), mk("idle")}
+	d.Observe(list)
+	if len(d.List()) != 1 || d.TakeChanged() || len(d.stalls) != 0 {
+		t.Fatal("startup must not infer success or failure from historical bytes")
+	}
+	now = now.Add(9 * time.Second)
+	list = list[:2] // 旧的、可能已完成/空闲的连接消失，不当成新失败
+	d.Observe(list)
+	if len(d.List()) != 1 || d.TakeChanged() || len(d.stalls) != 0 {
+		t.Fatal("an old idle/closed connection must remain unknown")
+	}
+	list[0].Upload++
+	list[1].Upload++
+	d.Observe(list) // 观察到新的上传增量后，才开始判断等待时间
+	now = now.Add(9 * time.Second)
+	d.Observe(list)
+	if len(d.List()) != 0 || !d.TakeChanged() {
+		t.Fatal("a post-start unanswered request should still trigger protection")
+	}
+}
+
+func TestDirectStartupAcceptsNewResponseBytes(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	d := NewDirect(DefaultDirectConfig(), "", t.Logf)
+	d.now = func() time.Time { return now }
+	d.Sites["example.test"] = &dsite{Host: "example.test", State: dsOK, Until: now.Add(time.Hour), Whole: now.Add(time.Hour)}
+	c := ConnInfo{ID: "a", Upload: 8 << 10, Download: 4 << 20, StartRaw: now.Add(-time.Hour).Format(time.RFC3339Nano), RulePayload: RuleSetDirect}
+	c.Metadata.Host = "example.test"
+	d.Observe([]ConnInfo{c}) // 仅建立基线
+	now = now.Add(2 * time.Second)
+	c.Upload++
+	c.Download += 2 << 10
+	d.Observe([]ConnInfo{c})
+	if len(d.List()) != 1 || d.TakeChanged() || len(d.stalls) != 0 {
+		t.Fatal("post-start response bytes should count as success")
+	}
+	now = now.Add(10 * time.Second)
+	d.Observe([]ConnInfo{c})
+	if len(d.List()) != 1 || d.TakeChanged() || len(d.stalls) != 0 {
+		t.Fatal("a post-start response must prevent stale-timeout judgment")
+	}
+}
+
+func TestDirectEmptyStartupSnapshotDoesNotTrustStaleConnectionStart(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	d := NewDirect(DefaultDirectConfig(), "", t.Logf)
+	d.now = func() time.Time { return now }
+	d.Sites["example.test"] = &dsite{Host: "example.test", State: dsOK, Until: now.Add(time.Hour), Whole: now.Add(time.Hour)}
+	d.Observe(nil) // 空的首份快照也要留下基线时刻
+	baseline := now
+	mk := func(id string) ConnInfo {
+		c := ConnInfo{ID: id, Upload: 600, RulePayload: RuleSetDirect, StartRaw: baseline.Add(-time.Hour).Format(time.RFC3339Nano)}
+		c.Metadata.Host = "example.test"
+		return c
+	}
+	a, b := mk("a"), mk("b")
+	d.Observe([]ConnInfo{a, b}) // 旧 start 不能证明它们是在空快照后创建的
+	now = now.Add(9 * time.Second)
+	d.Observe([]ConnInfo{a, b})
+	if len(d.List()) != 1 || d.TakeChanged() || len(d.stalls) != 0 {
+		t.Fatal("stale connections appearing after an empty startup snapshot must remain unknown")
+	}
+	a.Upload++
+	b.Upload++
+	d.Observe([]ConnInfo{a, b}) // 观察到新的上传增量后才开始等待
+	now = now.Add(9 * time.Second)
+	d.Observe([]ConnInfo{a, b})
+	if len(d.List()) != 0 || !d.TakeChanged() {
+		t.Fatal("post-baseline unanswered upload activity should still revoke direct")
 	}
 }

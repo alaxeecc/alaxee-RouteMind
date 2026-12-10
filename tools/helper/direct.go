@@ -13,13 +13,14 @@ package main
 //   1. 验证：网站第一次出现在网页竞速里时，助手在后台经过 Clash 自己的直连出口（listener rm-direct，127.0.0.1:47897）
 //      对它发 HTTPS HEAD 请求，**完整校验证书**（被墙网站 DNS 被污染、连到错的服务器时证书对不上 → 不通过），
 //      间隔 1 秒连试 2 次都在 3 秒内回应；再经过 Smart 发 1 次做对照：直连返回拒绝（4xx/5xx）而代理正常、或者
-//      直连被跳转到别的地址（例如地区版本），算「直连看到的内容不一样」，30 天内不直连。
+//      直连的 HEAD 状态码与代理明显不同，或跳转目标不同（例如地区版本），记为响应特征有差异；这不等于比较了页面正文，30 天内不直连。
 //   2. 竞速：验证通过的网站，每条加密网页连接同时走「直连」和「Smart」，谁先回应用谁（另一条关掉），
 //      替补节点照旧在没回应时顶上。直连不经过节点，不占 Cloudflare 额度。没验证的网站完全不碰直连。
 //   3. 撤回：直连这一路连续 3 次失败或没回应、或者直连先回应后浏览器 3 秒内就放弃了（像是证书不对）→ 这个网站
 //      暂停直连 6 小时（再犯 1 天、3 天……最多 30 天）。验证有效期 1 天，过期后台重新验证。
-//   4. 整个网站直连（规则集 rm-direct，覆盖非 443 端口、视频等不经过竞速的连接）：只给「直连验证通过、而代理打不开」
-//      的网站（对照请求代理失败或被拒绝；或网页竞速里 Smart 常常没回应）。有效 1 天；Clash 里直连卡住 2 次马上撤回。
+// 4. 整个网站直连（规则集 rm-direct，覆盖非 443 端口、视频等不经过竞速的连接）：只给「直连验证通过、而代理打不开」
+//    的网站（对照请求代理失败或被拒绝；或网页竞速里 Smart 常常没回应）。有效 1 天；Clash 里直连卡住 2 次马上撤回。
+// 启动/连接监测恢复后，已有连接的历史累计字节和上传不算当下证据；先观察到新上传才启动等待计时，旧的空闲连接保持未知。
 // 直连的网站会看到你的真实 IP（扩展也一样）。status.txt 只写数量，不写网站名；网站名单只存在本机 direct.json。
 
 import (
@@ -48,7 +49,7 @@ const (
 	dsUnknown = iota
 	dsOK
 	dsBad     // 直连不行
-	dsDiffers // 直连看到的内容和代理不一样
+	dsDiffers // HEAD 状态码或规范化跳转不同；不是正文比较
 )
 
 type DirectConfig struct {
@@ -92,7 +93,11 @@ type directTrack struct {
 	key      string
 	first    time.Time
 	up, down int64
-	judged   bool
+	// freshOnly means lifetime counters are a baseline, not proof of current traffic.
+	freshOnly  bool
+	uploadSeen bool
+	freshDown  int64
+	judged     bool
 }
 
 type probeRes struct {
@@ -114,20 +119,22 @@ type Direct struct {
 	Trouble func() []TroubleSite
 	gap     time.Duration // 两次直连验证之间等多久
 
-	mu      sync.Mutex
-	Sites   map[string]*dsite `json:"sites"`
-	queue   []string
-	wake    chan struct{}
-	tracks  map[string]*directTrack
-	stalls  map[string][]time.Time
-	changed bool
-	noRule  bool
+	mu         sync.Mutex
+	Sites      map[string]*dsite `json:"sites"`
+	queue      []string
+	wake       chan struct{}
+	tracks     map[string]*directTrack
+	rebaseline bool      // 启动或监测中断后首份快照只建立跟踪基线
+	baselineAt time.Time // 首份完整快照时刻；之后才创建的连接才可相信其 start 时间
+	stalls     map[string][]time.Time
+	changed    bool
+	noRule     bool
 	// 统计（最近一次启动以来）
 	verified, refused, differs int
 }
 
 func NewDirect(cfg DirectConfig, dir string, logf func(string, ...any)) *Direct {
-	d := &Direct{cfg: cfg, dir: dir, logf: logf, now: time.Now, gap: time.Second, Sites: map[string]*dsite{},
+	d := &Direct{cfg: cfg, dir: dir, logf: logf, now: time.Now, gap: time.Second, rebaseline: true, Sites: map[string]*dsite{},
 		wake: make(chan struct{}, 1), tracks: map[string]*directTrack{}, stalls: map[string][]time.Time{}}
 	d.Probe = d.probeVia
 	if dir != "" {
@@ -373,7 +380,7 @@ func (d *Direct) verify(ctx context.Context, site string) {
 			}
 		}
 		d2 = d.Probe(ctx, d.cfg.Port, host)
-		okDirect = d2.err == nil && ms(d2.dur) <= d.cfg.MaxMS && d2.status == d1.status
+		okDirect = d2.err == nil && ms(d2.dur) <= d.cfg.MaxMS && d2.status == d1.status && normLoc(host, d2.loc) == normLoc(host, d1.loc)
 	}
 	if ctx.Err() != nil {
 		return
@@ -432,12 +439,14 @@ func (d *Direct) promote() {
 	now := d.now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	persist := false
 	for k, s := range d.Sites {
 		if !s.Whole.IsZero() && (!now.Before(s.Whole) || s.State != dsOK) {
 			// 到期：忘掉旧的对比数据，重新验证（这段时间它不经过网页竞速，没有新数据）
 			s.Whole = time.Time{}
 			s.SmartN, s.SmartBad, s.ProxyBad = 0, 0, false
 			d.changed = true
+			persist = true
 			if s.State == dsOK {
 				d.enqueueLocked(k, s)
 			}
@@ -446,8 +455,12 @@ func (d *Direct) promote() {
 		if s.Whole.IsZero() && s.State == dsOK && (s.ProxyBad || trouble[k] || (s.SmartN >= 6 && s.SmartBad >= 0.5)) {
 			s.Whole = now.Add(d.cfg.WholeFor)
 			d.changed = true
+			persist = true
 			d.logf("直连竞速：%s 直连验证通过、经代理常常打不开 → 整个网站改走直连（1 天后重新判断）", k)
 		}
+	}
+	if persist {
+		d.saveLocked()
 	}
 }
 
@@ -480,6 +493,16 @@ func (d *Direct) SetNoRule(v bool) {
 	d.mu.Unlock()
 }
 
+// observationGap：不把不可见的连接变化当成直连失败；已有直连规则不在这里更改。
+func (d *Direct) observationGap() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.tracks = map[string]*directTrack{}
+	d.stalls = map[string][]time.Time{}
+	d.rebaseline = true
+	d.baselineAt = time.Time{}
+}
+
 // Observe：Clash 里按 rm-direct 整个网站直连的连接；10 分钟内卡住 2 次 → 撤回整个网站直连，并暂停直连竞速。
 func (d *Direct) Observe(conns []ConnInfo) {
 	now := d.now()
@@ -498,26 +521,72 @@ func (d *Direct) Observe(conns []ConnInfo) {
 				host = c.Metadata.SniffHost
 			}
 			first := c.Start()
-			if first.IsZero() || first.After(now) {
+			freshOnly := d.rebaseline || first.IsZero() || first.After(now)
+			// 首份完整快照可能为空；之后才出现的旧连接不能仅凭过期 start
+			// 时间当作助手启动后开始的新请求。
+			if !freshOnly && !d.baselineAt.IsZero() && !first.After(d.baselineAt) {
+				freshOnly = true
+			}
+			if freshOnly {
 				first = now
 			}
-			t = &directTrack{key: d.keyForLocked(host), first: first}
+			t = &directTrack{key: d.keyForLocked(host), first: first, up: c.Upload, down: c.Download, freshOnly: freshOnly}
 			d.tracks[c.ID] = t
 		}
+		// 首份快照中的累计字节和连接年龄可能来自助手启动前；只有之后观察到的
+		// 新的上传/下载增量才能用于直连卡顿判断，避免把旧计数当成当前证据。
+		if t.freshOnly {
+			if c.Download > t.down {
+				delta := c.Download - t.down
+				if delta >= okBytes-t.freshDown {
+					t.freshDown = okBytes
+				} else {
+					t.freshDown += delta
+				}
+			}
+			if c.Upload > t.up {
+				t.uploadSeen = true
+				if t.freshDown < replyBytes {
+					t.first = now
+				}
+			}
+		}
 		t.up, t.down = c.Upload, c.Download
-		if !t.judged && t.down >= okBytes {
+		down := t.down
+		uploadSeen := t.up > 0
+		if t.freshOnly {
+			down = t.freshDown
+			uploadSeen = t.uploadSeen
+		}
+		if !t.judged && down >= okBytes {
 			t.judged = true
-		} else if !t.judged && t.up > 0 && t.down < replyBytes && now.Sub(t.first) >= d.cfg.StallAfter {
+		} else if !t.judged && uploadSeen && down < replyBytes && now.Sub(t.first) >= d.cfg.StallAfter {
 			t.judged = true
 			d.stallLocked(t.key, now)
 		}
 	}
+	if d.rebaseline || d.baselineAt.IsZero() {
+		d.baselineAt = now
+	}
+	d.rebaseline = false
 	for id, t := range d.tracks {
 		if seen[id] {
 			continue
 		}
 		delete(d.tracks, id)
-		if !t.judged && t.up > 0 && t.down < replyBytes {
+		if t.judged {
+			continue
+		}
+		if t.freshOnly {
+			if !t.uploadSeen {
+				continue // 观察到新的上传增量前连接消失，无法判断它原本是否正在使用
+			}
+			if t.freshDown < replyBytes {
+				d.stallLocked(t.key, now)
+			}
+			continue
+		}
+		if t.up > 0 && t.down < replyBytes {
 			d.stallLocked(t.key, now)
 		}
 	}
@@ -540,7 +609,7 @@ func (d *Direct) stallLocked(key string, now time.Time) {
 	if key == "" {
 		return
 	}
-	ts := pruneTimes(append(d.stalls[key], now), now.Add(-d.cfg.Window))
+	ts := pruneTimes(append(d.stalls[key], now), now.Add(-d.cfg.Window), now)
 	d.stalls[key] = ts
 	if len(ts) < 2 {
 		return
@@ -571,13 +640,13 @@ func (d *Direct) Report() string {
 		}
 	}
 	var b strings.Builder
-	b.WriteString("直连竞速（不被墙、直连验证能打开的网站，网页连接同时走直连和 Smart，谁先回应用谁）：\r\n")
+	b.WriteString("直连竞速（仅对满足验证条件的连接；不保证页面内容一致）：\r\n")
 	if d.noRule {
 		b.WriteString("  覆写还不是 v21，直连这一路暂时用不了（请换上覆写 v21）。\r\n")
 	}
-	fmt.Fprintf(&b, "  直连验证通过 %d 个网站；直连打不开（被墙或太慢）%d 个；直连看到的内容和代理不一样（地区限制等，不直连）%d 个；等待验证 %d 个。\r\n",
+	fmt.Fprintf(&b, "  状态为验证通过 %d 个主机；直连验证失败或暂停 %d 个；状态码或跳转疑似不同 %d 个；等待验证 %d 个。\r\n",
 		ok, bad, diff, len(d.queue))
-	fmt.Fprintf(&b, "  其中经代理打不开、整个网站改走直连的 %d 个。直连的网站会看到你的真实 IP。\r\n", whole)
+	fmt.Fprintf(&b, "  其中标记为整站直连的 %d 个（实际规则命中情况可能不同）。直连的网站会看到你的真实 IP。\r\n", whole)
 	return b.String()
 }
 

@@ -1,6 +1,10 @@
 package main
 
 import (
+	"encoding/json"
+	"math"
+	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -9,6 +13,127 @@ func testEngine(t *testing.T, now time.Time) *Engine {
 	cfg := DefaultConfig()
 	cfg.DataDir = t.TempDir()
 	return &Engine{cfg: cfg, st: &State{Nodes: map[string]*NodeStat{}}, logf: func(string, ...any) {}, now: func() time.Time { return now }}
+}
+
+func TestLoadStateDropsLegacyDownloadPoolIncumbent(t *testing.T) {
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	e := testEngine(t, now)
+	legacy := &State{
+		Nodes:  map[string]*NodeStat{"measured": {EWMA: 42, Samples: 1, LastTested: now}},
+		Top:    []string{"legacy-relative-choice"},
+		Browse: []string{"browser-choice"},
+		Tiers:  map[string][]string{"均衡优选": {"tier-choice"}},
+	}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.statePath(), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded := e.loadState()
+	if len(loaded.Top) != 0 || loaded.DownloadPolicy != downloadPoolPolicyVersion {
+		t.Fatalf("legacy incumbent not invalidated: top=%v policy=%d", loaded.Top, loaded.DownloadPolicy)
+	}
+	if loaded.Nodes["measured"] == nil || loaded.Nodes["measured"].EWMA != 42 || len(loaded.Browse) != 1 || loaded.Browse[0] != "browser-choice" || len(loaded.Tiers["均衡优选"]) != 1 || loaded.Tiers["均衡优选"][0] != "tier-choice" {
+		t.Fatalf("unrelated state should be preserved: %+v", loaded)
+	}
+
+	loaded.Top = []string{"probe-policy-choice"}
+	e.st = loaded
+	e.saveState()
+	reloaded := e.loadState()
+	if len(reloaded.Top) != 1 || reloaded.Top[0] != "probe-policy-choice" || reloaded.DownloadPolicy != downloadPoolPolicyVersion {
+		t.Fatalf("current policy state should retain its incumbent: top=%v policy=%d", reloaded.Top, reloaded.DownloadPolicy)
+	}
+}
+
+func TestControllerPointerCanBeReadDuringReconnect(t *testing.T) {
+	e := &Engine{}
+	first, second := &Ctl{}, &Ctl{}
+	e.setController(first)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 1000; i++ {
+			if i%2 == 0 {
+				e.setController(first)
+			} else {
+				e.setController(second)
+			}
+		}
+	}()
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 1000; j++ {
+				if got := e.controller(); got != first && got != second {
+					t.Errorf("unexpected controller pointer: %p", got)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestSmartFallbackDoesNotDependOnMemberOrder(t *testing.T) {
+	cases := []struct {
+		name    string
+		members []string
+		proxies map[string]ProxyInfo
+		want    string
+	}{
+		{
+			name:    "prefer named Smart group",
+			members: []string{"node", "OTHER-SMART", "SMART-NEXUS"},
+			proxies: map[string]ProxyInfo{
+				"node":        {Name: "node", Type: "VLESS"},
+				"OTHER-SMART": {Name: "OTHER-SMART", Type: "Smart"},
+				"SMART-NEXUS": {Name: "SMART-NEXUS", Type: "Smart"},
+			},
+			want: "SMART-NEXUS",
+		},
+		{
+			name:    "use custom Smart group when present",
+			members: []string{"node", "AUTO-SMART"},
+			proxies: map[string]ProxyInfo{
+				"node":       {Name: "node", Type: "VLESS"},
+				"AUTO-SMART": {Name: "AUTO-SMART", Type: "smart"},
+			},
+			want: "AUTO-SMART",
+		},
+		{
+			name:    "legacy fallback when no Smart group exists",
+			members: []string{"node", "selector"},
+			proxies: map[string]ProxyInfo{
+				"node":     {Name: "node", Type: "VLESS"},
+				"selector": {Name: "selector", Type: "Selector"},
+			},
+			want: "node",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			px := map[string]ProxyInfo{
+				GroupProbe: {Name: GroupProbe, All: []string{"node"}},
+				GroupTop1:  {Name: GroupTop1, Type: "Selector", All: tc.members},
+			}
+			for name, info := range tc.proxies {
+				px[name] = info
+			}
+			v, err := groupsViewFrom(px)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v.fallback != tc.want {
+				t.Fatalf("fallback=%q, want %q", v.fallback, tc.want)
+			}
+		})
+	}
 }
 
 func TestScoreDecayAndFails(t *testing.T) {
@@ -244,32 +369,88 @@ func TestChooseBrowse(t *testing.T) {
 	}
 }
 
-// 第 17 版：下载池按 IDM 真实下载量到的速度排，测速成绩只用来估没量过的节点。
-func TestSteerUsesDLRel(t *testing.T) {
+// 下载池选路基于助手主动测速；IDM 相对速率只作为监护报告，不参与排序或弱节点判断。
+func TestSteerUsesProbeScoresForDownloadPool(t *testing.T) {
 	now := time.Now()
 	e := testEngine(t, now)
-	v := &groupsView{nodes: []string{"a", "b", "c", "d"}, alive: map[string]bool{"a": true, "b": true, "c": true, "d": true}, fallback: "SMART", topAll: map[string]map[string]bool{}, topNow: map[string]string{}}
-	set := func(n string, m float64) { e.st.Nodes[n] = &NodeStat{EWMA: m, Samples: 1, LastTested: now} }
-	set("a", 80) // 测速第 1，真下载每条只有最快的 10%
-	set("b", 40) // 没量过
-	set("c", 20) // 测速一般，真下载最快
-	set("d", 4)  // 没量过、测速很慢
-	rel := map[string]float64{"a": 0.1, "c": 1}
-	e.dlRel = func(n string) (float64, int) {
-		if r, ok := rel[n]; ok {
-			return r, 3
-		}
-		return 0, 0
+	v := &groupsView{
+		nodes:    []string{"a", "b", "c", "d"},
+		alive:    map[string]bool{"a": true, "b": true, "c": true, "d": true},
+		fallback: "SMART", topAll: map[string]map[string]bool{}, topNow: map[string]string{},
 	}
+	set := func(n string, m float64) { e.st.Nodes[n] = &NodeStat{EWMA: m, Samples: 1, LastTested: now} }
+	set("a", 80)
+	set("b", 40)
+	set("c", 20) // 低于测速硬性弱档
+	set("d", 4)
 	if err := e.Steer(v); err != nil {
 		t.Fatal(err)
 	}
-	if e.st.Top[0] != "c" || e.st.Top[1] != "b" {
-		t.Fatalf("top=%v", e.st.Top)
+	if e.st.Top[0] != "a" || e.st.Top[1] != "b" {
+		t.Fatalf("download pool should follow probe scores: %v", e.st.Top)
 	}
-	for _, x := range e.st.Top {
-		if x == "a" || x == "d" {
-			t.Fatalf("measured-slow / unmeasured-slow nodes should not be in the pool: %v", e.st.Top)
+	for _, n := range e.st.Top {
+		if n == "c" || n == "d" {
+			t.Fatalf("probe-weak candidates should not enter the preferred pool while stronger candidates exist: %v", e.st.Top)
 		}
+	}
+}
+
+func TestFailedProbeDoesNotRefreshOldSpeedScore(t *testing.T) {
+	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	e := testEngine(t, now)
+	e.st.Nodes["old"] = &NodeStat{EWMA: 40, Samples: 3, LastTested: now.Add(-25 * time.Hour)} // legacy state
+	if got := e.Score("old"); got != 20 {
+		t.Fatalf("old score %v", got)
+	}
+	e.record("old", ProbeResult{Err: errTest})
+	if got := e.Score("old"); got != 20 {
+		t.Fatalf("failure must not refresh score: %v", got)
+	}
+	b, err := json.Marshal(e.st.Nodes["old"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved NodeStat
+	if err = json.Unmarshal(b, &saved); err != nil {
+		t.Fatal(err)
+	}
+	e.st.Nodes["old"] = &saved
+	if got := e.Score("old"); got != 20 {
+		t.Fatalf("persisted score %v", got)
+	}
+	e.record("old", ProbeResult{Mbps: 20})
+	if got := e.Score("old"); got != 30 {
+		t.Fatalf("success should update score: %v", got)
+	}
+}
+
+func TestSpeedScoreRejectsInvalidOrFutureData(t *testing.T) {
+	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	e := testEngine(t, now)
+	cases := []NodeStat{
+		{EWMA: 10, Samples: 1, LastTested: now.Add(time.Second)},
+		{EWMA: 10, Samples: 1},
+		{EWMA: math.NaN(), Samples: 1, LastTested: now},
+		{EWMA: math.Inf(1), Samples: 1, LastTested: now},
+		{EWMA: -1, Samples: 1, LastTested: now},
+		{EWMA: 10, Samples: -1, LastTested: now},
+	}
+	for _, c := range cases {
+		v := c
+		e.st.Nodes["n"] = &v
+		if got := e.Score("n"); got != 0 {
+			t.Fatalf("invalid score %v for %+v", got, c)
+		}
+	}
+	// 失败不能把没有有效时间的旧分数变成当前分数。
+	e.st.Nodes["n"] = &NodeStat{EWMA: 100, Samples: 2}
+	e.record("n", ProbeResult{Err: errTest})
+	if e.Score("n") != 0 {
+		t.Fatal("failure must not validate timestamp")
+	}
+	e.record("n", ProbeResult{Mbps: 20})
+	if e.Score("n") != 20 || e.st.Nodes["n"].Samples != 1 {
+		t.Fatalf("new result must not blend invalid history: %+v", e.st.Nodes["n"])
 	}
 }

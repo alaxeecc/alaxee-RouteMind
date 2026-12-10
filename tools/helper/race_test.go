@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -79,8 +81,16 @@ func startRacer(t *testing.T, backups []string, ents ...*fakeEntrance) *Racer {
 	cfg.Cap = 2 * time.Second
 	r := NewRacer(cfg, t.TempDir(), t.Logf, func() []string { return backups })
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go r.Run(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); r.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("racer shutdown timed out")
+		}
+	})
 	for i := 0; i < 50; i++ {
 		if c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.Port)); err == nil {
 			c.Close()
@@ -132,6 +142,125 @@ func waitRecs(r *Racer, n int) {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRacerRunWaitsForActiveTunnelShutdown(t *testing.T) {
+	smart := startEntrance(t, "smart", "ok", 10*time.Millisecond)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	cfg := DefaultRaceConfig()
+	cfg.Port, cfg.MediumPort, cfg.PathPorts, cfg.Cap = port, 0, []int{smart.port}, 10*time.Second
+	r := NewRacer(cfg, t.TempDir(), t.Logf, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		r.Run(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("racer did not stop")
+		}
+	}()
+
+	var client net.Conn
+	for i := 0; i < 100; i++ {
+		client, err = net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("connect to racer: %v", err)
+	}
+	defer client.Close()
+	if _, err := fmt.Fprintf(client, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(client)
+	resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response: %v, %v", resp, err)
+	}
+	if _, err := client.Write(fakeHello); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, len("hello-from-smart"))
+	if _, err := io.ReadFull(br, got); err != nil || string(got) != "hello-from-smart" {
+		t.Fatalf("first tunneled response %q: %v", got, err)
+	}
+	_ = client.SetReadDeadline(time.Time{})
+
+	cancel() // keep browser socket open; Run must close the accepted tunnel and await its handler
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("racer shutdown waited on an active tunnel")
+	}
+	r.mu.Lock()
+	active := r.active
+	r.mu.Unlock()
+	if active != 0 {
+		t.Fatalf("Run returned with %d active handlers", active)
+	}
+}
+
+func TestRacerShutdownClosesActiveTunnel(t *testing.T) {
+	smart := startEntrance(t, "smart", "ok", 10*time.Millisecond)
+	r := NewRacer(DefaultRaceConfig(), t.TempDir(), t.Logf, nil)
+	r.cfg.PathPorts = []int{smart.port}
+	r.cfg.Cap = 10 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	server, client := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		r.handle(ctx, server, false)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		_ = client.Close()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("active tunnel handler did not stop")
+		}
+	}()
+
+	if _, err := fmt.Fprintf(client, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(client)
+	resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response: %v, %v", resp, err)
+	}
+	if _, err := client.Write(fakeHello); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, len("hello-from-smart"))
+	if _, err := io.ReadFull(br, got); err != nil || string(got) != "hello-from-smart" {
+		t.Fatalf("first tunneled response %q: %v", got, err)
+	}
+	_ = client.SetReadDeadline(time.Time{})
+
+	cancel() // keep the browser socket open; shutdown itself must close the tunnel
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("handler remained blocked in tunnel copy after context cancellation")
 	}
 }
 
@@ -253,10 +382,28 @@ func TestRaceReport(t *testing.T) {
 	}
 	rep := r.Report()
 	t.Log("\n" + rep)
-	for _, want := range []string{"100 条网页连接", "只用 Smart", "完全没回应 10 条", "[CF] w1 10 次", "竞速已经把它降到 0.0%"} {
+	for _, want := range []string{"100 条普通竞速入口 TLS 连接", "同批连接的 Smart 路径", "无有效回应 10 条", "[CF] w1 10 次", "不能确定原因"} {
 		if !strings.Contains(rep, want) {
 			t.Errorf("report missing %q", want)
 		}
+	}
+}
+
+func TestRacerDropsNullPersistedSiteAndNodeRecords(t *testing.T) {
+	dir := t.TempDir()
+	data := `{"sites":{"null":null},"nodes":{"null":null}}`
+	if err := os.WriteFile(filepath.Join(dir, "race.json"), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := NewRacer(DefaultRaceConfig(), dir, t.Logf, nil)
+	if _, ok := r.sites["null"]; ok {
+		t.Fatal("null site record was not discarded")
+	}
+	if _, ok := r.nodes["null"]; ok {
+		t.Fatal("null node record was not discarded")
+	}
+	if report := r.Report(); report == "" {
+		t.Fatal("report should remain available after sanitizing state")
 	}
 }
 
@@ -279,7 +426,7 @@ func TestRaceNoBackupStillRecords(t *testing.T) {
 	if n != 1 || rec.Smart <= 0 || rec.Raced || rec.Winner != "" {
 		t.Fatalf("recs=%d rec=%+v", n, rec)
 	}
-	if rep := r.Report(); !strings.Contains(rep, "替补节点还没就绪") {
+	if rep := r.Report(); !strings.Contains(rep, "替补节点目前未就绪") {
 		t.Fatalf("report should say backups are missing:\n%s", rep)
 	}
 }
@@ -307,6 +454,17 @@ func TestRaceNodeLatency(t *testing.T) {
 	}
 }
 
+func TestRaceNodeLatencyRejectsFutureSample(t *testing.T) {
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	r := NewRacer(DefaultRaceConfig(), t.TempDir(), func(string, ...any) {}, nil)
+	r.now = func() time.Time { return now }
+	r.nodes["future"] = &raceNode{Ms: 120, N: raceTrustN + 1, Last: now.Add(time.Minute)}
+
+	if ms, count := r.NodeLatency("future"); ms != 0 || count != 0 {
+		t.Fatalf("future-dated latency must be treated as unknown: %v ms, %d samples", ms, count)
+	}
+}
+
 // 第 18 版：分开统计 IDM 下载时 / 没下载时、晚上 / 其他时间。
 func TestRaceReportSplits(t *testing.T) {
 	r := NewRacer(DefaultRaceConfig(), t.TempDir(), t.Logf, nil)
@@ -324,9 +482,45 @@ func TestRaceReportSplits(t *testing.T) {
 	}
 	rep := r.Report()
 	t.Log("\n" + rep)
-	for _, want := range []string{"IDM 在下载时：100 条", "超过 5.0 秒的 20.0%", "IDM 没在下载时：100 条，0.0%", "IDM 下载时网页卡住明显更多", "晚上 7 点以后"} {
+	for _, want := range []string{"IDM 在下载时：100 条", "超过 5.0 秒的 20.0%", "IDM 没在下载时：100 条，0.0%", "不能确定原因", "晚上 7 点以后"} {
 		if !strings.Contains(rep, want) {
 			t.Errorf("report missing %q", want)
 		}
+	}
+}
+
+// 主监听端口被占用时，Run 也必须停止自己启动的辅助线程，不等调用方取消。
+func TestRaceRunReturnsWhenMainPortOccupied(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	cfg := DefaultRaceConfig()
+	cfg.Port = ln.Addr().(*net.TCPAddr).Port
+	cfg.MediumPort = 0
+	r := NewRacer(cfg, t.TempDir(), t.Logf, nil)
+	done := make(chan struct{})
+	go func() { defer close(done); r.Run(context.Background()) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after listen failure")
+	}
+}
+
+func TestRaceUnknownIDMActivityIsNotRecordedAsIdle(t *testing.T) {
+	smart := startEntrance(t, "smart", "ok", 10*time.Millisecond)
+	backup := startEntrance(t, "backup", "ok", 10*time.Millisecond)
+	r := startRacer(t, []string{"backup", ""}, smart, backup, backup)
+	r.IDMBusy = func() (bool, bool) { return false, false }
+	if got, _ := browse(t, r, "synthetic.example:443", fakeHello); got != "hello-from-smart" {
+		t.Fatalf("response %q", got)
+	}
+	waitRecs(r, 1)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.recs) != 1 || r.recs[0].IDM != 0 {
+		t.Fatalf("unknown activity recorded as idle: %+v", r.recs)
 	}
 }

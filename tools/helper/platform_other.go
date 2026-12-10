@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -17,8 +18,9 @@ func platformCandidates() []*Ctl {
 	if p == "" {
 		return nil
 	}
-	return []*Ctl{newStreamCtl("unix "+p, func() (io.ReadWriteCloser, error) {
-		return net.DialTimeout("unix", p, 3*time.Second)
+	return []*Ctl{newStreamCtl("unix "+p, func(ctx context.Context) (io.ReadWriteCloser, error) {
+		dialer := net.Dialer{Timeout: 3 * time.Second}
+		return dialer.DialContext(ctx, "unix", p)
 	})}
 }
 

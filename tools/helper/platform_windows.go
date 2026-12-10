@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -55,10 +56,14 @@ func dataDir() string {
 // ---------- 找 Clash Party 的命名管道 ----------
 
 func pipeCtl(path string) *Ctl {
-	return newStreamCtl("pipe "+path, func() (io.ReadWriteCloser, error) {
+	return newStreamCtl("pipe "+path, func(ctx context.Context) (io.ReadWriteCloser, error) {
 		var lastErr error
 		for i := 0; i < 20; i++ {
-			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			// Overlapped handles let os.File.Close cancel a blocked pipe Read/Write.
+			f, err := os.OpenFile(path, os.O_RDWR|syscall.FILE_FLAG_OVERLAPPED, 0)
 			if err == nil {
 				return f, nil
 			}
@@ -66,7 +71,16 @@ func pipeCtl(path string) *Ctl {
 			if !errors.Is(err, errorPipeBusy) {
 				return nil, err
 			}
-			time.Sleep(50 * time.Millisecond)
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		return nil, lastErr
 	})
