@@ -110,12 +110,16 @@ var fakeHello = append([]byte{0x16, 0x03, 0x01, 0x00, 0x05}, []byte("HELLO")...)
 
 // browse：像浏览器一样经过竞速入口连 target，发 first，返回收到的第一段回应和耗时。
 func browse(t *testing.T, r *Racer, target string, first []byte) (string, time.Duration) {
+	return browseWithHeaders(t, r, target, first, "")
+}
+
+func browseWithHeaders(t *testing.T, r *Racer, target string, first []byte, headers string) (string, time.Duration) {
 	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", r.cfg.Port))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", target, target, headers)
 	br := bufio.NewReader(c)
 	resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"})
 	if err != nil || resp.StatusCode != 200 {
@@ -283,7 +287,24 @@ func TestRaceSmartFastNoHedge(t *testing.T) {
 	}
 }
 
-// Smart 选的节点连上了但不回应（Cloudflare 节点常见）：到时间叫替补，替补的回应交给浏览器
+func TestDiagnosticUsesBackupWithoutLearning(t *testing.T) {
+	smart := startEntrance(t, "smart", "fail", 0)
+	backup := startEntrance(t, "backup", "ok", time.Millisecond)
+	r := startAssignedRacer(t, func() bool { return true }, []string{"alt"}, smart, backup)
+	got, _ := browseWithHeaders(t, r, "example.com:443", fakeHello, "X-RouteMind-Diagnostic: 1\r\n")
+	if got != "hello-from-backup" {
+		t.Fatal(got)
+	}
+	// Wait for the result collector before checking all learning state.
+	got, _ = browse(t, r, "example.com:443", fakeHello)
+	waitRecs(r, 1)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if got != "" || len(r.recs) != 1 || r.recs[0].Arm != "base" || len(r.nodes)+len(r.sites)+len(r.ring) != 0 {
+		t.Fatalf("unexpected control or diagnostic state: %q, %+v", got, r.recs)
+	}
+}
+
 func TestControlSkipsBackup(t *testing.T) {
 	smart := startEntrance(t, "smart", "ok", 900*time.Millisecond)
 	backup := startEntrance(t, "backup", "ok", 10*time.Millisecond)

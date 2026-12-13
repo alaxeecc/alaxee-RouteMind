@@ -527,9 +527,11 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 		site = host
 	}
 	// 第 21 版：直连验证通过的网站，同时走直连（放在第 2 位，和第 1 位一起出发）
-	useDirect := r.Direct != nil && r.Direct.Leg(site, host)
+	// 面板的配对检测固定走普通竞速策略，避免把人工流量当作用户访问。
+	diagnostic := req.Header.Get("X-RouteMind-Diagnostic") == "1"
+	useDirect := !diagnostic && r.Direct != nil && r.Direct.Leg(site, host)
 	arm := ""
-	if !medium && !useDirect && len(paths) > 1 && r.control != nil {
+	if !diagnostic && !medium && !useDirect && len(paths) > 1 && r.control != nil {
 		arm = "race"
 		if r.control() {
 			arm = "base"
@@ -640,6 +642,9 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 		r.logf("竞速调试：%s 叫替补等 %v，%d 路，赢家 %q %v", site, hedge, next, paths[win.i].key, win.ttfb)
 	}
 	finish := func() {
+		if diagnostic {
+			return
+		}
 		r.nodeOutcomes(paths, own)
 		if useDirect {
 			si := -1

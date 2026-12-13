@@ -42,12 +42,14 @@ class Pipe:
             return json.loads(body)
 
 
-def snapshot():
+def snapshot(inspect=None):
     names = [name for name in os.listdir(r'\\.\pipe')
              if name.startswith('MihomoParty\\mihomo-')]
     if len(names) != 1:
         raise RuntimeError('请确认本机恰有一个 Clash Party 核心正在运行。')
     pipe = Pipe(names[0])
+    if inspect is not None:
+        return inspect(pipe)
     version = pipe.get('/version')['version']
     proxies = pipe.get('/proxies')['proxies']
     providers = pipe.get('/providers/proxies')['providers']
@@ -57,7 +59,7 @@ def snapshot():
 _pending = threading.Lock()
 
 
-def read_core():
+def read_core(inspect=None):
     # Windows synchronous pipe reads have no socket timeout. Exit on a stalled core.
     if not _pending.acquire(blocking=False):
         raise RuntimeError('上次读取仍在等待核心响应，请稍后刷新。')
@@ -65,11 +67,12 @@ def read_core():
 
     def fetch():
         try:
-            result.put(snapshot())
+            value = snapshot(inspect)
         except Exception as error:
-            result.put(error)
+            value = error
         finally:
             _pending.release()
+        result.put(value)
 
     threading.Thread(target=fetch, daemon=True).start()
     try:

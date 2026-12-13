@@ -2,6 +2,7 @@
 from contextlib import closing
 import ctypes
 from datetime import datetime
+import http.client
 import json
 import math
 import os
@@ -15,13 +16,14 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
+import diagnosis
 import routemind as rm
 
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
 FONT = 'Microsoft YaHei UI'
-VERSION = '24.3'
-AB_VERSIONS = ('24.2', VERSION)
+VERSION = '24.4'
+AB_VERSIONS = ('24.2', '24.3', VERSION)
 PAUSE_VERSIONS = ('24.1', *AB_VERSIONS)
 
 
@@ -72,7 +74,7 @@ def helper_status():
     return f'助手报告 {stamp}    ·    暂无网页握手对比'
 
 
-def load():
+def load(diagnose=False):
     version, proxies, providers = rm.read_core()
     nodes = rm.inventory(proxies, providers)
     groups = {}
@@ -90,7 +92,14 @@ def load():
             for row in rows:
                 row.speed = download.get(row.name, 0)
             groups[group['name']] = rows
-    return version, proxies, groups, marker, helper_status()
+    result = version, proxies, groups, marker, helper_status()
+    if not diagnose:
+        return result
+    try:
+        snapshot = rm.read_core(diagnosis.inspect_core)
+    except (OSError, ValueError, RuntimeError, KeyError, http.client.HTTPException):
+        snapshot = ('无法读取核心配置，请稍后重试。', None, None, None)
+    return *result, snapshot
 
 
 PAUSE = DATA / 'pause-probes'
@@ -144,6 +153,8 @@ class Panel(tk.Tk):
         self.marker = 0
         self.rows = {}
         self.manager = None
+        self.diagnostic = None
+        self.snapshot = None
         self.operation = None
         self.timer = None
         self.busy = False
@@ -157,6 +168,7 @@ class Panel(tk.Tk):
         self.pause = button(top, '暂停测速', self.toggle)
         self.pause.config(state='disabled')
         self.manage_button = button(top, '助手管理', self.manage)
+        button(top, '网络诊断', self.diagnose)
         banner = tk.Frame(self, bg='#10354a', padx=20, pady=13)
         banner.pack(fill='x', pady=16)
         self.head = label(banner, '正在读取 Clash Party', 15, 'white', True)
@@ -210,10 +222,11 @@ class Panel(tk.Tk):
             self.after_cancel(self.timer)
         self.busy = True
         self.refresh.config(state='disabled', text='刷新中…')
+        diagnose = self.diagnostic is not None
 
         def worker():
             try:
-                self.events.put(load())
+                self.events.put(load(diagnose))
             except Exception as exc:
                 self.events.put(exc)
 
@@ -231,6 +244,7 @@ class Panel(tk.Tk):
         self.timer = self.after(30000, self.update_data)
         self.pause.config(text='恢复测速' if PAUSE.exists() else '暂停测速',
                           state='normal' if installed() in PAUSE_VERSIONS else 'disabled')
+        self.snapshot = None
         if isinstance(result, Exception):
             self.groups = {}
             self.proxies = {}
@@ -242,8 +256,13 @@ class Panel(tk.Tk):
             self.group.set('')
             self.group.config(values=())
         else:
-            version, self.proxies, self.groups, self.marker, metrics = result
-            self.connection.config(text=f'{version}   ·   {time.strftime("%H:%M:%S")} 更新')
+            version, self.proxies, self.groups, self.marker, metrics = result[:5]
+            if self.diagnostic and len(result) == 6:
+                self.snapshot = result[5]
+            elif self.diagnostic:
+                self.update_data()
+            self.updated = time.strftime('%H:%M:%S')
+            self.connection.config(text=f'{version}   ·   {self.updated} 更新')
             self.group.config(values=list(self.groups))
             if not self.groups:
                 self.group.set('')
@@ -268,6 +287,8 @@ class Panel(tk.Tk):
         return next((n.alias for n in self.groups.get(self.group.get(), []) if n.name == target), '其他分组或节点')
 
     def draw(self, event=None):
+        if self.diagnostic:
+            self.diagnostic.render()
         self.table.delete(*self.table.get_children())
         self.rows.clear()
         self.note.config(text='')
@@ -340,6 +361,13 @@ class Panel(tk.Tk):
         self.pause.config(text='恢复测速' if PAUSE.exists() else '暂停测速')
         self.draw()
 
+    def diagnose(self):
+        if self.diagnostic:
+            self.diagnostic.lift()
+            return
+        self.diagnostic = Diagnostic(self)
+        self.update_data()
+
     def manage(self):
         if self.manager and self.manager.winfo_exists():
             self.manager.lift()
@@ -404,7 +432,7 @@ class Panel(tk.Tk):
             messagebox.showerror('打开失败', str(error), parent=self.manager)
 
     def execute(self, action):
-        if action == '--uninstall' and not messagebox.askyesno('卸载助手', '请先在 Clash Party 关闭 RouteMind 覆写。\n确定停止助手并移除自启？本地历史会保留。', parent=self.manager):
+        if action == '--uninstall' and not messagebox.askyesno('卸载助手', '请先在 Clash Party 关闭 RouteMind 及可选 DNS-off 覆写。\n确定停止助手并移除自启？本地历史会保留。', parent=self.manager):
             return
         if not HELPER.exists():
             messagebox.showerror('缺少助手', '请运行打包好的 RouteMind.exe。', parent=self.manager)
@@ -432,6 +460,111 @@ class Panel(tk.Tk):
         self.manage_button.config(state='normal', text='助手管理')
         self.update_data()
         self.manage()
+
+
+class Diagnostic(tk.Toplevel):
+    def __init__(self, panel):
+        super().__init__(panel, bg=BG, padx=22, pady=18)
+        self.panel = panel
+        self.title('网络诊断')
+        self.transient(panel)
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        self.cancel = threading.Event()
+        self.messages = queue.Queue()
+        self.testing = False
+        self.ready = False
+        self.heading = label(self, '正在读取当前连接…', 14, TEAL, True)
+        self.heading.pack(fill='x')
+        self.nodes = self.paragraph()
+        self.activity = self.paragraph()
+        self.dns = self.paragraph()
+        ttk.Separator(self).pack(fill='x', pady=8)
+        label(self, '网页路径对照', 13, TEAL, True).pack(fill='x')
+        self.paragraph('同一时刻分别通过原兜底组和 RouteMind 网页入口请求两个 HTTPS 检测站点。\n共 6 组，测到收到响应头为止。两路共享网络和后台负载，实际出口可能不同。')
+        self.guide = self.paragraph()
+        self.outcome = self.paragraph()
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill='x', pady=(8, 0))
+        self.start = button(bar, '开始对照', self.compare, True)
+        self.start.config(state='disabled')
+        button(bar, '刷新诊断', panel.update_data)
+        button(bar, '助手管理', panel.manage)
+
+    def paragraph(self, text=''):
+        obj = label(self, text, fg=INK)
+        obj.configure(wraplength=625, justify='left')
+        obj.pack(fill='x', pady=5)
+        return obj
+
+    def close(self):
+        self.cancel.set()
+        self.panel.diagnostic = None
+        self.panel.snapshot = None
+        self.destroy()
+
+    def render(self):
+        panel = self.panel
+        self.ready = False
+        self.start.config(state='disabled')
+        if panel.snapshot is None:
+            self.heading.config(text='正在读取当前连接…' if panel.busy else '无法读取核心，请检查 Clash Party。')
+            for item in (self.nodes, self.activity, self.dns, self.guide):
+                item.config(text='')
+            return
+        dns, counts, probes, mode = panel.snapshot
+        self.heading.config(text=f'在用节点  ·  {panel.updated} 更新')
+        rows = panel.groups.get(panel.group.get(), [])
+        self.nodes.config(text=diagnosis.node_summary(rows, counts, time.time_ns() // 1000))
+        self.dns.config(text=dns)
+        activity = '测速状态未知' if probes is None else '此刻未观察到助手测速连接'
+        if probes:
+            activity = f'检测到 {probes} 条测速连接。可在主面板暂停测速后复测。'
+        self.activity.config(text=activity)
+        race = panel.proxies.get('网页竞速', {})
+        if not running() or installed() != VERSION:
+            guide = f'请在助手管理中升级并启动 {VERSION}，以便将对照请求排除在日常统计之外。'
+        elif panel.marker != 24 or 'RM-竞速入口' not in panel.proxies or not race:
+            guide = '网页竞速未启用。请检查 v24 覆写和原兜底组。'
+        elif mode != 'rule' or race.get('now') != 'RM-竞速入口':
+            guide = '当前未处于规则模式或网页竞速已回退，无法代表正常竞速路径。'
+        else:
+            self.ready = True
+            guide = '卡顿时运行。两路都慢时，可暂停测速后再次对照。'
+        self.guide.config(text=guide)
+        if self.ready and not self.testing:
+            self.start.config(state='normal')
+
+    def compare(self):
+        self.testing = True
+        self.start.config(state='disabled')
+        self.outcome.config(text='准备检测…')
+
+        def worker():
+            try:
+                text = diagnosis.compare(self.cancel, lambda msg: self.messages.put((False, msg)))
+            except Exception:
+                text = '对照检测未完成，请检查助手和核心状态。'
+            self.messages.put((True, text))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(100, self.poll)
+
+    def poll(self):
+        try:
+            finished, text = self.messages.get_nowait()
+        except queue.Empty:
+            self.after(100, self.poll)
+            return
+        if finished:
+            self.testing = False
+            if self.ready and running() and installed() == VERSION:
+                self.start.config(state='normal')
+                text = time.strftime('%H:%M:%S  ') + text
+            else:
+                text = '助手或核心状态变化，请刷新诊断后重试。'
+        else:
+            self.after(100, self.poll)
+        self.outcome.config(text=text)
 
 
 if __name__ == '__main__':
