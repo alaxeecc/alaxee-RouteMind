@@ -67,6 +67,10 @@ func startEntrance(t *testing.T, name, mode string, delay time.Duration) *fakeEn
 }
 
 func startRacer(t *testing.T, backups []string, ents ...*fakeEntrance) *Racer {
+	return startAssignedRacer(t, nil, backups, ents...)
+}
+
+func startAssignedRacer(t *testing.T, control func() bool, backups []string, ents ...*fakeEntrance) *Racer {
 	cfg := DefaultRaceConfig()
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	cfg.Port = ln.Addr().(*net.TCPAddr).Port
@@ -80,6 +84,7 @@ func startRacer(t *testing.T, backups []string, ents ...*fakeEntrance) *Racer {
 	}
 	cfg.Cap = 2 * time.Second
 	r := NewRacer(cfg, t.TempDir(), t.Logf, func() []string { return backups })
+	r.control = control
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()
@@ -279,6 +284,19 @@ func TestRaceSmartFastNoHedge(t *testing.T) {
 }
 
 // Smart 选的节点连上了但不回应（Cloudflare 节点常见）：到时间叫替补，替补的回应交给浏览器
+func TestControlSkipsBackup(t *testing.T) {
+	smart := startEntrance(t, "smart", "ok", 900*time.Millisecond)
+	backup := startEntrance(t, "backup", "ok", 10*time.Millisecond)
+	r := startAssignedRacer(t, func() bool { return true }, []string{"backup"}, smart, backup)
+	got, _ := browse(t, r, "img.example.com:443", fakeHello)
+	waitRecs(r, 1)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if got != "hello-from-smart" || len(r.recs) != 1 || r.recs[0].Arm != "base" || r.recs[0].Raced || len(r.sites) != 0 {
+		t.Fatalf("control contaminated: %s %+v", got, r.recs)
+	}
+}
+
 func TestRaceSmartHangs(t *testing.T) {
 	smart := startEntrance(t, "smart", "hang", 0)
 	b1 := startEntrance(t, "b1", "ok", 100*time.Millisecond)

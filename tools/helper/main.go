@@ -27,6 +27,7 @@ import (
 	"flag"
 	"io"
 	"log"
+	"math/rand/v2"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -40,7 +41,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "24.1"
+const Version = "24.2"
 
 func main() {
 	var (
@@ -168,6 +169,7 @@ func runBackground(cfg Config, once bool) {
 		}
 		h.DL, h.OnDLBan, h.TopHas = dl, e.DLBan, e.TopHas
 		rc := NewRacer(DefaultRaceConfig(), cfg.DataDir, logger.Printf, e.RaceBackups)
+		rc.control = func() bool { return rand.IntN(10) == 0 }
 		directReport := func() string { return "助手直连竞速已关闭。\r\n" }
 		if _, err := os.Stat(filepath.Join(cfg.DataDir, "allow-direct")); err == nil {
 			dr := NewDirect(DefaultDirectConfig(), cfg.DataDir, logger.Printf)

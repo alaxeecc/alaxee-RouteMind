@@ -47,9 +47,17 @@ def helper_status():
     try:
         path = DATA / 'status.txt'
         lines = path.read_text(encoding='utf-8-sig').splitlines()
-        stamp = datetime.fromtimestamp(path.stat().st_mtime).strftime('%m-%d %H:%M')
+        modified = path.stat().st_mtime
+        stamp = datetime.fromtimestamp(modified).strftime('%m-%d %H:%M')
     except (OSError, ValueError):
         return '暂无助手报告'
+    if installed() == '24.2':
+        if not running() or time.time() - modified > 1200:
+            return f'网页 A/B · 等待助手更新    |    上次报告 {stamp}'
+        for line in lines:
+            if line.startswith('网页 A/B'):
+                return f'{line}    |    {stamp}'
+        return '网页 A/B · 等待首份报告'
     metrics = []
     for line in lines:
         if line.strip().startswith(('现在实际', '同批连接的 Smart')):
@@ -218,7 +226,7 @@ class Panel(tk.Tk):
         self.refresh.config(state='normal', text='立即刷新')
         self.timer = self.after(30000, self.update_data)
         self.pause.config(text='恢复测速' if PAUSE.exists() else '暂停测速',
-                          state='normal' if installed() == '24.1' else 'disabled')
+                          state='normal' if installed() in ('24.1', '24.2') else 'disabled')
         if isinstance(result, Exception):
             self.groups = {}
             self.proxies = {}
@@ -273,9 +281,9 @@ class Panel(tk.Tk):
             rows = [n for n in rows if n.status != '达标']
         version = installed()
         state = f'助手 {version} 运行中' if running() else ('助手已停止' if version else '助手未安装')
-        if version == '24.1' and PAUSE.exists():
+        if version in ('24.1', '24.2') and PAUSE.exists():
             state += ' · 测速已暂停'
-        elif version == '24':
+        elif version in ('24', '24.1'):
             state += ' · 可升级'
         self.head.config(text=f'{good} / {len(self.groups[self.group.get()])} 个节点达标     ·     {measured} 个有下载成绩     ·     {state}')
         if not self.marker or 'RM-测速' not in self.proxies:
@@ -365,10 +373,10 @@ class Panel(tk.Tk):
         label(win, '安装会开启登录自启，后台测速会消耗流量。关闭面板后助手继续运行。\nv24.1 默认关闭助手直连竞速，回退旧版可能让网站看到真实 IP。', fg='#884420').pack(fill='x')
         actions = tk.Frame(win, bg=BG)
         actions.pack(fill='x', pady=(20, 0))
-        if version != '24.1' or not live:
-            action = '安装并启动' if not version else '启动助手' if version == '24.1' else '升级至 24.1'
+        if version != '24.2' or not live:
+            action = '安装并启动' if not version else '启动助手' if version == '24.2' else '升级至 24.2'
             button(actions, action, lambda: self.execute('--install'), True)
-        if version == '24.1' and (DATA / 'routemind-helper.exe.previous').is_file():
+        if version in ('24.1', '24.2') and (DATA / 'routemind-helper.exe.previous').is_file():
             button(actions, '回退旧版', lambda: self.execute('--rollback'))
         if (DATA / 'status.txt').exists():
             button(actions, '打开报告', self.open_report)

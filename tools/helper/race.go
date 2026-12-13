@@ -13,7 +13,7 @@ package main
 //   每条新连接先走 Smart（它按网站积累的经验照样用）；如果在「正常应该有回应的时间」内还没回应，
 //   马上经过另一个节点再发一次，谁先回应就用谁，另一个关掉。两个互不相干的节点同时卡住的机会是 3% × 3% ≈ 0.1%，
 //   30 条连接的网页从 60% 降到约 3%。没卡的时候（大多数时候）只有 Smart 那一条，不多花流量和 Cloudflare 额度。
-//   结果只会比单用 Smart 快或一样（多经过一次本机，不到 1 毫秒）。
+//   通过随机保留原路径连接评估额外竞速的实际收益。
 //
 // 只对加密网页（443 端口的 TLS）这样做：第一段数据是 ClientHello（打招呼），重发给另一个节点是安全的，
 // 网站那边只是多看到一次没完成的握手。别的连接一律只走 Smart。
@@ -79,6 +79,7 @@ type raceSite struct {
 
 // raceRec：一条网页连接的记录（毫秒；Smart < 0 = Smart 那一路没回应/失败）。
 type raceRec struct {
+	Arm    string    `json:"arm,omitempty"`
 	At     time.Time `json:"at"`
 	Actual float64   `json:"a"`
 	Smart  float64   `json:"s"`
@@ -88,6 +89,7 @@ type raceRec struct {
 }
 
 type Racer struct {
+	control func() bool
 	cfg     RaceConfig
 	dir     string
 	logf    func(string, ...any)
@@ -526,6 +528,14 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 	}
 	// 第 21 版：直连验证通过的网站，同时走直连（放在第 2 位，和第 1 位一起出发）
 	useDirect := r.Direct != nil && r.Direct.Leg(site, host)
+	arm := ""
+	if !medium && !useDirect && len(paths) > 1 && r.control != nil {
+		arm = "race"
+		if r.control() {
+			arm = "base"
+			paths = paths[:1]
+		}
+	}
 	if useDirect {
 		paths = append([]racePath{paths[0], {port: r.Direct.cfg.Port, key: KeyDirect}}, paths[1:]...)
 	}
@@ -646,7 +656,10 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 		if medium { // 体检报告只算普通网页（Smart 先走，才知道「只用 Smart」会怎样）
 			return
 		}
-		rec := raceRec{At: r.now(), Smart: -1, Raced: raced}
+		rec := raceRec{At: r.now(), Smart: -1, Raced: raced, Arm: arm}
+		if arm != "" {
+			rec.At = start
+		}
 		if r.IDMBusy != nil {
 			busy, known := r.IDMBusy()
 			if known {
@@ -736,6 +749,14 @@ func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond)
 func (r *Racer) record(site string, rec raceRec, smart time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.recs = append(r.recs, rec)
+	if len(r.recs) > 40000 {
+		r.prune()
+	}
+	r.dirty = true
+	if rec.Arm == "base" {
+		return
+	}
 	s := smart
 	if s == 0 {
 		s = r.cfg.Cap
@@ -760,11 +781,6 @@ func (r *Racer) record(site string, rec raceRec, smart time.Duration) {
 	}
 	st.N++
 	st.Last = rec.At
-	r.recs = append(r.recs, rec)
-	if len(r.recs) > 40000 {
-		r.prune()
-	}
-	r.dirty = true
 }
 
 // Report：体检报告（写进 status.txt 最前面）。
@@ -774,6 +790,7 @@ func (r *Racer) Report() string {
 	recs := append([]raceRec(nil), r.recs...)
 	r.mu.Unlock()
 	var b strings.Builder
+	b.WriteString(evaluateRace(recs, r.now(), r.cfg) + "\r\n")
 	hours := r.cfg.Keep.Hours()
 	noBackup := len(r.pathsSmartFirst()) == 1
 	if len(recs) < 30 {
