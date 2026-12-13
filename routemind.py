@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import errno
 import hmac
+import io
 import http.client
 import json
 import math
@@ -42,14 +43,25 @@ class Pipe:
             stream = response.fp
             stream.write(f'GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'.encode())
             stream.flush()
+            response.fp = io.BufferedReader(stream, buffer_size=64 * 1024)
             response.begin()
             if response.status != 200:
                 response.read(4096)
                 raise RuntimeError(f'核心返回 HTTP {response.status}')
             limit = 32 * 1024 * 1024
-            body = response.read(limit + 1)
-            if len(body) > limit:
-                raise RuntimeError('核心响应超过 32 MiB。')
+            body = bytearray()
+            while True:
+                try:
+                    chunk = response.read(min(64 * 1024, limit + 1 - len(body)))
+                except http.client.IncompleteRead as error:
+                    if error.partial:
+                        body.extend(error.partial)
+                    raise RuntimeError('核心响应被截断。') from error
+                if not chunk:
+                    break
+                body.extend(chunk)
+                if len(body) > limit:
+                    raise RuntimeError('核心响应超过 32 MiB。')
             return json.loads(body)
 
 

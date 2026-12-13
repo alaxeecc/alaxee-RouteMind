@@ -1,4 +1,6 @@
 import errno
+import http.client
+import io
 import sqlite3
 import unittest
 from datetime import datetime, timezone
@@ -8,6 +10,36 @@ import routemind as rm
 
 
 class PipeTests(unittest.TestCase):
+    def test_fragmented_chunked_response(self):
+        class FragmentedPipe(io.RawIOBase):
+            def readable(self):
+                return True
+
+            def readinto(self, buf):
+                return self.data.readinto(memoryview(buf)[:4096])
+
+            def write(self, buf):
+                self.requests.append(buf)
+                return len(buf)
+
+        body = b'{"proxies":{}}' + b' ' * 9500
+        header = b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n' % len(body)
+        for truncated in (False, True):
+            with self.subTest(truncated=truncated):
+                stream = FragmentedPipe()
+                stream.data = io.BytesIO(header + (body[:-1] if truncated else body + b'\r\n0\r\n\r\n'))
+                stream.requests = []
+                with patch('builtins.open', return_value=stream) as opened:
+                    pipe = rm.Pipe('fixture')
+                    if truncated:
+                        with self.assertRaisesRegex(RuntimeError, '核心响应被截断'):
+                            pipe.get('/proxies')
+                    else:
+                        self.assertEqual(pipe.get('/proxies'), {'proxies': {}})
+                    opened.assert_called_once()
+                    self.assertEqual(len(stream.requests), 1)
+                    self.assertTrue(stream.closed)
+
     @patch('routemind.time.sleep')
     def test_busy_open_only(self, sleep):
         pipe = rm.Pipe('fixture')
