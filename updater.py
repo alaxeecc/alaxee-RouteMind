@@ -74,7 +74,11 @@ $target = $env:RM_PANEL
 $source = $env:RM_STAGED
 $backup = [IO.Path]::Combine([IO.Path]::GetDirectoryName($source), 'previous.exe')
 try {
-    if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne $env:RM_SHA256) { throw 'Digest mismatch' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($source)
+    try { $digest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+    finally { $stream.Dispose(); $sha.Dispose() }
+    if ($digest -ne $env:RM_SHA256) { throw 'Digest mismatch' }
     for ($i = 0; ; $i++) {
         try { [IO.File]::Replace($source, $target, $backup); break }
         catch {
@@ -94,6 +98,7 @@ try {
         throw
     }
 } catch {
+    if ($env:RM_UPDATE_TEST -eq '1') { throw }
     Add-Type -AssemblyName System.Windows.Forms
     [Windows.Forms.MessageBox]::Show('Update failed. Close other RouteMind windows and retry.', 'RouteMind') | Out-Null
     exit 1
@@ -108,4 +113,5 @@ def restart(staged, release):
     env = dict(os.environ, RM_PANEL=sys.executable, RM_STAGED=str(staged), RM_SHA256=release.sha256,
                PYINSTALLER_RESET_ENVIRONMENT='1')
     return subprocess.Popen([str(shell), '-NoProfile', '-NonInteractive', '-Command', _REPLACE],
-                     env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+                            env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+                            stderr=subprocess.PIPE if env.get('RM_UPDATE_TEST') == '1' else None)

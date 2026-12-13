@@ -58,6 +58,7 @@ class UpdateTests(unittest.TestCase):
                 self.assertNotEqual(staged, Path(root) / 'RouteMind.exe')
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows one-file replacement')
+    @patch.dict(os.environ, RM_UPDATE_TEST='1')
     def test_windows_replace_and_backup_in_isolated_directory(self):
         # Use a disposable target and a harmless Windows utility as the new EXE.
         with tempfile.TemporaryDirectory(prefix='panel [更新] ') as root:
@@ -71,7 +72,8 @@ class UpdateTests(unittest.TestCase):
             with patch.object(sys, 'frozen', True, create=True), patch.object(sys, 'executable', str(target)):
                 with target.open('rb'):
                     proc = updater.restart(staged, release)
-                self.assertEqual(proc.wait(timeout=35), 0)
+                _, error = proc.communicate(timeout=35)
+                self.assertEqual(proc.returncode, 0, error)
             self.assertEqual((stage / 'previous.exe').read_bytes(), b'old')
             self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), release.sha256)
 
