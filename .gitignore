@@ -9,3 +9,4 @@ dist/
 build/
 *.spec
 *.exe
+/tools/helper/e2e/edge/node_modules/

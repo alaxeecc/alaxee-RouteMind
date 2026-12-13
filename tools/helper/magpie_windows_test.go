@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,7 +62,11 @@ func (n *magpieNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		n.hits.Add(1)
 	}
-	fmt.Fprintf(stream, "HTTP/1.1 %d %s\r\nX-Node: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", code, http.StatusText(int(code)), n.name)
+	body := ""
+	if strings.HasPrefix(req.URL.Path, "/edge/") && req.Method == "GET" {
+		body = n.name + ":" + req.URL.Path
+	}
+	fmt.Fprintf(stream, "HTTP/1.1 %d %s\r\nX-Node: %s\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", code, http.StatusText(int(code)), n.name, len(body), body)
 }
 
 func TestMagpieCore(t *testing.T) {
@@ -100,7 +105,7 @@ func TestMagpieCore(t *testing.T) {
 	}
 	pipe := fmt.Sprintf("rm-test-%d-%d", os.Getpid(), time.Now().UnixNano())
 	path := `\\.\pipe\` + pipe
-	ctx, cancel := context.WithTimeout(context.Background(), 70*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, core, "-d", dir, "-ext-ctl-pipe", path)
 	var logs bytes.Buffer
@@ -196,6 +201,14 @@ func TestMagpieCore(t *testing.T) {
 	request(47899, origin.URL, "openai")
 	t.Log("dual listeners, initial REJECT, independent exits and original rules OK")
 
+	// Keep the same browser and extension session across the actual switch.
+	var edge *edgeSession
+	if os.Getenv("GITHUB_ACTIONS") == "true" {
+		edge = startEdge(t, ctx, src, browserPort, origin.TLS)
+		defer edge.close()
+		edge.checkpoint(t, "before-switch")
+	}
+
 	old := aiTargets
 	defer func() { aiTargets = old }()
 	aiTargets = map[string]string{claude: origin.URL + "/probe", openai: origin.URL + "/probe"}
@@ -253,4 +266,14 @@ func TestMagpieCore(t *testing.T) {
 	request(47899, origin.URL, "openai")
 	ordinary()
 	t.Log("unhealthy backup blocked; third failure switched only Claude to file-provider backup")
+	if edge != nil {
+		edge.resume(t, "switched")
+		edge.checkpoint(t, "after-switch")
+		if err := cmd.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		edge.resume(t, "offline")
+		edge.checkpoint(t, "offline-checked")
+		edge.finish(t)
+	}
 }

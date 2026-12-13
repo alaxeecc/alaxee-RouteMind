@@ -68,13 +68,20 @@ jobs:
           git -C $proxySrc switch --detach $proxyRev
           if ((git -C $proxySrc rev-parse HEAD) -ne $proxyRev) { throw 'Unexpected Proxy revision' }
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Check Magpie routes, Windows listeners and failover on loopback
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Prepare isolated Edge driver
+        run: npm ci --prefix tools/helper/e2e/edge --ignore-scripts --no-audit --no-fund
+      - name: Check Edge, Magpie routes, Windows listeners and failover on loopback
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           python -m pip install pyyaml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:RM_TEST_PROXY = Join-Path $env:RUNNER_TEMP 'alaxee-proxy'
           $env:RM_TEST_CORE = Join-Path $env:RUNNER_TEMP 'smart.exe'
-          go -C tools/helper test -run '^TestMagpieCore$' -count=1 -timeout=90s -v .
+          go -C tools/helper test -run '^TestMagpieCore$' -count=1 -timeout=180s -v .
   publish:
     if: github.ref == 'refs/heads/main' && inputs.release
     needs: [test-build, magpie-integration]
