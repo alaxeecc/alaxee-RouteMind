@@ -120,9 +120,21 @@ try {
 
   // The same reachable DIRECT server remains running while Mihomo is down.
   for (const [i, host] of ['offline.example', 'offline.example', 'offline.example', forced].entries()) {
-    await assert.rejects(page.goto(url(host, `offline-${i}`), { timeout: 10000 }),
-      /net::ERR_(?:PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|MANDATORY_PROXY_CONFIGURATION_FAILED)/)
-    assert.equal(await route(host), 'proxy')
+    // A warm tunnel can reset when the core exits. Require the exact failed
+    // navigation, not a timeout, a DNS error or an unrelated page failure.
+    const target = url(host, `offline-${i}`)
+    const probe = await context.newPage()
+    try {
+      await assert.rejects(probe.goto(target, { timeout: 10000 }), error => {
+        const code = /net::ERR_(PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|CONNECTION_RESET) at /.exec(error.message)?.[1]
+        if (!code || !error.message.includes(` at ${target}\n`)) return false
+        console.error(`Edge offline ${i}: ${host} ERR_${code}`)
+        return true
+      })
+      assert.equal(await route(host), 'proxy')
+    } finally {
+      await probe.close()
+    }
   }
   await visit(allowed, 'offline-allow', 'direct')
   const state = await status()

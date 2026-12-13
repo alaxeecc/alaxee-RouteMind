@@ -115,7 +115,9 @@ func TestMagpieCore(t *testing.T) {
 	}
 	defer func() {
 		cancel()
-		cmd.Wait()
+		if cmd.ProcessState == nil {
+			cmd.Wait()
+		}
 		if t.Failed() {
 			t.Log(logs.String())
 		}
@@ -272,6 +274,9 @@ func TestMagpieCore(t *testing.T) {
 		if err := cmd.Process.Kill(); err != nil {
 			t.Fatal(err)
 		}
+		// Windows termination is asynchronous. Don't start the offline probes
+		// until the test core has exited and released the mixed listener.
+		cmd.Wait()
 		edge.resume(t, "offline")
 		edge.checkpoint(t, "offline-checked")
 		edge.finish(t)
