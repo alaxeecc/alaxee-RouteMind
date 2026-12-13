@@ -20,6 +20,9 @@ import routemind as rm
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
 FONT = 'Microsoft YaHei UI'
+VERSION = '24.3'
+AB_VERSIONS = ('24.2', VERSION)
+PAUSE_VERSIONS = ('24.1', *AB_VERSIONS)
 
 
 def speeds(path, now):
@@ -51,7 +54,7 @@ def helper_status():
         stamp = datetime.fromtimestamp(modified).strftime('%m-%d %H:%M')
     except (OSError, ValueError):
         return '暂无助手报告'
-    if installed() == '24.2':
+    if installed() in AB_VERSIONS:
         if not running() or time.time() - modified > 1200:
             return f'网页 A/B · 等待助手更新    |    上次报告 {stamp}'
         for line in lines:
@@ -94,6 +97,7 @@ PAUSE = DATA / 'pause-probes'
 HELPER = Path(__file__).with_name('routemind-helper.exe')
 INSTALLED = DATA / HELPER.name
 OVERRIDE = 'http://127.0.0.1:47891/RouteMind.js'
+DNS_OFF = 'http://127.0.0.1:47891/DNS-off.js'
 
 
 def running():
@@ -226,7 +230,7 @@ class Panel(tk.Tk):
         self.refresh.config(state='normal', text='立即刷新')
         self.timer = self.after(30000, self.update_data)
         self.pause.config(text='恢复测速' if PAUSE.exists() else '暂停测速',
-                          state='normal' if installed() in ('24.1', '24.2') else 'disabled')
+                          state='normal' if installed() in PAUSE_VERSIONS else 'disabled')
         if isinstance(result, Exception):
             self.groups = {}
             self.proxies = {}
@@ -281,9 +285,9 @@ class Panel(tk.Tk):
             rows = [n for n in rows if n.status != '达标']
         version = installed()
         state = f'助手 {version} 运行中' if running() else ('助手已停止' if version else '助手未安装')
-        if version in ('24.1', '24.2') and PAUSE.exists():
+        if version in PAUSE_VERSIONS and PAUSE.exists():
             state += ' · 测速已暂停'
-        elif version in ('24', '24.1'):
+        if version and version != VERSION:
             state += ' · 可升级'
         self.head.config(text=f'{good} / {len(self.groups[self.group.get()])} 个节点达标     ·     {measured} 个有下载成绩     ·     {state}')
         if not self.marker or 'RM-测速' not in self.proxies:
@@ -364,19 +368,29 @@ class Panel(tk.Tk):
         line.pack(fill='x', pady=10)
         label(line, OVERRIDE).pack(side='left')
 
-        def copy():
+        def copy(address, btn):
             win.clipboard_clear()
-            win.clipboard_append(OVERRIDE)
-            copy_btn.config(text='已复制')
+            win.clipboard_append(address)
+            btn.config(text='已复制')
 
-        copy_btn = button(line, '复制地址', copy)
-        label(win, '安装会开启登录自启，后台测速会消耗流量。关闭面板后助手继续运行。\nv24.1 默认关闭助手直连竞速，回退旧版可能让网站看到真实 IP。', fg='#884420').pack(fill='x')
+        copy_btn = button(line, '复制地址', lambda: copy(OVERRIDE, copy_btn))
+        ttk.Separator(win).pack(fill='x', pady=6)
+        label(win, 'DNS 自动开启', 11, TEAL, True).pack(fill='x')
+        label(win, 'Clash Party 2.0.5 开 TUN 时会打开 DNS。先开 TUN，再关闭 DNS。\n如需持续关闭，可在「覆写」中导入下方地址，仅为当前本地配置启用并重载。\n解析将交给系统，可能影响域名分流。侧栏仍可能显示开启，停用该覆写即可恢复。').pack(fill='x', pady=5)
+        line = tk.Frame(win, bg=BG)
+        line.pack(fill='x', pady=(0, 10))
+        if version == VERSION and live:
+            label(line, DNS_OFF).pack(side='left')
+            dns_btn = button(line, '复制 DNS 关闭地址', lambda: copy(DNS_OFF, dns_btn))
+        else:
+            label(line, f'启动 {VERSION} 助手后可复制 DNS 关闭地址。', fg=MUTED).pack(side='left')
+        label(win, '安装会开启登录自启，后台测速会消耗流量。关闭面板后助手继续运行。\n默认关闭助手直连竞速，回退旧版可能让网站看到真实 IP。', fg='#884420').pack(fill='x')
         actions = tk.Frame(win, bg=BG)
         actions.pack(fill='x', pady=(20, 0))
-        if version != '24.2' or not live:
-            action = '安装并启动' if not version else '启动助手' if version == '24.2' else '升级至 24.2'
+        if version != VERSION or not live:
+            action = '安装并启动' if not version else '启动助手' if version == VERSION else f'升级至 {VERSION}'
             button(actions, action, lambda: self.execute('--install'), True)
-        if version in ('24.1', '24.2') and (DATA / 'routemind-helper.exe.previous').is_file():
+        if version in PAUSE_VERSIONS and (DATA / 'routemind-helper.exe.previous').is_file():
             button(actions, '回退旧版', lambda: self.execute('--rollback'))
         if (DATA / 'status.txt').exists():
             button(actions, '打开报告', self.open_report)

@@ -584,11 +584,13 @@ func writeRuleList(w http.ResponseWriter, list []string) {
 
 func (h *Heavy) ruleHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/RouteMind.js", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(overrideJS))
-	})
+	for path, script := range map[string]string{"/RouteMind.js": overrideJS, "/DNS-off.js": dnsOffJS} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = w.Write([]byte(script))
+		})
+	}
 	mux.HandleFunc("/direct.txt", func(w http.ResponseWriter, r *http.Request) {
 		var list []string
 		if h.Direct != nil {

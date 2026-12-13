@@ -13,6 +13,17 @@ const base = {
   rules: ['MATCH,PROXY'],
 }
 const copy = x => JSON.parse(JSON.stringify(x))
+const dnsOff = new Function(fs.readFileSync(path.join(__dirname, '../DNS-off.js'), 'utf8') + ';return main')()
+const original = { ...copy(base), dns: { enable: true, nameserver: ['192.0.2.1'] }, tun: { enable: true, 'dns-hijack': ['any:53'] } }
+const normal = main(copy(original))
+assert.deepStrictEqual(normal.dns, original.dns)
+assert.deepStrictEqual(normal.tun, original.tun)
+const disabled = dnsOff(copy(original))
+assert.deepStrictEqual(disabled.dns, { enable: false, nameserver: ['192.0.2.1'] })
+assert.deepStrictEqual(disabled.tun, { enable: true, 'dns-hijack': [] })
+assert.deepStrictEqual(main(copy(disabled)), dnsOff(copy(normal)))
+assert.deepStrictEqual(dnsOff(copy(disabled)), disabled)
+assert.deepStrictEqual(dnsOff({}), { dns: { enable: false } })
 const result = main(copy(base))
 const again = main(copy(result))
 assert.deepStrictEqual(again.rules, result.rules, '重复覆写不应重复插入规则')

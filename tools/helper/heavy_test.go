@@ -13,6 +13,17 @@ import (
 	"time"
 )
 
+func TestIndependentOverrides(t *testing.T) {
+	handler := new(Heavy).ruleHandler()
+	for path, script := range map[string]string{"/RouteMind.js": overrideJS, "/DNS-off.js": dnsOffJS} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 200 || w.Body.String() != script || !strings.Contains(script, "function main") {
+			t.Fatalf("wrong override served for %s", path)
+		}
+	}
+}
+
 func TestHeavyKey(t *testing.T) {
 	cases := map[string]string{
 		"rr3---sn-qja5mc-5w.googlevideo.com":      "+.googlevideo.com",
