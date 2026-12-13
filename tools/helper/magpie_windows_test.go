@@ -152,8 +152,28 @@ func TestMagpieCore(t *testing.T) {
 			t.Fatalf("port %d: got %q HTTP %d, want %q", port, got, resp.StatusCode, want)
 		}
 	}
+	// Replay the extension's PAC decision against the loopback TLS fixture.
+	// Never resolve the synthetic browser hostname or contact a public origin.
+	browserPort := 17890
+	src := os.Getenv("RM_TEST_PROXY")
+	if src == "" && os.Getenv("GITHUB_ACTIONS") == "true" {
+		t.Fatal("missing pinned Proxy source")
+	}
+	if src != "" {
+		pac := exec.CommandContext(ctx, "node", "e2e/proxy_contract.test.js", src, dir)
+		out, err := pac.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Proxy PAC: %v: %s", err, out)
+		}
+		var port int
+		if err := json.Unmarshal(out, &port); err != nil || port != browserPort {
+			t.Fatalf("unexpected Proxy PAC port: %s", out)
+		}
+		browserPort = port
+		t.Logf("Proxy ordinary and smart PAC agree on mixed port %d; manual rules preserved", port)
+	}
 	ordinary := func() {
-		request(17890, origin.URL+"/browser", "ordinary")
+		request(browserPort, origin.URL+"/browser", "ordinary")
 		request(17890, "https://127.0.0.1:24441/deepseek", "api")
 		request(17890, "https://127.0.0.1:24442/qwen", "api")
 	}

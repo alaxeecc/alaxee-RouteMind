@@ -59,10 +59,20 @@ jobs:
           git -C $src switch --detach $rev
           if ((git -C $src rev-parse HEAD) -ne $rev) { throw 'Unexpected core revision' }
           go build -C $src -mod=readonly -tags with_gvisor -trimpath -o "$env:RUNNER_TEMP\smart.exe" .
+      - name: Pin Alaxee Proxy for the browser route test
+        run: |
+          $proxySrc = Join-Path $env:RUNNER_TEMP 'alaxee-proxy'
+          $proxyRev = 'd1c5932462ced03a996e255016bc92672b4ff15c'
+          git init -q $proxySrc
+          git -C $proxySrc fetch --depth=1 https://github.com/alaxeecc/alaxee-Proxy.git $proxyRev
+          git -C $proxySrc switch --detach $proxyRev
+          if ((git -C $proxySrc rev-parse HEAD) -ne $proxyRev) { throw 'Unexpected Proxy revision' }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check Magpie routes, Windows listeners and failover on loopback
         run: |
           python -m pip install pyyaml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:RM_TEST_PROXY = Join-Path $env:RUNNER_TEMP 'alaxee-proxy'
           $env:RM_TEST_CORE = Join-Path $env:RUNNER_TEMP 'smart.exe'
           go -C tools/helper test -run '^TestMagpieCore$' -count=1 -timeout=90s -v .
   publish:
