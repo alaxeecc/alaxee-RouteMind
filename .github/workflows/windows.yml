@@ -34,9 +34,40 @@ jobs:
           name: RouteMind-Windows
           path: dist/RouteMind.exe
           if-no-files-found: error
+  magpie-integration:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Build pinned Mihomo Smart in runner temp
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          $src = Join-Path $env:RUNNER_TEMP 'smart-src'
+          $rev = '6a80483318c964efe400c92565038335c0c80e41'
+          git init -q $src
+          git -C $src fetch --depth=1 https://github.com/vernesong/mihomo.git $rev
+          git -C $src switch --detach $rev
+          if ((git -C $src rev-parse HEAD) -ne $rev) { throw 'Unexpected core revision' }
+          go build -C $src -mod=readonly -tags with_gvisor -trimpath -o "$env:RUNNER_TEMP\smart.exe" .
+      - name: Check Magpie routes, Windows listeners and failover on loopback
+        run: |
+          python -m pip install pyyaml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:RM_TEST_CORE = Join-Path $env:RUNNER_TEMP 'smart.exe'
+          go -C tools/helper test -run '^TestMagpieCore$' -count=1 -timeout=90s -v .
   publish:
     if: github.ref == 'refs/heads/main' && inputs.release
-    needs: test-build
+    needs: [test-build, magpie-integration]
     runs-on: ubuntu-latest
     permissions:
       contents: write
