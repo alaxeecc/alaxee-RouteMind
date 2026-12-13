@@ -11,6 +11,7 @@ import queue
 import re
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -18,6 +19,7 @@ from tkinter import ttk, messagebox
 
 import diagnosis
 import routemind as rm
+import updater
 
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
@@ -211,9 +213,69 @@ class Panel(tk.Tk):
         self.table.tag_configure('stripe', background='#f5f9fc')
         self.table.tag_configure('bad', foreground='#a05028')
         self.table.bind('<<TreeviewSelect>>', self.history)
-        self.note = label(self, fg=MUTED)
-        self.note.pack(fill='x', pady=(10, 0))
+        footer = tk.Frame(self, bg=BG)
+        footer.pack(fill='x', pady=(10, 0))
+        self.release = None
+        if getattr(sys, 'frozen', False):
+            self.update_button = button(footer, f'{VERSION} · 检查更新', self.update_panel)
+            self.after(1500, lambda: self.update_panel(automatic=True))
+        self.note = label(footer, fg=MUTED)
+        self.note.pack(side='left', fill='x', expand=True)
         self.after(20, self.update_data)
+
+    def update_panel(self, automatic=False):
+        if self.update_button['state'] == 'disabled' or (automatic and self.release):
+            return
+        release = self.release
+        if release:
+            if self.operation and self.operation.poll() is None:
+                self.wait_for_install()
+                return
+            if not messagebox.askokcancel('更新面板', f'下载并重启至 {release.tag}？\n后台助手保持不变，可稍后在助手管理中升级。', parent=self):
+                return
+            self.manage_button.config(state='disabled')
+            if self.manager and self.manager.winfo_exists():
+                self.manager.destroy()
+            self.protocol('WM_DELETE_WINDOW', lambda: messagebox.showinfo('更新面板', '请等待下载完成。', parent=self))
+        self.update_button.config(state='disabled', text='下载中…' if release else '检查中…')
+        results = queue.Queue()
+
+        def worker():
+            try:
+                results.put(updater.download(release, Path(sys.executable).parent) if release else updater.latest(VERSION))
+            except Exception as error:
+                results.put(error)
+
+        def finish():
+            try:
+                result = results.get_nowait()
+            except queue.Empty:
+                self.after(150, finish)
+                return
+            if release:
+                self.protocol('WM_DELETE_WINDOW', self.destroy)
+                self.manage_button.config(state='normal')
+                if not isinstance(result, Exception):
+                    try:
+                        updater.restart(result, release)
+                    except OSError as error:
+                        result = error
+                    else:
+                        self.destroy()
+                        return
+            if isinstance(result, Exception):
+                self.release = None
+                if not automatic:
+                    messagebox.showerror('更新失败', '请确认已安装并登录新版 GitHub CLI、有私有仓库读取权限且程序目录可写。\n未通过下载校验的文件不会运行。', parent=self)
+            else:
+                self.release = result
+                if not result and not automatic:
+                    messagebox.showinfo('检查更新', f'当前面板 {VERSION}，暂无更高正式版本。', parent=self)
+            text = f'更新至 {self.release.tag}' if self.release else f'{VERSION} · 检查更新'
+            self.update_button.config(state='normal', text=text)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(150, finish)
 
     def update_data(self):
         if self.busy:

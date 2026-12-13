@@ -2,6 +2,12 @@
 
 从 [GitHub Releases](https://github.com/alaxeecc/alaxee-RouteMind/releases/latest) 下载 RouteMind.exe，双击打开中文面板。每次推送由 [GitHub Actions](https://github.com/alaxeecc/alaxee-RouteMind/actions) 自动测试和构建 Windows 程序。
 
+## 面板更新
+
+24.3 及以前的面板需要手动下载新版一次。自 24.4 起，打包版启动后自动检查最新正式 Release，也可点右下角 **检查更新**。私有仓库需要当前用户已安装新版 GitHub CLI（`gh.exe` 在 PATH 内）并登录有读取权限的账号。程序不内置令牌。
+
+点击 **更新至** 并确认，面板会下载指定版本的 RouteMind.exe，核对 GitHub 提供的大小、SHA-256 后替换并重启。请放在有写权限的文件夹中，先关闭其他面板。原面板保留在同目录的 `.routemind-…/previous.exe`。后台助手不会被自动替换，需在 **助手管理** 单独升级。
+
 ## 如何判断网页竞速是否有效
 
 助手从 24.2 起自动将有备用路径、未参与直连的普通网页 TLS 连接随机分配给原路径（10%）和竞速（90%）。面板显示原路径 → 竞速的握手首次响应 P90、失败率、慢连接率（≥5 秒，失败计 15 秒）。两组均经过助手入口。只对网页竞速的增量效果作判断，整页加载、视频、下载与后台测速的影响需另行评估。
