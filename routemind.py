@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
+import errno
 import hmac
 import http.client
 import json
@@ -24,7 +25,17 @@ class Pipe:
         self.path = '\\\\.\\pipe\\' + name
 
     def makefile(self, mode):
-        return open(self.path, 'r+b', buffering=0)
+        # Back-to-back opens can hit ERROR_PIPE_BUSY, surfaced as EINVAL by
+        # the Windows CRT. Retry only the open, never replay a request.
+        for attempt in range(10):
+            try:
+                return open(self.path, 'r+b', buffering=0)
+            except OSError as error:
+                code = getattr(error, 'winerror', None)
+                busy = code == 231 or (code is None and error.errno == errno.EINVAL)
+                if not busy or attempt == 9:
+                    raise
+                time.sleep(0.05)
 
     def get(self, path):
         with http.client.HTTPResponse(self) as response:

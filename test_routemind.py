@@ -1,8 +1,31 @@
+import errno
 import sqlite3
 import unittest
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 import routemind as rm
+
+
+class PipeTests(unittest.TestCase):
+    @patch('routemind.time.sleep')
+    def test_busy_open_only(self, sleep):
+        pipe = rm.Pipe('fixture')
+        stream = object()
+        busy = OSError(errno.EINVAL, 'Invalid argument')
+        with patch('builtins.open', side_effect=[busy, stream]) as attempt:
+            self.assertIs(pipe.makefile('rb'), stream)
+            self.assertEqual(attempt.call_count, 2)
+            attempt.assert_called_with(pipe.path, 'r+b', buffering=0)
+        sleep.assert_called_once()
+        with patch('builtins.open', side_effect=busy) as attempt:
+            with self.assertRaises(OSError):
+                pipe.makefile('rb')
+            self.assertEqual(attempt.call_count, 10)
+        with patch('builtins.open', side_effect=PermissionError()) as attempt:
+            with self.assertRaises(PermissionError):
+                pipe.makefile('rb')
+            attempt.assert_called_once()
 
 
 class RankingTests(unittest.TestCase):
