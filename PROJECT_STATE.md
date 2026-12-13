@@ -1,29 +1,9 @@
-# PROJECT_STATE
+# RouteMind 24.1 项目检查点
 
-- Project: ALAXEE RouteMind
-- Updated: 2026-11-22
-- Stage: Project initiation / proposal drafted
-- Current goal: Establish a personal adaptive network measurement and routing system for Mihomo-compatible environments.
-- Current baseline target: Windows 11 + Clash Party 2.0.4 + Mihomo-compatible core.
-- Repository: Not yet created on GitHub (creation blocked by current tool access; see handoff note outside this file).
-- Branch / SHA: Not applicable; no remote repository exists yet.
+2026-12-13，Windows 单文件入口 `dist\RouteMind.exe`，构建和使用见 [README](README.md)。面板采用 Python/Tk，后台助手采用 Go，覆写基于同仓库 `baa18a6` 的 v24 版本。新脚本保留订阅设置的节点偏好，助手提供通用脚本，默认关闭助手直连竞速。
 
-## Completed
+本机验证环境为 Clash Party 2.0.5 和 `alpha-smart-6a80483`。面板通过 `MihomoParty\mihomo-*` 读取现有健康记录，合并普通节点和订阅提供方，忽略 Compatible 镜像。验收时 158 个成员中有 116 个达到当时的健康标准。Smart 的 `now` 字段无法代表每条连接的出口，面板展示可观测的分组选择。
 
-- Selected project name: ALAXEE RouteMind.
-- Drafted README, project proposal, architecture/data design, and phased roadmap.
-- Defined read-only-first integration, scenario-aware measurement, local-first data storage, shadow evaluation, and guarded route control.
+助手在活动监测中允许空闲连接进出，按接收增量让路。完整轮次分批提交，失败和暂停均支持恢复。网页竞速备用优先于下载池分配，内核不可用节点退出下载候选。安装更新会保留上一版本程序，卸载只清理助手程序及自启，用户数据保留在本地。
 
-## Next
-
-1. Create a private GitHub repository named `Alaxee-RouteMind`.
-2. Commit the initial documentation set.
-3. Run a read-only environment diagnosis of the installed Clash Party / Mihomo Smart Core.
-4. Confirm the exact local Controller API and data collection capabilities before implementing the adapter.
-
-## Safety constraints
-
-- Do not modify ALAXEE Start, Monitor, or Personal Intelligence repositories.
-- Do not modify Clash Party / Mihomo user configuration during Phase 0.
-- Do not trigger GitHub Actions as a required part of the initial work.
-- Do not store subscription URLs, node credentials, Controller secrets, or raw user traffic logs in Git.
+已完成 Go 测试、静态检查、Python 排名测试、JavaScript 规则测试、打包版界面读取、独立 Mihomo 动态规则刷新与本地七节点限速测试。安装回退使用临时文件和模拟启动验证。当前用户的登录自启、线上选路和实际公网提速未纳入测试。部署后可通过状态报告对比同批网页连接的 TLS 首次响应时间。
