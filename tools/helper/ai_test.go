@@ -34,25 +34,25 @@ func TestAIOnlyPinnedLeaves(t *testing.T) {
 	for _, typ := range []string{"", "Direct", "Smart", "Reject", "Selector", "LoadBalance", "Pass"} {
 		px := aiFixture()
 		px["second"] = ProxyInfo{Name: "second", Type: typ}
-		if _, ok := aiRouteFor(px, "Claude"); ok {
+		if _, ok := aiRouteFor(px, aiGroup); ok {
 			t.Fatalf("accepted %q", typ)
 		}
 	}
 	px := aiFixture()
 	px[aiGroup+"-备"] = px[aiGroup+"-主"]
-	if _, ok := aiRouteFor(px, "Claude"); ok {
+	if _, ok := aiRouteFor(px, aiGroup); ok {
 		t.Fatal("identical exits")
 	}
 	slot := px[aiGroup+"-备"]
 	slot.Now = "REJECT"
 	px[aiGroup+"-备"] = slot
-	if route, ok := aiRouteFor(px, "Claude"); !ok || route.backup != "" {
+	if route, ok := aiRouteFor(px, aiGroup); !ok || route.backup != "" {
 		t.Fatal("single pinned exit should work")
 	}
 	group := px[aiGroup]
 	group.Now = aiGroup + "-备"
 	px[aiGroup] = group
-	if _, ok := aiRouteFor(px, "Claude"); ok {
+	if _, ok := aiRouteFor(px, aiGroup); ok {
 		t.Fatal("must respect an active REJECT")
 	}
 	if !skipConn(ConnInfo{Chains: []string{"first", aiGroup + "-主", aiGroup}}) {
@@ -61,7 +61,7 @@ func TestAIOnlyPinnedLeaves(t *testing.T) {
 }
 
 func TestAIFailureStreak(t *testing.T) {
-	route, _ := aiRouteFor(aiFixture(), "Claude")
+	route, _ := aiRouteFor(aiFixture(), aiGroup)
 	var h aiHealth
 	var backup int
 	probe := func(slot, _ string) (int, bool) {
@@ -123,7 +123,7 @@ func TestAIController(t *testing.T) {
 					fmt.Fprintf(w, `{"providers":{"feed":{"vehicleType":"HTTP","proxies":[{"name":"second","type":"Http"}%s]}}}`, extra)
 				case base + "-主/delay":
 					probes.Add(1)
-					if r.URL.Query().Get("url") != aiTargets["Claude"] || r.URL.Query().Get("expected") != "200" {
+					if r.URL.Query().Get("url") != aiTargets[aiGroup] || r.URL.Query().Get("expected") != "200" {
 						t.Error("wrong test URL or expected status")
 					}
 					if scenario == "unknown" {
@@ -150,7 +150,7 @@ func TestAIController(t *testing.T) {
 					case "reconnected":
 						e.setController(nil)
 					}
-					fmt.Fprintf(w, `{"extra":{%q:{"history":[{"time":%q,"delay":%d}]}}}`, aiTargets["Claude"], stamp.Format(time.RFC3339Nano), delay)
+					fmt.Fprintf(w, `{"extra":{%q:{"history":[{"time":%q,"delay":%d}]}}}`, aiTargets[aiGroup], stamp.Format(time.RFC3339Nano), delay)
 				case base:
 					var body map[string]string
 					if r.Method != "PUT" || json.NewDecoder(r.Body).Decode(&body) != nil || body["name"] != aiGroup+"-备" {
@@ -184,8 +184,58 @@ func TestAIController(t *testing.T) {
 	}
 }
 
+func TestMagpieTransport(t *testing.T) {
+	for _, group := range []string{"RM-Magpie-Claude", "RM-Magpie-OpenAI"} {
+		px := aiFixture()
+		for _, suffix := range []string{"-主", "-备", "-v1"} {
+			px[group+suffix] = px[aiGroup+suffix]
+		}
+		px[group] = ProxyInfo{Type: "Selector", All: []string{group + "-主", group + "-备"}, Now: group + "-主"}
+		route, ok := aiRouteFor(px, group)
+		if !ok || route.group != group || !skipConn(ConnInfo{Chains: []string{"first", group}}) {
+			t.Fatal("Magpie selectors must be isolated from website routes")
+		}
+		var inbound ConnInfo
+		inbound.Metadata.InboundName = strings.ToLower(group)
+		inbound.Chains = []string{"first"}
+		if !skipConn(inbound) {
+			t.Fatal("missing group in chain did not isolate Magpie inbound")
+		}
+		target := aiTargets[group]
+		if !strings.HasPrefix(target, "https://api.") {
+			t.Fatal("expected API host")
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/proxies/" + route.current + "/delay":
+				if r.URL.Query().Get("url") != target || r.URL.Query().Get("expected") != "200-299/404/405" {
+					t.Error("unexpected Magpie probe")
+				}
+				fmt.Fprint(w, `{"delay":10}`)
+			case "/proxies/" + route.current:
+				fmt.Fprintf(w, `{"extra":{%q:{"history":[{"time":%q,"delay":0}]}}}`, target, time.Now().Format(time.RFC3339Nano))
+			default:
+				t.Error("unexpected backup probe after HTTP response")
+				w.WriteHeader(404)
+			}
+		}))
+		ctl := newHTTPCtl(srv.URL, "")
+		h := aiHealth{route: route, fails: 2}
+		delay, change := h.check(route, target, ctl.aiDelay)
+		srv.Close()
+		if delay != 0 || change || h.fails != 0 {
+			t.Fatal("HTTP status mismatch must break transport failure streak")
+		}
+	}
+}
+
 func TestAIOverrides(t *testing.T) {
 	handler := new(Heavy).ruleHandler()
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, httptest.NewRequest("GET", "/Magpie.js", nil))
+	if resp.Code != 200 || resp.Body.String() != magpieJS || !strings.Contains(magpieJS, "RM-Magpie-OpenAI") {
+		t.Fatal("missing Magpie override")
+	}
 	for _, service := range []string{"Claude", "OpenAI", "OpenCode"} {
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, httptest.NewRequest("GET", "/AI-"+service+".js", nil))

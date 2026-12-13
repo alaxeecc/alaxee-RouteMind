@@ -5,23 +5,64 @@ import ctypes
 import http.client
 import os
 from pathlib import Path
+import socket
 import ssl
+import struct
 from statistics import median
 import time
 
 import yaml
 
 
-def party_directory(pipe):
-    """Resolve portable installs from the process serving this specific pipe."""
+def core_pid(pipe):
     import msvcrt
 
     kernel = ctypes.WinDLL('kernel32')
     pid = ctypes.c_ulong()
     with pipe.makefile('rb') as stream:
         handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
-        if not kernel.GetNamedPipeServerProcessId(handle, ctypes.byref(pid)):
-            return None
+        if kernel.GetNamedPipeServerProcessId(handle, ctypes.byref(pid)):
+            return pid.value
+
+
+def core_listeners(pipe, ports):
+    """Only trust loopback listeners owned by the process serving the core pipe."""
+    pid = core_pid(pipe)
+    if not pid:
+        return set()
+    table = ctypes.WinDLL('iphlpapi').GetExtendedTcpTable
+    size = ctypes.c_ulong()
+    # AF_INET, TCP_TABLE_OWNER_PID_LISTENER. No connection addresses or active probes.
+    for _ in range(3):
+        buf = ctypes.create_string_buffer(size.value) if size.value else None
+        rc = table(buf, ctypes.byref(size), False, socket.AF_INET, 3, 0)
+        if rc == 122 and 0 < size.value <= 8 * 1024 * 1024:
+            continue  # ERROR_INSUFFICIENT_BUFFER, also possible if listeners changed
+        if rc or not buf or len(buf) < 4:
+            return set()
+        count, = struct.unpack_from('<I', buf)
+        if count > (len(buf) - 4) // 24:
+            return set()
+        found, conflicts = set(), set()
+        for i in range(count):
+            _, addr, raw, _, _, owner = struct.unpack_from('<I4sIIII', buf, 4 + i * 24)
+            port = socket.ntohs(raw & 0xffff)
+            if port not in ports or addr not in (b'\x7f\0\0\1', b'\0' * 4):
+                continue
+            if owner == pid and addr == b'\x7f\0\0\1' and port not in found:
+                found.add(port)
+            else:
+                conflicts.add(port)
+        return found - conflicts
+    return set()
+
+
+def party_directory(pipe):
+    """Resolve portable installs from the process serving this specific pipe."""
+    pid = core_pid(pipe)
+    if not pid:
+        return None
+    kernel = ctypes.WinDLL('kernel32')
     kernel.OpenProcess.restype = ctypes.c_void_p
     process = ctypes.c_void_p(kernel.OpenProcess(0x1000, False, pid))
     if not process:

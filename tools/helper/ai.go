@@ -14,9 +14,11 @@ import (
 // The user chooses the primary and backup nodes in Clash Party; the helper never
 // claims that a node is unrestricted and never changes an account or model.
 var aiTargets = map[string]string{
-	"Claude":   "https://claude.ai/robots.txt",
-	"OpenAI":   "https://chatgpt.com/robots.txt",
-	"OpenCode": "https://opencode.ai/robots.txt",
+	"RM-AI-Claude":     "https://claude.ai/robots.txt",
+	"RM-AI-OpenAI":     "https://chatgpt.com/robots.txt",
+	"RM-AI-OpenCode":   "https://opencode.ai/robots.txt",
+	"RM-Magpie-Claude": "https://api.anthropic.com/",
+	"RM-Magpie-OpenAI": "https://api.openai.com/",
 }
 
 type aiRoute struct {
@@ -26,15 +28,14 @@ type aiRoute struct {
 
 // Only the two leaf slots chosen in Clash Party may carry AI traffic. No Smart,
 // download pool, direct route or guessing from a subscription's node names.
-func aiRouteFor(px map[string]ProxyInfo, service string) (aiRoute, bool) {
-	name := "RM-AI-" + service
+func aiRouteFor(px map[string]ProxyInfo, name string) (aiRoute, bool) {
 	marker := px[name+"-v1"]
 	if marker.Type != "Selector" || !marker.Hidden || !slices.Equal(marker.All, []string{"REJECT"}) {
 		return aiRoute{}, false
 	}
 	g := px[name]
 	slots := []string{name + "-主", name + "-备"}
-	if aiTargets[service] == "" || g.Type != "Selector" || !slices.Equal(g.All, slots) || !slices.Contains(slots, g.Now) {
+	if aiTargets[name] == "" || g.Type != "Selector" || !slices.Equal(g.All, slots) || !slices.Contains(slots, g.Now) {
 		return aiRoute{}, false
 	}
 	if g.Now == slots[1] {
@@ -68,7 +69,12 @@ func aiRouteFor(px map[string]ProxyInfo, service string) (aiRoute, bool) {
 // Only a timeout or a failed URL test reported by the core counts as a failure.
 // A disconnected controller, unknown node or malformed reply is inconclusive.
 func (c *Ctl) aiDelay(node, target string) (int, bool) {
-	q := url.Values{"url": {target}, "timeout": {"5000"}, "expected": {"200"}}
+	expected := "200"
+	if strings.HasPrefix(node, "RM-Magpie-") {
+		// A public HEAD on an API root may have no resource or no HEAD handler.
+		expected = "200-299/404/405"
+	}
+	q := url.Values{"url": {target}, "timeout": {"5000"}, "expected": {expected}}
 	var result struct {
 		Delay int `json:"delay"`
 	}
@@ -99,9 +105,8 @@ func (c *Ctl) aiDelay(node, target string) (int, bool) {
 	if last.Delay == nil || last.Time.Before(started) || last.Time.After(time.Now()) {
 		return 0, false
 	}
-	if *last.Delay == 0 {
-		return 0, true
-	}
+	// A status mismatch (including 401/403/429) is neither a transport
+	// failure on the current slot nor a reason to accept the backup.
 	if int(*last.Delay) != result.Delay {
 		return 0, false
 	}
@@ -162,7 +167,7 @@ func (c *Ctl) aiSnapshot() (map[string]ProxyInfo, error) {
 		return nil, err
 	}
 	for service := range aiTargets {
-		if _, enabled := px["RM-AI-"+service+"-v1"]; enabled {
+		if _, enabled := px[service+"-v1"]; enabled {
 			return c.withProviders(px, true)
 		}
 	}

@@ -76,7 +76,7 @@ def helper_status():
     return f'助手报告 {stamp}    ·    暂无网页握手对比'
 
 
-def load(diagnose=False):
+def load(diagnose=False, inspect_ai=False):
     version, proxies, providers = rm.read_core()
     nodes = rm.inventory(proxies, providers)
     groups = {}
@@ -94,7 +94,13 @@ def load(diagnose=False):
             for row in rows:
                 row.speed = download.get(row.name, 0)
             groups[group['name']] = rows
-    result = version, proxies, groups, marker, helper_status()
+    ports = set() if inspect_ai else None
+    if inspect_ai and any('RM-Magpie-' + name + '-v1' in proxies for name in MAGPIE_PORTS):
+        try:
+            ports = rm.read_core(lambda pipe: diagnosis.core_listeners(pipe, MAGPIE_PORTS.values()))
+        except (OSError, RuntimeError, AttributeError):
+            pass  # An unavailable port check must not hide the main panel.
+    result = version, proxies, groups, marker, helper_status(), ports
     if not diagnose:
         return result
     try:
@@ -109,30 +115,38 @@ HELPER = Path(__file__).with_name('routemind-helper.exe')
 INSTALLED = DATA / HELPER.name
 OVERRIDE = 'http://127.0.0.1:47891/RouteMind.js'
 DNS_OFF = 'http://127.0.0.1:47891/DNS-off.js'
-AI_URLS = {
-    'Claude': 'http://127.0.0.1:47891/AI-Claude.js',
-    'OpenAI': 'http://127.0.0.1:47891/AI-OpenAI.js',
-    'OpenCode': 'http://127.0.0.1:47891/AI-OpenCode.js',
-}
+MAGPIE_URL = 'http://127.0.0.1:47891/Magpie.js'
+MAGPIE_PORTS = {'Claude': 47898, 'OpenAI': 47899}
 
 
-def ai_status(proxies, service, display):
-    group = 'RM-AI-' + service
-    if group + '-v1' not in proxies:
-        return '未检测到专线'
+def magpie_status(proxies, service, ports, display):
+    group = 'RM-Magpie-' + service
+    marker = proxies.get(group + '-v1')
+    if not proxies:
+        return '请检查 Clash Party 连接', False
+    if marker is None:
+        return '未检测到 Magpie 覆写，请导入并重载', False
     slots = [group + '-主', group + '-备']
-    active = proxies.get(group, {}).get('now')
-    if active not in slots:
-        return '请检查分组'
-    current = proxies.get(active, {}).get('now')
-    if not current:
-        return '请检查分组'
+    outer = proxies.get(group, {})
+    active = outer.get('now')
+    if (marker.get('type') != 'Selector' or not marker.get('hidden') or marker.get('all') != ['REJECT']
+            or outer.get('type') != 'Selector' or outer.get('all') != slots or active not in slots):
+        return '请检查分组并重载覆写', False
+    for slot in slots:
+        item = proxies.get(slot, {})
+        choices = item.get('all')
+        if (item.get('type') != 'Selector' or not isinstance(choices, list) or choices[:1] != ['REJECT']
+                or not item.get('now') or item['now'] not in choices):
+            return '请检查分组并重载覆写', False
+    if MAGPIE_PORTS[service] not in ports:
+        return '未确认核心监听，请检查端口冲突后刷新', False
+    current = proxies[active]['now']
     if current == 'REJECT':
-        return f'{active} 未选节点 · 拒绝连接'
+        return f'请在 {active} 选节点，当前拒绝连接', False
     other = slots[1 - slots.index(active)]
-    backup = proxies.get(other, {}).get('now')
-    tip = ' · 无独立备用' if not backup or backup in ('REJECT', current) else ''
-    return f'{active} · {display(active)}{tip}'
+    backup = proxies[other]['now']
+    tip = '，无独立备用' if backup in ('REJECT', current) else ''
+    return f'{active}：{display(active)}{tip}', True
 
 
 def running():
@@ -179,6 +193,8 @@ class Panel(tk.Tk):
         self.marker = 0
         self.rows = {}
         self.manager = None
+        self.ai_window = None
+        self.ai_ports = set()
         self.diagnostic = None
         self.snapshot = None
         self.operation = None
@@ -310,10 +326,11 @@ class Panel(tk.Tk):
         self.busy = True
         self.refresh.config(state='disabled', text='刷新中…')
         diagnose = self.diagnostic is not None
+        inspect_ai = bool(self.ai_window and self.ai_window.winfo_exists())
 
         def worker():
             try:
-                self.events.put(load(diagnose))
+                self.events.put(load(diagnose, inspect_ai))
             except Exception as exc:
                 self.events.put(exc)
 
@@ -332,6 +349,7 @@ class Panel(tk.Tk):
         self.pause.config(text='恢复测速' if PAUSE.exists() else '暂停测速',
                           state='normal' if installed() in PAUSE_VERSIONS else 'disabled')
         self.snapshot = None
+        self.ai_ports = set()
         if isinstance(result, Exception):
             self.groups = {}
             self.proxies = {}
@@ -343,10 +361,12 @@ class Panel(tk.Tk):
             self.group.set('')
             self.group.config(values=())
         else:
-            version, self.proxies, self.groups, self.marker, metrics = result[:5]
-            if self.diagnostic and len(result) == 6:
-                self.snapshot = result[5]
-            elif self.diagnostic:
+            version, self.proxies, self.groups, self.marker, metrics, ports = result[:6]
+            self.ai_ports = ports or set()
+            if self.diagnostic and len(result) == 7:
+                self.snapshot = result[6]
+            if ((self.diagnostic and self.snapshot is None) or
+                    (ports is None and self.ai_window and self.ai_window.winfo_exists())):
                 self.update_data()
             self.updated = time.strftime('%H:%M:%S')
             self.connection.config(text=f'{version}   ·   {self.updated} 更新')
@@ -449,46 +469,72 @@ class Panel(tk.Tk):
         self.draw()
 
     def ai_routes(self):
-        win = tk.Toplevel(self, bg=BG, padx=22, pady=18)
+        if self.ai_window and self.ai_window.winfo_exists():
+            self.ai_window.lift()
+            return
+        win = self.ai_window = tk.Toplevel(self, bg=BG, padx=22, pady=18)
         win.title('AI 专线')
         win.transient(self)
-        label(win, '固定 AI 出口', 14, TEAL, True).pack(fill='x')
-        label(win, '只导入你需要的服务。OpenCode 直连官方 API 时按实际服务商选路，\nOpenCode 卡片仅匹配 opencode.ai。自定义中转域名不在匹配范围内。').pack(fill='x', pady=8)
+        self.ai_ports = set()
+        title = tk.Frame(win, bg=BG)
+        title.pack(fill='x')
+        label(title, 'Magpie 供应商专线', 14, TEAL, True).pack(side='left')
         notice = label(win, fg='#884420')
-        notice.pack(fill='x')
-        label(win, '① 复制地址，在 Clash Party「覆写」导入，启用并重载（规则模式）。\n② 在「代理」中为对应的「-主」「-备」各选一个已确认可用的不同节点。\n③ 未选时默认 REJECT，备用可留空。更早命中的原有规则仍然优先。', fg=MUTED).pack(fill='x', pady=8)
+        notice.pack(fill='x', pady=(6, 0))
+        label(win, '1. 在 Clash Party「覆写」导入一次，启用并重载。').pack(fill='x', pady=(8, 2))
+        label(win, '2. 在「代理」为所需的 RM-Magpie 分组选择主节点，备用可留空。').pack(fill='x')
+        label(win, '3. 刷新状态，复制到 Magpie 对应供应商的「代理」，不要改 API 地址。').pack(fill='x', pady=(2, 10))
 
-        def copy_url(name, btn):
+        def copy_url(url, what):
             win.clipboard_clear()
-            win.clipboard_append(AI_URLS[name])
-            btn.config(text='已复制')
+            win.clipboard_append(url)
+            feedback.config(text=f'已复制{what}')
 
+        install = button(title, '复制覆写地址', lambda: copy_url(MAGPIE_URL, '覆写地址'), True)
         states = {}
-        for service in AI_URLS:
-            row = tk.Frame(win, bg=BG)
-            row.pack(fill='x', pady=4)
-            label(row, service, 11, TEAL, True).pack(side='left')
-            btn = button(row, '复制地址', None)
-            btn.config(command=lambda s=service, b=btn: copy_url(s, b))
-            state = label(row, fg=INK)
-            state.pack(side='right')
+        for service, port in MAGPIE_PORTS.items():
+            url = f'http://127.0.0.1:{port}'
+            row = tk.Frame(win, bg='white', padx=12, pady=8)
+            row.pack(fill='x', pady=1)
+            btn = button(row, '复制代理', lambda u=url, s=service: copy_url(u, s + ' 代理'), True)
+            info = tk.Frame(row, bg='white')
+            info.pack(side='left', fill='x', expand=True)
+            label(info, f'{service}     {url}', 11, INK, True).pack(fill='x')
+            state = label(info, fg=MUTED)
+            state.pack(fill='x', pady=(2, 0))
             states[service] = (state, btn)
+
+        label(win, 'DeepSeek、Qwen 和浏览器不变。仅对应供应商的模型、账号及密钥代理需继承。', fg=MUTED).pack(fill='x', pady=(10, 2))
+        label(win, '这里只核对本机入口和分组。网络可达不代表账号或地区获准使用。', fg=MUTED).pack(fill='x')
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill='x', pady=(10, 0))
+        refresh_btn = button(bar, '刷新状态', self.update_data)
+        button(bar, '助手管理', self.manage)
+        feedback = label(bar, fg=TEAL)
+        feedback.pack(side='left')
 
         def refresh():
             ready = installed() == VERSION and running()
-            notice.config(text=(f'请先在助手管理中升级并启动 {VERSION} 助手。' if not ready else
-                                '已暂停测速，暂不检测或切换。' if PAUSE.exists() else ''))
+            install.config(state='normal' if ready else 'disabled')
+            refresh_btn.config(state='disabled' if self.busy else 'normal', text='刷新中…' if self.busy else '刷新状态')
+            warnings = []
+            if not ready:
+                warnings.append(f'请先在助手管理中升级并启动 {VERSION} 助手。')
+            elif PAUSE.exists():
+                warnings.append('测速已暂停，专线不自动切换。')
+            if any('RM-AI-' + s + '-v1' in self.proxies for s in ('Claude', 'OpenAI', 'OpenCode')):
+                warnings.append('仅需 Magpie 时，请停用旧 AI 域名覆写，避免影响浏览器。')
+            notice.config(text='\n'.join(warnings) or '连续三次网络检测失败且备用通过才切换，不中断已有连接。',
+                          justify='left', fg='#884420' if warnings else MUTED)
             for service, (state, btn) in states.items():
-                btn.config(state='normal' if ready else 'disabled')
-                state.config(text=ai_status(self.proxies, service, self.route))
-            win.after(2000, refresh)
+                text, usable = magpie_status(self.proxies, service, self.ai_ports, self.route)
+                state.config(text=text, fg=TEAL if usable else '#884420')
+                btn.config(state='normal' if ready and usable and not self.busy else 'disabled')
+            win.after(1000, refresh)
 
+        if not self.busy:
+            self.update_data()
         refresh()
-        label(win, '每分钟检查服务网站 HTTPS 连通性。连续失败 3 次且备用检测成功才切换，\n不主动断开现有会话。网络可达不代表账号、地区或模型获得授权。', fg=MUTED).pack(fill='x', pady=10)
-        bar = tk.Frame(win, bg=BG)
-        bar.pack(fill='x')
-        button(bar, '刷新状态', self.update_data, True)
-        button(bar, '助手管理', self.manage)
 
     def diagnose(self):
         if self.diagnostic:
@@ -561,7 +607,7 @@ class Panel(tk.Tk):
             messagebox.showerror('打开失败', str(error), parent=self.manager)
 
     def execute(self, action):
-        if action == '--uninstall' and not messagebox.askyesno('卸载助手', '请先在 Clash Party 关闭 RouteMind、AI 专线及可选 DNS-off 覆写。\n确定停止助手并移除自启？本地历史会保留。', parent=self.manager):
+        if action == '--uninstall' and not messagebox.askyesno('卸载助手', '若使用 Magpie，请先恢复供应商代理。再关闭 RouteMind、AI 专线及 DNS-off 覆写。\n确定停止助手并移除自启？本地历史会保留。', parent=self.manager):
             return
         if not HELPER.exists():
             messagebox.showerror('缺少助手', '请运行打包好的 RouteMind.exe。', parent=self.manager)

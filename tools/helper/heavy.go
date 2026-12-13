@@ -211,14 +211,15 @@ func isIDMProcess(process string) bool {
 
 // skipConn：不参与统计的连接。
 func skipConn(c ConnInfo) bool {
-	if c.Metadata.InboundName == "rm-probe" || strings.HasPrefix(c.Metadata.InboundName, "rm-race") { // 测速、网页竞速自己出去的连接（浏览器那条另算）
+	inbound := c.Metadata.InboundName
+	if inbound == "rm-probe" || strings.HasPrefix(inbound, "rm-race") || strings.HasPrefix(inbound, "rm-magpie-") {
 		return true
 	}
 	if len(c.Chains) == 0 {
 		return true // 缺少路线链时无法归类，不能用于网站分档或连接保护
 	}
 	for _, ch := range c.Chains {
-		if ch == GroupProbe || ch == GroupDL || strings.HasPrefix(ch, "RM-AI-") {
+		if ch == GroupProbe || ch == GroupDL || strings.HasPrefix(ch, "RM-AI-") || strings.HasPrefix(ch, "RM-Magpie-") {
 			// 即使缺少进程名，也不能由网页保护关闭下载和 AI 会话。
 			return true
 		}
@@ -584,8 +585,8 @@ func writeRuleList(w http.ResponseWriter, list []string) {
 
 func (h *Heavy) ruleHandler() http.Handler {
 	mux := http.NewServeMux()
-	scripts := map[string]string{"/RouteMind.js": overrideJS, "/DNS-off.js": dnsOffJS}
-	for service := range aiTargets {
+	scripts := map[string]string{"/RouteMind.js": overrideJS, "/DNS-off.js": dnsOffJS, "/Magpie.js": magpieJS}
+	for _, service := range []string{"Claude", "OpenAI", "OpenCode"} {
 		scripts["/AI-"+service+".js"] = strings.Replace(aiJS, "__SERVICE__", service, 1)
 	}
 	for path, script := range scripts {

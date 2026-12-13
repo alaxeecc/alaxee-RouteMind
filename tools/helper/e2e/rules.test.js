@@ -296,4 +296,57 @@ for (const [service, domain] of Object.entries(services)) {
 }
 assert.strictEqual(combined.rules.filter(r => r.endsWith(',RM-AI-OpenCode')).length, 1)
 assert(!normal.rules.some(r => r.includes('RM-AI-')))
-console.log('v24 规则测试通过：保留原规则，独立 AI 专线优先于自动分流')
+const magpie = new Function(fs.readFileSync(path.join(__dirname, '../magpie.js'), 'utf8') + ';return main')()
+const magpiePorts = { Claude: 47898, OpenAI: 47899 }
+const userListener = { name: 'mine', port: '8000,9000-9010', type: 'mixed' }
+const input = { ...copy(original), listeners: [copy(userListener)] }
+for (const out of [magpie(main(copy(input))), main(magpie(copy(input)))]) {
+  assert.deepStrictEqual(out.rules, normal.rules)
+  assert.deepStrictEqual(out.dns, original.dns)
+  assert.deepStrictEqual(out.tun, original.tun)
+  assert.deepStrictEqual(out.listeners[0], userListener)
+  assert.deepStrictEqual(magpie(copy(out)), out)
+  assert.strictEqual(out.listeners.length, normal.listeners.length + 3)
+  for (const [service, port] of Object.entries(magpiePorts)) {
+    const group = 'RM-Magpie-' + service
+    const get = suffix => out['proxy-groups'].find(g => g.name === group + suffix)
+    assert.deepStrictEqual(out.listeners.find(l => l.port === port), {
+      name: group.toLowerCase(), port, type: 'mixed', listen: '127.0.0.1', proxy: group, udp: false
+    })
+    assert.deepStrictEqual(get('').proxies, [group + '-主', group + '-备'])
+    assert(get('-v1').hidden)
+    for (const suffix of ['-主', '-备']) {
+      assert.deepStrictEqual(get(suffix).proxies, ['REJECT', 'node'])
+      assert.strictEqual(get(suffix)['empty-fallback'], 'REJECT')
+    }
+  }
+}
+assert.deepStrictEqual(magpie(copy(original)).rules, original.rules)
+for (const out of [magpie(copy(combined)), ai('Claude')(magpie(copy(original)))]) {
+  assert(out['proxy-groups'].some(g => g.name === 'RM-AI-Claude'))
+  assert.strictEqual(out.listeners[0].proxy, 'RM-Magpie-Claude')
+  assert(!out.rules.some(r => r.includes('RM-Magpie-')))
+}
+const subOnly = magpie({ 'proxy-providers': { feed: {}, other: {} }, 'proxy-groups': [
+  { name: 'smart', type: 'smart', use: ['feed'], 'exclude-filter': 'REJECT' }
+] })
+assert.strictEqual(subOnly.listeners.length, 2)
+for (const g of subOnly['proxy-groups'].filter(g => /-(主|备)$/.test(g.name))) {
+  assert.deepStrictEqual(g.use, ['feed'])
+  assert.deepStrictEqual(g.proxies, ['REJECT'])
+  assert(!g['exclude-filter'])
+}
+for (const override of [
+  { listeners: {} }, { listeners: [null] }, { rules: 'bad' }, { proxies: {} }, { 'proxy-groups': [] },
+  { 'proxy-providers': [] }, { 'proxy-providers': { 'RM-Magpie-OpenAI-v1': {} } },
+  { 'proxy-groups': [...base['proxy-groups'], { name: 'RM-Magpie-OpenAI-备' }] },
+  { proxies: [...base.proxies, { name: 'RM-Magpie-Claude' }] },
+  { listeners: [{ name: 'rm-magpie-openai', port: 7654 }] },
+  ...[47898, '47899', '7/47899', '7,47897-47900'].map(port => ({ listeners: [{ name: 'mine', port }] })),
+  ...['mixed-port', 'port', 'socks-port', 'tproxy-port', 'redir-port'].map(key => ({ [key]: '47899' })),
+  { 'external-controller': '127.0.0.1:47898' }, { dns: { listen: ':47899' } }
+]) {
+  const invalid = { ...base, ...override }
+  assert.deepStrictEqual(magpie(copy(invalid)), invalid, '冲突或输入无效时两组必须一起跳过')
+}
+console.log('v24 规则测试通过：独立域名覆写与 Magpie 双入口互不改写')
