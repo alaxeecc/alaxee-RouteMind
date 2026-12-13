@@ -153,6 +153,13 @@ func newStreamCtlWithTimeout(desc string, open func(context.Context) (io.ReadWri
 	return &Ctl{base: "http://mihomo", rt: rt, Desc: desc}
 }
 
+type controllerError struct {
+	status int
+	text   string
+}
+
+func (e *controllerError) Error() string { return e.text }
+
 func (c *Ctl) do(method, path string, in, out any) error {
 	var body io.Reader
 	if in != nil {
@@ -176,7 +183,7 @@ func (c *Ctl) do(method, path string, in, out any) error {
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("%s %s: HTTP %d %s", method, path, resp.StatusCode, strings.TrimSpace(string(b)))
+		return &controllerError{resp.StatusCode, fmt.Sprintf("%s %s: HTTP %d %s", method, path, resp.StatusCode, strings.TrimSpace(string(b)))}
 	}
 	if out != nil {
 		dec := json.NewDecoder(resp.Body)
@@ -234,6 +241,11 @@ func (c *Ctl) Proxies() (map[string]ProxyInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	return c.withProviders(proxies, false)
+}
+
+// AI selectors must not confuse two providers' identically named exits.
+func (c *Ctl) withProviders(proxies map[string]ProxyInfo, strict bool) (map[string]ProxyInfo, error) {
 	var pv struct {
 		Providers map[string]struct {
 			VehicleType string      `json:"vehicleType"`
@@ -255,6 +267,8 @@ func (c *Ctl) Proxies() (map[string]ProxyInfo, error) {
 			if _, exists := proxies[n.Name]; !exists {
 				n.Provider = pname
 				proxies[n.Name] = n
+			} else if strict {
+				proxies[n.Name] = ProxyInfo{} // ambiguous: not eligible for automatic switching
 			}
 		}
 	}

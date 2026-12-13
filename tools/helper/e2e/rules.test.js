@@ -256,4 +256,44 @@ const priorDynamic = priorOut.rules.findIndex(x => /^RULE-SET,rm-heavy,/i.test(x
 const priorUser = priorOut.rules.indexOf('DOMAIN-SUFFIX,example.test,DIRECT')
 assert(priorDynamic >= 0 && priorDynamic < priorUser, '不猜测既有动态规则来源，也不自动重排旧生成配置')
 // 这里只验证生成列表顺序；动态规则匹配、空列表刷新后新连接的实际落点需由 Mihomo 联调验证。
-console.log('v24 规则测试通过：保留输入顺序、自动规则置于通用兜底前；provider 冲突 fail closed，不新增固定后缀')
+const aiTemplate = fs.readFileSync(path.join(__dirname, '../ai.js'), 'utf8')
+const ai = service => new Function(aiTemplate.replace('__SERVICE__', service) + ';return main')()
+const services = { Claude: 'claude.ai', OpenAI: 'openai.com', OpenCode: 'opencode.ai' }
+const combined = copy(original)
+for (const [service, domain] of Object.entries(services)) {
+  const apply = ai(service)
+  const group = 'RM-AI-' + service
+  const rule = `DOMAIN-SUFFIX,${domain},${group}`
+  const explicit = `DOMAIN,custom.${domain},DIRECT`
+  const input = { ...copy(original), rules: [explicit, 'MATCH,PROXY'] }
+  for (const out of [apply(main(copy(input))), main(apply(copy(input)))]) {
+    assert.strictEqual(out.rules[0], explicit)
+    const pos = out.rules.indexOf(rule)
+    assert(pos > 0)
+    assert(out.rules.every((r, i) => !/^(RULE-SET,rm-|AND,|MATCH,|GEOSITE,geolocation-!cn,)/.test(r) || i > pos))
+    assert.deepStrictEqual(out.rules.filter(r => !r.endsWith(',' + group)), [explicit, ...normal.rules])
+    assert.deepStrictEqual(apply(copy(out)), out)
+    assert.deepStrictEqual(out.dns, original.dns)
+    assert.deepStrictEqual(out.tun, original.tun)
+  }
+  apply(combined)
+  assert(combined.rules.includes(rule))
+  const feed = copy(base)
+  feed['proxy-providers'] = { subscription: {}, unused: {} }
+  feed['proxy-groups'][0] = { type: 'smart', name: 'feed', use: ['subscription'], 'exclude-filter': 'REJECT' }
+  const slots = apply(feed)['proxy-groups'].filter(g => g.name === group + '-主' || g.name === group + '-备')
+  assert.strictEqual(slots.length, 2)
+  for (const slot of slots) {
+    assert.deepStrictEqual(slot.proxies, ['REJECT'])
+    assert.deepStrictEqual(slot.use, ['subscription'])
+    assert(!slot['exclude-filter'])
+  }
+  const collision = copy(base)
+  collision['proxy-groups'].push({ name: group + '-主', type: 'select', proxies: ['DIRECT'] })
+  for (const bad of [null, {}, collision, { ...base, rules: {} }, { ...base, 'proxy-groups': [] }]) {
+    assert.deepStrictEqual(apply(copy(bad)), bad)
+  }
+}
+assert.strictEqual(combined.rules.filter(r => r.endsWith(',RM-AI-OpenCode')).length, 1)
+assert(!normal.rules.some(r => r.includes('RM-AI-')))
+console.log('v24 规则测试通过：保留原规则，独立 AI 专线优先于自动分流')

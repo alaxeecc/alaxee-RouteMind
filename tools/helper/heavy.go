@@ -218,8 +218,8 @@ func skipConn(c ConnInfo) bool {
 		return true // 缺少路线链时无法归类，不能用于网站分档或连接保护
 	}
 	for _, ch := range c.Chains {
-		if ch == GroupProbe || ch == GroupDL {
-			// 即使缺少进程名，下载分组的连接也不能交给网页保护关闭。
+		if ch == GroupProbe || ch == GroupDL || strings.HasPrefix(ch, "RM-AI-") {
+			// 即使缺少进程名，也不能由网页保护关闭下载和 AI 会话。
 			return true
 		}
 	}
@@ -584,7 +584,11 @@ func writeRuleList(w http.ResponseWriter, list []string) {
 
 func (h *Heavy) ruleHandler() http.Handler {
 	mux := http.NewServeMux()
-	for path, script := range map[string]string{"/RouteMind.js": overrideJS, "/DNS-off.js": dnsOffJS} {
+	scripts := map[string]string{"/RouteMind.js": overrideJS, "/DNS-off.js": dnsOffJS}
+	for service := range aiTargets {
+		scripts["/AI-"+service+".js"] = strings.Replace(aiJS, "__SERVICE__", service, 1)
+	}
+	for path, script := range scripts {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")

@@ -24,8 +24,8 @@ import updater
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
 FONT = 'Microsoft YaHei UI'
-VERSION = '24.4'
-AB_VERSIONS = ('24.2', '24.3', VERSION)
+VERSION = '24.5'
+AB_VERSIONS = ('24.2', '24.3', '24.4', VERSION)
 PAUSE_VERSIONS = ('24.1', *AB_VERSIONS)
 
 
@@ -109,6 +109,30 @@ HELPER = Path(__file__).with_name('routemind-helper.exe')
 INSTALLED = DATA / HELPER.name
 OVERRIDE = 'http://127.0.0.1:47891/RouteMind.js'
 DNS_OFF = 'http://127.0.0.1:47891/DNS-off.js'
+AI_URLS = {
+    'Claude': 'http://127.0.0.1:47891/AI-Claude.js',
+    'OpenAI': 'http://127.0.0.1:47891/AI-OpenAI.js',
+    'OpenCode': 'http://127.0.0.1:47891/AI-OpenCode.js',
+}
+
+
+def ai_status(proxies, service, display):
+    group = 'RM-AI-' + service
+    if group + '-v1' not in proxies:
+        return '未检测到专线'
+    slots = [group + '-主', group + '-备']
+    active = proxies.get(group, {}).get('now')
+    if active not in slots:
+        return '请检查分组'
+    current = proxies.get(active, {}).get('now')
+    if not current:
+        return '请检查分组'
+    if current == 'REJECT':
+        return f'{active} 未选节点 · 拒绝连接'
+    other = slots[1 - slots.index(active)]
+    backup = proxies.get(other, {}).get('now')
+    tip = ' · 无独立备用' if not backup or backup in ('REJECT', current) else ''
+    return f'{active} · {display(active)}{tip}'
 
 
 def running():
@@ -219,6 +243,7 @@ class Panel(tk.Tk):
         if getattr(sys, 'frozen', False):
             self.update_button = button(footer, f'{VERSION} · 检查更新', self.update_panel)
             self.after(1500, lambda: self.update_panel(automatic=True))
+        button(footer, 'AI 专线', self.ai_routes)
         self.note = label(footer, fg=MUTED)
         self.note.pack(side='left', fill='x', expand=True)
         self.after(20, self.update_data)
@@ -423,6 +448,48 @@ class Panel(tk.Tk):
         self.pause.config(text='恢复测速' if PAUSE.exists() else '暂停测速')
         self.draw()
 
+    def ai_routes(self):
+        win = tk.Toplevel(self, bg=BG, padx=22, pady=18)
+        win.title('AI 专线')
+        win.transient(self)
+        label(win, '固定 AI 出口', 14, TEAL, True).pack(fill='x')
+        label(win, '只导入你需要的服务。OpenCode 直连官方 API 时按实际服务商选路，\nOpenCode 卡片仅匹配 opencode.ai。自定义中转域名不在匹配范围内。').pack(fill='x', pady=8)
+        notice = label(win, fg='#884420')
+        notice.pack(fill='x')
+        label(win, '① 复制地址，在 Clash Party「覆写」导入，启用并重载（规则模式）。\n② 在「代理」中为对应的「-主」「-备」各选一个已确认可用的不同节点。\n③ 未选时默认 REJECT，备用可留空。更早命中的原有规则仍然优先。', fg=MUTED).pack(fill='x', pady=8)
+
+        def copy_url(name, btn):
+            win.clipboard_clear()
+            win.clipboard_append(AI_URLS[name])
+            btn.config(text='已复制')
+
+        states = {}
+        for service in AI_URLS:
+            row = tk.Frame(win, bg=BG)
+            row.pack(fill='x', pady=4)
+            label(row, service, 11, TEAL, True).pack(side='left')
+            btn = button(row, '复制地址', None)
+            btn.config(command=lambda s=service, b=btn: copy_url(s, b))
+            state = label(row, fg=INK)
+            state.pack(side='right')
+            states[service] = (state, btn)
+
+        def refresh():
+            ready = installed() == VERSION and running()
+            notice.config(text=(f'请先在助手管理中升级并启动 {VERSION} 助手。' if not ready else
+                                '已暂停测速，暂不检测或切换。' if PAUSE.exists() else ''))
+            for service, (state, btn) in states.items():
+                btn.config(state='normal' if ready else 'disabled')
+                state.config(text=ai_status(self.proxies, service, self.route))
+            win.after(2000, refresh)
+
+        refresh()
+        label(win, '每分钟检查服务网站 HTTPS 连通性。连续失败 3 次且备用检测成功才切换，\n不主动断开现有会话。网络可达不代表账号、地区或模型获得授权。', fg=MUTED).pack(fill='x', pady=10)
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill='x')
+        button(bar, '刷新状态', self.update_data, True)
+        button(bar, '助手管理', self.manage)
+
     def diagnose(self):
         if self.diagnostic:
             self.diagnostic.lift()
@@ -494,7 +561,7 @@ class Panel(tk.Tk):
             messagebox.showerror('打开失败', str(error), parent=self.manager)
 
     def execute(self, action):
-        if action == '--uninstall' and not messagebox.askyesno('卸载助手', '请先在 Clash Party 关闭 RouteMind 及可选 DNS-off 覆写。\n确定停止助手并移除自启？本地历史会保留。', parent=self.manager):
+        if action == '--uninstall' and not messagebox.askyesno('卸载助手', '请先在 Clash Party 关闭 RouteMind、AI 专线及可选 DNS-off 覆写。\n确定停止助手并移除自启？本地历史会保留。', parent=self.manager):
             return
         if not HELPER.exists():
             messagebox.showerror('缺少助手', '请运行打包好的 RouteMind.exe。', parent=self.manager)

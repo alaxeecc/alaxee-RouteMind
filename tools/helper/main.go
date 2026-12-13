@@ -41,7 +41,7 @@ const title = "RouteMind 测速助手"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "24.4"
+const Version = "24.5"
 
 func main() {
 	var (
@@ -179,6 +179,7 @@ func runBackground(cfg Config, once bool) {
 			go dr.Run(ctx)
 		}
 		go h.Run(ctx)
+		go e.watchAI(ctx)
 		e.statusExtra = func() string {
 			ctl := e.controller()
 			if ctl == nil {
@@ -211,7 +212,7 @@ func interactive(cfg Config, self string) {
 		case 1:
 			openStatus(cfg)
 		case 2:
-			if messageBox(title, "请先关闭 RouteMind 覆写。确定卸载助手吗？", true) {
+			if messageBox(title, "请先关闭 RouteMind、AI 专线及 DNS-off 覆写。确定卸载助手吗？", true) {
 				doUninstall(cfg, self)
 			}
 		}

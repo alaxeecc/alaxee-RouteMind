@@ -19,6 +19,9 @@ var overrideJS string
 //go:embed DNS-off.js
 var dnsOffJS string
 
+//go:embed ai.js
+var aiJS string
+
 // OverrideVersion：内置覆写的版本（和 override.js 里的 OVERRIDE_VERSION 一致，测试检查）。
 const OverrideVersion = 24
 

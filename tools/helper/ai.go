@@ -1,0 +1,216 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Public endpoints only. HTTPS reachability says nothing about account/model access.
+// The user chooses the primary and backup nodes in Clash Party; the helper never
+// claims that a node is unrestricted and never changes an account or model.
+var aiTargets = map[string]string{
+	"Claude":   "https://claude.ai/robots.txt",
+	"OpenAI":   "https://chatgpt.com/robots.txt",
+	"OpenCode": "https://opencode.ai/robots.txt",
+}
+
+type aiRoute struct {
+	group, current, other, node, backup string
+	providers                           [2]string
+}
+
+// Only the two leaf slots chosen in Clash Party may carry AI traffic. No Smart,
+// download pool, direct route or guessing from a subscription's node names.
+func aiRouteFor(px map[string]ProxyInfo, service string) (aiRoute, bool) {
+	name := "RM-AI-" + service
+	marker := px[name+"-v1"]
+	if marker.Type != "Selector" || !marker.Hidden || !slices.Equal(marker.All, []string{"REJECT"}) {
+		return aiRoute{}, false
+	}
+	g := px[name]
+	slots := []string{name + "-主", name + "-备"}
+	if aiTargets[service] == "" || g.Type != "Selector" || !slices.Equal(g.All, slots) || !slices.Contains(slots, g.Now) {
+		return aiRoute{}, false
+	}
+	if g.Now == slots[1] {
+		slots[0], slots[1] = slots[1], slots[0]
+	}
+	var nodes [2]string
+	for i, slot := range slots {
+		s := px[slot]
+		if s.Type != "Selector" || len(s.All) == 0 || s.All[0] != "REJECT" || !slices.Contains(s.All, s.Now) {
+			return aiRoute{}, false
+		}
+		if s.Now == "REJECT" {
+			continue
+		}
+		n := px[s.Now]
+		if n.Name != s.Now || n.All != nil || strings.HasPrefix(s.Now, "RM-") {
+			return aiRoute{}, false
+		}
+		switch strings.ToLower(n.Type) {
+		case "", "direct", "reject", "rejectdrop", "reject-drop", "pass", "passrule", "compatible", "dns", "smart", "selector", "fallback", "urltest", "loadbalance":
+			return aiRoute{}, false
+		}
+		nodes[i] = s.Now
+	}
+	if nodes[0] == "" || nodes[0] == nodes[1] {
+		return aiRoute{}, false
+	}
+	return aiRoute{name, slots[0], slots[1], nodes[0], nodes[1], [2]string{px[nodes[0]].Provider, px[nodes[1]].Provider}}, true
+}
+
+// Only a timeout or a failed URL test reported by the core counts as a failure.
+// A disconnected controller, unknown node or malformed reply is inconclusive.
+func (c *Ctl) aiDelay(node, target string) (int, bool) {
+	q := url.Values{"url": {target}, "timeout": {"5000"}, "expected": {"200"}}
+	var result struct {
+		Delay int `json:"delay"`
+	}
+	path := "/proxies/" + url.PathEscape(node)
+	started := time.Now()
+	if err := c.do("GET", path+"/delay?"+q.Encode(), nil, &result); err != nil {
+		var failure *controllerError
+		return 0, errors.As(err, &failure) && (failure.status == http.StatusServiceUnavailable || failure.status == http.StatusGatewayTimeout)
+	}
+	// Mihomo returns a positive delay even for a 403. Only the URL-specific
+	// history records whether the expected HTTP status was actually received.
+	var slot struct {
+		Extra map[string]struct {
+			History []struct {
+				Time  time.Time `json:"time"`
+				Delay *uint16   `json:"delay"`
+			} `json:"history"`
+		} `json:"extra"`
+	}
+	if result.Delay <= 0 || c.do("GET", path, nil, &slot) != nil {
+		return 0, false
+	}
+	history := slot.Extra[target].History
+	if len(history) == 0 {
+		return 0, false
+	}
+	last := history[len(history)-1]
+	if last.Delay == nil || last.Time.Before(started) || last.Time.After(time.Now()) {
+		return 0, false
+	}
+	if *last.Delay == 0 {
+		return 0, true
+	}
+	if int(*last.Delay) != result.Delay {
+		return 0, false
+	}
+	return result.Delay, true
+}
+
+type aiHealth struct {
+	route aiRoute
+	fails int
+}
+
+func (h *aiHealth) check(route aiRoute, target string, probe func(string, string) (int, bool)) (int, bool) {
+	if h.route != route {
+		*h = aiHealth{route: route}
+	}
+	// Provider-only nodes may not have their own controller endpoint. Test the
+	// pinned slot, never the outer group (which could change mid-check).
+	delay, known := probe(route.current, target)
+	if !known || delay > 0 {
+		h.fails = 0
+		return delay, false
+	}
+	h.fails++
+	if h.fails < 3 || route.backup == "" {
+		return 0, false
+	}
+	backup, ok := probe(route.other, target)
+	return 0, ok && backup > 0
+}
+
+func (e *Engine) watchAI(ctx context.Context) {
+	health := map[string]*aiHealth{}
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	var previous *Ctl
+	for {
+		ctl := e.controller()
+		if ctl != previous {
+			clear(health)
+			previous = ctl
+		}
+		if ctl == nil || e.paused() {
+			clear(health)
+		} else {
+			e.checkAI(ctx, ctl, health)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (c *Ctl) aiSnapshot() (map[string]ProxyInfo, error) {
+	px, err := c.BaseProxies()
+	if err != nil {
+		return nil, err
+	}
+	for service := range aiTargets {
+		if _, enabled := px["RM-AI-"+service+"-v1"]; enabled {
+			return c.withProviders(px, true)
+		}
+	}
+	return nil, nil // No opt-in: skip the subscription query and all network tests.
+}
+
+func (e *Engine) checkAI(ctx context.Context, ctl *Ctl, health map[string]*aiHealth) {
+	px, err := ctl.aiSnapshot()
+	if err != nil {
+		clear(health)
+		return
+	}
+	for service, target := range aiTargets {
+		if ctx.Err() != nil || e.paused() || e.controller() != ctl {
+			clear(health)
+			return
+		}
+		route, ok := aiRouteFor(px, service)
+		if !ok {
+			delete(health, service)
+			continue
+		}
+		h := health[service]
+		if h == nil {
+			h = new(aiHealth)
+			health[service] = h
+		}
+		delay, change := h.check(route, target, ctl.aiDelay)
+		if delay > 0 {
+			e.logf("AI %s：当前路径 HTTPS %d ms", service, delay)
+		} else if h.fails > 0 {
+			e.logf("AI %s：当前路径连续 %d 次检测失败", service, h.fails)
+		}
+		if !change {
+			continue
+		}
+		// The user or a profile reload may have changed either slot during the tests.
+		fresh, err := ctl.aiSnapshot()
+		now, valid := aiRouteFor(fresh, service)
+		if err != nil || !valid || now != route || ctx.Err() != nil || e.paused() || e.controller() != ctl {
+			delete(health, service)
+			continue
+		}
+		if err := ctl.Select(route.group, route.other); err == nil {
+			delete(health, service)
+			e.logf("AI %s：新连接已切换到 %s", service, route.other)
+		} else {
+			e.logf("AI %s：切换失败，请检查核心分组", service)
+		}
+	}
+}
