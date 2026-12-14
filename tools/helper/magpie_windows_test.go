@@ -290,21 +290,37 @@ func TestMagpieCore(t *testing.T) {
 	request(47899, origin.URL, "openai")
 	ordinary()
 	t.Log("unhealthy candidate blocked; third failure switched only Claude to file-provider backup")
-	// A recovered node can win on quality after the cooldown, without an outage.
+	// A faster node may win, but only after the exit has stayed stable for a
+	// long stretch. Nothing may move inside that window.
 	clock := e.now()
 	e.now = func() time.Time { return clock }
 	backup.slow.Store(true)
-	for i := 1; i <= 10; i++ {
-		clock = clock.Add(time.Minute)
-		want := "backup"
-		if i == 10 {
-			want = "primary"
+	switched := false
+	for i := 1; i <= 14; i++ {
+		clock = clock.Add(3 * time.Minute)
+		primary.status.Store(204)
+		e.checkAI(ctx, ctl, health)
+		px, err := ctl.aiSnapshot()
+		if err != nil {
+			t.Fatal(err)
 		}
-		round(204, 0, want)
+		got := px[claude+aiAuto].Now
+		if !switched && got == "primary" {
+			if i < 10 {
+				t.Fatalf("moved the exit after %d minutes of stability", (i-1)*3)
+			}
+			switched = true
+		}
+		if switched && got != "primary" {
+			t.Fatal("reverted after a quality switch")
+		}
+	}
+	if !switched {
+		t.Fatal("a stable fast node never won")
 	}
 	request(47898, origin.URL, "primary")
 	ordinary()
-	t.Log("recovered node won after cooldown; ordinary paths unchanged")
+	t.Log("exit kept through the stability window; faster node won only after it")
 	if edge != nil {
 		edge.resume(t, "switched")
 		edge.checkpoint(t, "after-switch")

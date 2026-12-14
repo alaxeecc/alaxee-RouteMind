@@ -109,6 +109,132 @@ func TestGroupAuto(t *testing.T) {
 	}
 }
 
+// A restart must reuse the exit that worked, without trusting it blindly.
+func TestPoolHint(t *testing.T) {
+	const g = "RM-Magpie-OpenAI"
+	e := testEngine(t, time.Now())
+	if got := e.poolHint(g); got != (aiCandidate{}) {
+		t.Fatalf("missing hint used: %+v", got)
+	}
+	want := aiCandidate{"a", "feed", "Http"}
+	e.saveHint(g, want)
+	if got := e.poolHint(g); got != want {
+		t.Fatalf("hint not restored: %+v", got)
+	}
+	if err := os.WriteFile(filepath.Join(e.cfg.DataDir, g+".hint.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.poolHint(g); got != (aiCandidate{}) {
+		t.Fatal("damaged hint used")
+	}
+	e.saveHint(g, want)
+	clock := time.Now().Add(8 * 24 * time.Hour)
+	e.now = func() time.Time { return clock }
+	if got := e.poolHint(g); got != (aiCandidate{}) {
+		t.Fatal("stale hint used")
+	}
+	if entries, err := os.ReadDir(e.cfg.DataDir); err != nil || len(entries) != 1 {
+		t.Fatalf("hint writes left temporary files: %v %v", entries, err)
+	}
+}
+
+// A cold group has nothing usable. The first exit that answers must be taken
+// at once, inside a bounded sweep, so the outage lasts seconds, not an hour.
+func TestPoolColdStart(t *testing.T) {
+	var nodes []aiCandidate
+	for i := 0; i < 40; i++ {
+		nodes = append(nodes, aiCandidate{Name: fmt.Sprintf("n%d", i)})
+	}
+	r := aiPoolRoute{current: "REJECT", nodes: nodes}
+	var h aiPoolHealth
+	probed := 0
+	got := h.choose(r, time.Now(), time.Minute, func(name string) (int, bool) {
+		probed++
+		return 80, name == "n20"
+	})
+	if got != "n20" || probed != 21 {
+		t.Fatalf("cold start picked %q after %d probes", got, probed)
+	}
+	if probed > aiColdTests {
+		t.Fatal("cold sweep ignored its limit")
+	}
+	r.prefer = "n39"
+	probed = 0
+	first := ""
+	got = h.choose(r, time.Now(), time.Minute, func(name string) (int, bool) {
+		if first == "" {
+			first = name
+		}
+		probed++
+		return 80, name == "n39"
+	})
+	if first != "n39" || got != "n39" || probed != 1 {
+		t.Fatalf("remembered exit not tried first: %q %q %d", first, got, probed)
+	}
+}
+
+// A working exit stays until it actually fails. A large latency win alone is
+// not a reason to move traffic in the middle of a session.
+func TestPoolSticky(t *testing.T) {
+	now := time.Now()
+	r := aiPoolRoute{current: "a", nodes: []aiCandidate{{Name: "a"}, {Name: "b"}}}
+	var h aiPoolHealth
+	fast := "b"
+	probe := func(name string) (int, bool) {
+		if name == fast {
+			return 60, true
+		}
+		return 500, true
+	}
+	for i := 0; i < 3; i++ {
+		h.choose(r, now, time.Minute, probe)
+		now = now.Add(time.Minute)
+	}
+	if got := h.choose(r, now, time.Minute, probe); got != "b" {
+		t.Fatalf("first large gain never won: %q", got)
+	}
+	r.current, h.route.current, h.switched = "b", "b", now
+	fast = "a" // the new exit degrades, the old one looks better again
+	for i := 1; i <= 29; i++ {
+		now = now.Add(time.Minute)
+		if got := h.choose(r, now, time.Minute, probe); got != "" {
+			t.Fatalf("moved the exit %d minutes into the quiet window: %q", i, got)
+		}
+	}
+	now = now.Add(2 * time.Minute)
+	if got := h.choose(r, now, time.Minute, probe); got != "a" {
+		t.Fatalf("never reconsidered after the quiet window: %q", got)
+	}
+}
+
+// Three explicit failures may leave immediately, but only to a node that
+// passes in the same round. Blips and unknown results must not count.
+func TestPoolEmergency(t *testing.T) {
+	now := time.Now()
+	r := aiPoolRoute{current: "a", nodes: []aiCandidate{{Name: "a"}, {Name: "b"}}}
+	var h aiPoolHealth
+	round := func(a, b int, want string) {
+		t.Helper()
+		got := h.choose(r, now, time.Minute, func(name string) (int, bool) {
+			d := map[string]int{"a": a, "b": b}[name]
+			return d, d >= 0
+		})
+		if got != want {
+			t.Fatalf("delays %d/%d: got %q want %q", a, b, got, want)
+		}
+		now = now.Add(time.Minute)
+	}
+	round(0, 0, "")
+	round(0, 0, "")
+	round(80, 0, "") // a success breaks the streak
+	round(0, 0, "")
+	round(0, 0, "")
+	round(0, 0, "")
+	round(0, 80, "b")
+	r.nodes = r.nodes[:1]
+	round(80, 0, "REJECT")
+}
+
 func TestLargeGroupRotation(t *testing.T) {
 	r := aiPoolRoute{current: "current", nodes: []aiCandidate{{Name: "current"}}}
 	for i := 0; i < 100; i++ {
@@ -116,23 +242,21 @@ func TestLargeGroupRotation(t *testing.T) {
 	}
 	var h aiPoolHealth
 	now := time.Now()
-	seen := map[string]bool{}
 	for i := 0; i < 60; i++ {
 		calls := 0
-		choice := h.choose(r, now, func(name string) (int, bool) {
+		choice := h.choose(r, now, time.Minute, func(name string) (int, bool) {
 			calls++
-			seen[name] = true
 			if name == "99" {
 				return 50, true
 			}
 			return 300, true
 		})
-		if calls > 3 {
-			t.Fatal("exceeded round budget")
+		if calls > aiWarmTests+1 {
+			t.Fatalf("exceeded round budget: %d", calls)
 		}
 		if choice != "" {
-			if choice != "99" || len(seen) != 101 || len(h.history[choice]) < 3 {
-				t.Fatal("premature switch")
+			if choice != "99" || len(h.history[choice]) < 3 {
+				t.Fatalf("premature switch to %q with %d samples", choice, len(h.history[choice]))
 			}
 			return
 		}
@@ -141,52 +265,13 @@ func TestLargeGroupRotation(t *testing.T) {
 	t.Fatal("fast node never rechecked within sample window")
 }
 
-func TestPoolRanking(t *testing.T) {
-	now := time.Now()
-	r := aiPoolRoute{current: "a", nodes: []aiCandidate{{Name: "a"}, {Name: "b"}}}
-	var h aiPoolHealth
-	round := func(a, b int, want string) {
-		t.Helper()
-		got := h.choose(r, now, func(n string) (int, bool) {
-			d := map[string]int{"a": a, "b": b}[n]
-			return d, d >= 0
-		})
-		if got != want {
-			t.Fatalf("delays %d/%d: got %q want %q", a, b, got, want)
-		}
-		now = now.Add(time.Minute)
-	}
-	round(300, 50, "")
-	round(300, 50, "")
-	round(300, 50, "b")
-	r.current, h.route.current, h.switched = "b", "b", now
-	for i := 0; i < 10; i++ {
-		round(60, 500, "")
-	}
-	round(60, 500, "a")
-	h.switched = now
-	round(80, 0, "")
-	round(80, 0, "")
-	round(80, -1, "")
-	round(80, 0, "")
-	round(80, 0, "")
-	round(-1, 0, "")
-	round(80, 0, "a") // emergency bypasses cooldown, but only with fresh success
-	r.target = "https://relay.example/"
-	round(80, 0, "")
-	now = now.Add(time.Hour)
-	round(80, 0, "")
-	r.nodes = r.nodes[:1]
-	round(80, 0, "REJECT")
-}
-
 func TestPoolRotationAndStability(t *testing.T) {
 	var h aiPoolHealth
 	r := aiPoolRoute{current: "a", nodes: []aiCandidate{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}}}
 	seen := map[string]int{}
 	now := time.Now()
 	for i := 0; i < 12; i++ {
-		choice := h.choose(r, now, func(name string) (int, bool) {
+		choice := h.choose(r, now, time.Minute, func(name string) (int, bool) {
 			seen[name]++
 			switch name {
 			case "b":

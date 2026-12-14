@@ -6,6 +6,19 @@ import (
 	"time"
 )
 
+const (
+	// Warm cycles keep browsing traffic on the probe channel; a cold start may
+	// sweep much harder, because nothing usable is selected yet.
+	aiWarmTests  = 2
+	aiColdTests  = 24
+	aiFailStreak = 3
+	// A working exit must survive a long stable stretch. Latency alone is not a
+	// reason to move AI traffic: every switch changes the public address while
+	// a streaming answer is still open.
+	aiStickyFor = 30 * time.Minute
+	aiSampleAge = 30 * time.Minute
+)
+
 // Only known results enter this bounded window. A zero is a transport failure.
 type aiSample struct {
 	at    time.Time
@@ -20,11 +33,12 @@ type aiPoolHealth struct {
 	fails    int
 	switched time.Time
 	last     time.Time
+	reason   string
 }
 
 func (h *aiPoolHealth) record(name string, now time.Time, delay int) {
 	xs := append(h.history[name], aiSample{now, delay})
-	for len(xs) > 8 || now.Sub(xs[0].at) > 30*time.Minute {
+	for len(xs) > 8 || now.Sub(xs[0].at) > aiSampleAge {
 		xs = xs[1:]
 	}
 	h.history[name] = xs
@@ -54,9 +68,11 @@ func quality(samples []aiSample) aiQuality {
 	return aiQuality{float64(good) / float64(len(samples)), mean + jitter, good}
 }
 
-// Return only a freshly verified choice. Compare uptime first, then latency
-// and jitter. A quality switch requires sustained evidence and a large gain.
-func (h *aiPoolHealth) choose(r aiPoolRoute, now time.Time, probe func(string) (int, bool)) string {
+// Return only a freshly verified choice. Without a usable exit the first node
+// that answers ends the outage at once. Otherwise the incumbent stays until an
+// explicit failure streak, and a quality move needs a long stability window
+// and a large gain.
+func (h *aiPoolHealth) choose(r aiPoolRoute, now time.Time, budget time.Duration, probe func(string) (int, bool)) string {
 	if !r.equal(h.route) || now.Before(h.last) || now.Sub(h.last) > 2*time.Minute {
 		*h = aiPoolHealth{route: r, history: make(map[string][]aiSample)}
 	}
@@ -65,6 +81,7 @@ func (h *aiPoolHealth) choose(r aiPoolRoute, now time.Time, probe func(string) (
 	if active && !slices.ContainsFunc(r.nodes, func(id aiCandidate) bool { return id.Name == r.current }) {
 		return "REJECT" // Revoked, missing, ambiguous or replaced by another provider.
 	}
+	cur := aiQuality{}
 	currentOK := false
 	if active {
 		d, known := probe(r.current)
@@ -77,26 +94,35 @@ func (h *aiPoolHealth) choose(r aiPoolRoute, now time.Time, probe func(string) (
 		} else {
 			h.fails = 0
 		}
+		cur = quality(h.history[r.current])
 	}
-	var best string
-	var q aiQuality
-	cur := quality(h.history[r.current])
-	// A full rotation on a large subscription can outlast the sample window.
-	// Recheck a promising challenger, leaving at least one slot for discovery.
+	// The remembered exit goes first, so a restart resumes without a full sweep.
 	recheck := h.recheck
 	h.recheck = ""
-	var tests []string
-	if recheck != "" && recheck != r.current {
-		tests = append(tests, recheck)
+	var order []string
+	add := func(name string) {
+		if name == "" || name == r.current || slices.Contains(order, name) {
+			return
+		}
+		order = append(order, name)
 	}
-	for i := 0; i < len(r.nodes) && len(tests) < 2; i++ {
+	add(r.prefer)
+	add(recheck)
+	for i := 0; i < len(r.nodes); i++ {
 		name := r.nodes[h.cursor].Name
 		h.cursor = (h.cursor + 1) % len(r.nodes)
-		if name != r.current && name != recheck {
-			tests = append(tests, name)
-		}
+		add(name)
 	}
-	for _, name := range tests {
+	limit := aiWarmTests
+	if !active {
+		limit = aiColdTests
+	}
+	deadline := time.Now().Add(budget)
+	var best string
+	var q aiQuality
+	for tested, i := 0, 0; i < len(order) && tested < limit && time.Now().Before(deadline); i++ {
+		name := order[i]
+		tested++
 		d, known := probe(name)
 		if !known {
 			continue
@@ -105,10 +131,15 @@ func (h *aiPoolHealth) choose(r aiPoolRoute, now time.Time, probe func(string) (
 		if d == 0 {
 			continue
 		}
+		if !active {
+			return name
+		}
 		candidate := quality(h.history[name])
-		if active && h.fails < 3 {
-			if !currentOK || now.Sub(h.switched) < 10*time.Minute || candidate.rate < cur.rate ||
-				(candidate.rate-cur.rate < 0.2 && (candidate.cost > cur.cost*0.75 || cur.cost-candidate.cost < 40)) {
+		if h.fails < aiFailStreak {
+			if !currentOK || now.Sub(h.switched) < aiStickyFor {
+				continue
+			}
+			if candidate.rate-cur.rate < 0.25 && (candidate.cost > cur.cost*0.6 || cur.cost-candidate.cost < 100) {
 				continue
 			}
 			if candidate.good < 3 || cur.good < 3 {

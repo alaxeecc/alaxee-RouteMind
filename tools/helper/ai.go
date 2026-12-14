@@ -62,6 +62,13 @@ func aiRouteFor(px map[string]ProxyInfo, name string) (aiRoute, bool) {
 // Only a timeout or a failed URL test reported by the core counts as a failure.
 // A disconnected controller, unknown node or malformed reply is inconclusive.
 func (c *Ctl) aiDelay(node, target string) (int, bool) {
+	delay, known, _ := c.aiDelayDetail(node, target)
+	return delay, known
+}
+
+// Same probe, with a short reason when the exit did not answer. The reason is
+// shown to the user, so it must describe only what the core actually reported.
+func (c *Ctl) aiDelayDetail(node, target string) (int, bool, string) {
 	expected := "200"
 	if strings.HasPrefix(node, "RM-Magpie-") {
 		// A public HEAD on an API root may have no resource or no HEAD handler.
@@ -75,7 +82,10 @@ func (c *Ctl) aiDelay(node, target string) (int, bool) {
 	started := time.Now()
 	if err := c.do("GET", path+"/delay?"+q.Encode(), nil, &result); err != nil {
 		var failure *controllerError
-		return 0, errors.As(err, &failure) && (failure.status == http.StatusServiceUnavailable || failure.status == http.StatusGatewayTimeout)
+		if errors.As(err, &failure) && (failure.status == http.StatusServiceUnavailable || failure.status == http.StatusGatewayTimeout) {
+			return 0, true, "连接超时或目标无响应"
+		}
+		return 0, false, "控制器未返回结果"
 	}
 	// Mihomo returns a positive delay even for a 403. Only the URL-specific
 	// history records whether the expected HTTP status was actually received.
@@ -88,22 +98,22 @@ func (c *Ctl) aiDelay(node, target string) (int, bool) {
 		} `json:"extra"`
 	}
 	if result.Delay <= 0 || c.do("GET", path, nil, &slot) != nil {
-		return 0, false
+		return 0, false, "未能读取检测记录"
 	}
 	history := slot.Extra[target].History
 	if len(history) == 0 {
-		return 0, false
+		return 0, false, "暂无该目标的检测记录"
 	}
 	last := history[len(history)-1]
 	if last.Delay == nil || last.Time.Before(started) || last.Time.After(time.Now()) {
-		return 0, false
+		return 0, false, "检测记录不是本次结果"
 	}
 	// A status mismatch (including 401/403/429) is neither a transport
 	// failure on the current slot nor a reason to accept the backup.
 	if int(*last.Delay) != result.Delay {
-		return 0, false
+		return 0, false, "目标返回了非预期状态"
 	}
-	return result.Delay, true
+	return result.Delay, true, ""
 }
 
 func aiLeaf(name string, n ProxyInfo) bool {
