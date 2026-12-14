@@ -139,7 +139,7 @@ func (h *aiPoolHealth) choose(r aiPoolRoute, now time.Time, budget time.Duration
 			if !currentOK || now.Sub(h.switched) < aiStickyFor {
 				continue
 			}
-			if candidate.rate-cur.rate < 0.25 && (candidate.cost > cur.cost*0.6 || cur.cost-candidate.cost < 100) {
+			if candidate.rate < cur.rate || (candidate.rate-cur.rate < 0.25 && (candidate.cost > cur.cost*0.6 || cur.cost-candidate.cost < 100)) {
 				continue
 			}
 			if candidate.good < 3 || cur.good < 3 {
