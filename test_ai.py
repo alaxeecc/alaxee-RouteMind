@@ -1,3 +1,5 @@
+import tempfile
+import ai_pools
 import socket
 import struct
 import unittest
@@ -36,6 +38,47 @@ class AIRouteTests(unittest.TestCase):
         proxies[group]['now'] = primary
         proxies[primary]['all'] = ['private']
         self.assertFalse(status()[1])
+
+    def test_pool_config_and_status(self):
+        group = 'RM-Magpie-OpenAI'
+        auto = group + '-智能优选'
+        outer = dict(type='Selector', all=[auto, 'private', 'duplicate', 'smart'], now=auto)
+        slot = dict(type='Selector', hidden=True, all=['REJECT', *outer['all'][1:]], now='REJECT')
+        proxies = {group: outer, group + '-v2': dict(type='Selector', hidden=True, all=['REJECT']),
+                   auto: slot.copy(), group + '-检测': slot.copy()}
+        inventory = {'private': [('feed', dict(name='private', type='Http'))],
+                     'duplicate': [('x', {}), ('y', {})], 'smart': [('', dict(type='Smart', name='smart'))]}
+
+        def status(ports=(47899,)):
+            return desktop.magpie_status(proxies, 'OpenAI', ports, lambda slot: '匿名节点')
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / (group + '.json')
+            ai_pools.attach(proxies, group, inventory, path.parent)
+            self.assertFalse(status()[1])
+            choices = outer['_eligible']
+            self.assertEqual(list(choices), ['private'])
+            ai_pools.save(path, list(choices.values()), 'https://Relay.example')
+            for value in ('http://relay.example', 'https://relay.example/v1', 'https://x@relay.example',
+                          'https://relay.example/?key=x', 'https://127.0.0.1/', 'https://a.local/'):
+                with self.assertRaises(ValueError):
+                    ai_pools.save(path, [], value)
+            self.assertEqual(ai_pools.read(path, choices), (['private'], 'https://relay.example/'))
+            ai_pools.attach(proxies, group, inventory, path.parent)
+            self.assertIn('等待检测', status()[0])
+            proxies[auto]['now'] = 'private'
+            self.assertFalse(status([])[1])
+            self.assertTrue(status()[1])
+            self.assertIn('智能优选', status()[0])
+            self.assertNotIn('private', status()[0])
+            outer['now'] = 'private'
+            ai_pools.save(path, [], '')
+            ai_pools.attach(proxies, group, inventory, path.parent)
+            self.assertIn('已固定', status()[0])
+            outer['now'] = auto
+            self.assertFalse(status()[1])
+            self.assertIn('撤回', status()[0])
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_opt_in_urls(self):
         self.assertEqual(desktop.MAGPIE_URL, 'http://127.0.0.1:47891/Magpie.js')
