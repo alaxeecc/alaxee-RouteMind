@@ -19,11 +19,13 @@ for service in desktop.MAGPIE_PORTS:
     ai_pools.attach(proxies, group, inventory, directory)
     if state == 'configure':
         eligible = proxies[group]['_eligible']
+        assert group + '-v3' in proxies
+        assert set(eligible) == {'primary', 'backup', 'openai'}
+        assert eligible['backup']['provider'] == 'fixture'
+        path = directory / (group + '.json')
+        assert not path.exists()
         if service == 'Claude':
-            assert eligible['backup']['provider'] == 'fixture'
-            ai_pools.save(directory / (group + '.json'), [eligible['primary'], eligible['backup']], 'https://example.com')
-        else:
-            ai_pools.save(directory / (group + '.json'), [eligible['openai']], '')
+            ai_pools.save_target(path, 'https://example.com')
         continue
     message, ready = desktop.magpie_status(proxies, service, ports, lambda _: 'hidden')
     assert ready == (state != 'reject'), message

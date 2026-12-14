@@ -1,4 +1,4 @@
-// RouteMind 24.6 · Magpie 供应商入口：只增加本机代理入口，不改浏览器规则。
+// RouteMind 24.7 · Magpie 供应商入口：只增加本机代理入口，不改浏览器规则。
 function main(config) {
   const entries = [
     { group: 'RM-Magpie-Claude', port: 47898 },
@@ -16,7 +16,7 @@ function main(config) {
   const proxies = Array.isArray(config.proxies) ? config.proxies : []
   const names = []
   for (const item of entries) {
-    for (const suffix of ['', '-智能优选', '-检测', '-v2', '-主', '-备', '-v1']) names.push(item.group + suffix)
+    for (const suffix of ['', '-智能优选', '-检测', '-v3', '-v2', '-主', '-备', '-v1']) names.push(item.group + suffix)
   }
   if (groups.concat(proxies).some(p => p && names.includes(p.name))) return config
   const pool = config['proxy-providers']
@@ -61,7 +61,7 @@ function main(config) {
       if (use.length) slot.use = use.slice()
       groups.push(slot)
     }
-    groups.push({ name: item.group + '-v2', type: 'select', proxies: ['REJECT'], hidden: true })
+    groups.push({ name: item.group + '-v3', type: 'select', proxies: ['REJECT'], hidden: true })
     listeners.push({
       name: item.group.toLowerCase(), type: 'mixed', listen: '127.0.0.1',
       port: item.port, proxy: item.group, udp: false

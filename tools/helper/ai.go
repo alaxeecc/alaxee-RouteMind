@@ -177,8 +177,7 @@ func (c *Ctl) aiSnapshot() (map[string]ProxyInfo, error) {
 	}
 	for service := range aiTargets {
 		_, legacy := px[service+"-v1"]
-		_, pool := px[service+"-v2"]
-		if legacy || pool {
+		if legacy || hasPool(px, service) {
 			return c.withProviders(px, true)
 		}
 	}
@@ -196,7 +195,7 @@ func (e *Engine) checkAI(ctx context.Context, ctl *Ctl, health map[string]*aiHea
 			clear(health)
 			return
 		}
-		if _, pool := px[service+"-v2"]; pool {
+		if hasPool(px, service) {
 			e.checkPool(ctx, ctl, health, service, px)
 			continue
 		}

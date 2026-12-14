@@ -63,6 +63,10 @@ func (n *magpieNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			time.Sleep(200 * time.Millisecond)
 		}
 		code = n.status.Load()
+		// Both services see the same nodes. Reachability depends on the target.
+		if (req.Host == "example.com") == (n.name == "openai") {
+			code = 403
+		}
 		if code == 0 {
 			return
 		}
@@ -209,26 +213,26 @@ func TestMagpieCore(t *testing.T) {
 	aiTargets = map[string]string{claude: origin.URL + "/probe", openai: origin.URL + "/probe"}
 	health := map[string]*aiHealth{}
 	primary, backup := nodes["primary"], nodes["backup"]
-	e.checkAI(ctx, ctl, health)
-	if len(health) != 0 || primary.probes.Load()+backup.probes.Load()+nodes["openai"].probes.Load() != 0 {
-		t.Fatal("empty pool probed nodes")
-	}
-	panel("configure") // Python writes actual approvals in the test data directory.
+	panel("configure") // Only a relay origin for Claude; no file at all for OpenAI.
 	backup.status.Store(403)
 	e.checkAI(ctx, ctl, health)
 	panel("auto")
 	request(47898, origin.URL, "primary")
 	request(47899, origin.URL, "openai")
-	if primary.relay.Load() == 0 || nodes["openai"].relay.Load() != 0 {
-		t.Fatal("custom HTTPS origin not isolated")
+	if primary.relay.Load() == 0 || nodes["openai"].probes.Load() <= nodes["openai"].relay.Load() ||
+		nodes["ordinary"].probes.Load()+nodes["api"].probes.Load() != 0 {
+		t.Fatal("wrong target or node outside group probed")
 	}
-	t.Log("dual listeners, empty REJECT, independent relay and default targets OK")
+	relayProbes := func() int32 {
+		return primary.relay.Load() + backup.relay.Load() + nodes["openai"].relay.Load()
+	}
+	t.Log("no shortlist: independent relay and default routes from the same group members")
 	if err := ctl.Select(claude, "backup"); err != nil {
 		t.Fatal(err)
 	}
-	beforePin := primary.probes.Load() + backup.probes.Load()
+	beforePin := relayProbes()
 	e.checkAI(ctx, ctl, health)
-	if health[claude] != nil || primary.probes.Load()+backup.probes.Load() != beforePin {
+	if health[claude] != nil || relayProbes() != beforePin {
 		t.Fatal("probed a manually pinned service")
 	}
 	panel("fixed")
@@ -250,13 +254,13 @@ func TestMagpieCore(t *testing.T) {
 	round := func(status int32, fails int, want string) {
 		t.Helper()
 		primary.status.Store(status)
-		before := primary.probes.Load()
+		before := primary.relay.Load()
 		e.checkAI(ctx, ctl, health)
 		px, err := ctl.aiSnapshot()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if primary.probes.Load() != before+1 || health[openai] == nil || px[openai+aiAuto].Now != "openai" || px[openai].Now != openai+aiAuto {
+		if primary.relay.Load() != before+1 || health[openai] == nil || px[openai+aiAuto].Now != "openai" || px[openai].Now != openai+aiAuto {
 			t.Fatalf("probe missing or OpenAI affected: %+v", px[openai+aiAuto])
 		}
 		if h := health[claude]; h == nil || h.pool.fails != fails || px[claude].Now != claude+aiAuto || px[claude+aiAuto].Now != want {
@@ -276,9 +280,9 @@ func TestMagpieCore(t *testing.T) {
 	backup.status.Store(404)
 	round(0, 1, "primary")
 	round(0, 2, "primary")
-	before := backup.probes.Load()
+	before := backup.relay.Load()
 	round(0, 0, "backup")
-	if backup.probes.Load() != before+1 {
+	if backup.relay.Load() != before+1 {
 		t.Fatal("backup not freshly verified")
 	}
 	panel("auto")

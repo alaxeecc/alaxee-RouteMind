@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -61,6 +62,83 @@ func TestPoolEligibility(t *testing.T) {
 	if _, ok := poolRoute(px, g, cfg); ok {
 		t.Fatal("missing isolation slot")
 	}
+}
+
+func TestGroupAuto(t *testing.T) {
+	const g = "RM-Magpie-OpenAI"
+	e := testEngine(t, time.Now())
+	cfg := e.poolConfig(g)
+	if cfg.Target != aiTargets[g] || cfg.Target == "" {
+		t.Fatal("missing settings must use the default target")
+	}
+	members := []string{"a", "feed", "dup", "group", "DIRECT", "a"}
+	slot := ProxyInfo{Type: "Selector", Hidden: true, All: append([]string{"REJECT"}, members...), Now: "REJECT"}
+	outer := ProxyInfo{Type: "Selector", All: append([]string{g + aiAuto}, members...), Now: g + aiAuto}
+	px := map[string]ProxyInfo{
+		g: outer, g + aiAuto: slot, g + aiProbe: slot,
+		g + "-v3": {Type: "Selector", Hidden: true, All: []string{"REJECT"}},
+		"a":       {Name: "a", Type: "Http"},
+		"feed":    {Name: "feed", Provider: "source", Type: "Http"},
+		"dup":     {},
+		"group":   {Name: "group", Type: "Smart"},
+		"outside": {Name: "outside", Type: "Http"},
+	}
+	r, ok := poolRoute(px, g, cfg)
+	if !ok || len(r.nodes) != 2 || r.nodes[0].Name != "a" || r.nodes[1].Provider != "source" {
+		t.Fatalf("bad automatic membership: %+v", r)
+	}
+	saveTestPool(t, e, g, aiPoolConfig{Nodes: make([]aiCandidate, 13), Target: "https://relay.example/"})
+	if got := e.poolConfig(g); got.Target != "https://relay.example/" || len(got.Nodes) != 0 {
+		t.Fatal("legacy approvals must not affect v3 target")
+	}
+	cfg.Nodes = []aiCandidate{{"outside", "", "Http"}}
+	if again, ok := poolRoute(px, g, cfg); !ok || !r.equal(again) {
+		t.Fatal("v2 settings changed automatic membership")
+	}
+	px["feed"] = ProxyInfo{Name: "feed", Provider: "replacement", Type: "Http"}
+	if fresh, _ := poolRoute(px, g, cfg); r.equal(fresh) {
+		t.Fatal("reused stale provider samples")
+	}
+	if invalid, _ := poolRoute(px, g, aiPoolConfig{}); len(invalid.nodes) != 0 {
+		t.Fatal("invalid target permitted probes")
+	}
+	outer.Now = "feed"
+	px[g] = outer
+	if _, ok := poolRoute(px, g, cfg); ok {
+		t.Fatal("manual pin managed")
+	}
+}
+
+func TestLargeGroupRotation(t *testing.T) {
+	r := aiPoolRoute{current: "current", nodes: []aiCandidate{{Name: "current"}}}
+	for i := 0; i < 100; i++ {
+		r.nodes = append(r.nodes, aiCandidate{Name: fmt.Sprint(i)})
+	}
+	var h aiPoolHealth
+	now := time.Now()
+	seen := map[string]bool{}
+	for i := 0; i < 60; i++ {
+		calls := 0
+		choice := h.choose(r, now, func(name string) (int, bool) {
+			calls++
+			seen[name] = true
+			if name == "99" {
+				return 50, true
+			}
+			return 300, true
+		})
+		if calls > 3 {
+			t.Fatal("exceeded round budget")
+		}
+		if choice != "" {
+			if choice != "99" || len(seen) != 101 || len(h.history[choice]) < 3 {
+				t.Fatal("premature switch")
+			}
+			return
+		}
+		now = now.Add(time.Minute)
+	}
+	t.Fatal("fast node never rechecked within sample window")
 }
 
 func TestPoolRanking(t *testing.T) {

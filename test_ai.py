@@ -1,3 +1,4 @@
+import json
 import tempfile
 import ai_pools
 import socket
@@ -44,7 +45,7 @@ class AIRouteTests(unittest.TestCase):
         auto = group + '-智能优选'
         outer = dict(type='Selector', all=[auto, 'private', 'duplicate', 'smart'], now=auto)
         slot = dict(type='Selector', hidden=True, all=['REJECT', *outer['all'][1:]], now='REJECT')
-        proxies = {group: outer, group + '-v2': dict(type='Selector', hidden=True, all=['REJECT']),
+        proxies = {group: outer, group + '-v3': dict(type='Selector', hidden=True, all=['REJECT']),
                    auto: slot.copy(), group + '-检测': slot.copy()}
         inventory = {'private': [('feed', dict(name='private', type='Http'))],
                      'duplicate': [('x', {}), ('y', {})], 'smart': [('', dict(type='Smart', name='smart'))]}
@@ -58,12 +59,15 @@ class AIRouteTests(unittest.TestCase):
             self.assertFalse(status()[1])
             choices = outer['_eligible']
             self.assertEqual(list(choices), ['private'])
-            ai_pools.save(path, list(choices.values()), 'https://Relay.example')
+            self.assertIn('等待检测', status()[0])
+            self.assertFalse(path.exists())
+            ai_pools.save_target(path, 'https://Relay.example')
             for value in ('http://relay.example', 'https://relay.example/v1', 'https://x@relay.example',
                           'https://relay.example/?key=x', 'https://127.0.0.1/', 'https://a.local/'):
                 with self.assertRaises(ValueError):
-                    ai_pools.save(path, [], value)
-            self.assertEqual(ai_pools.read(path, choices), (['private'], 'https://relay.example/'))
+                    ai_pools.save_target(path, value)
+            self.assertEqual(ai_pools.read_target(path), 'https://relay.example/')
+            self.assertEqual(json.loads(path.read_text()), {'target': 'https://relay.example/'})
             ai_pools.attach(proxies, group, inventory, path.parent)
             self.assertIn('等待检测', status()[0])
             proxies[auto]['now'] = 'private'
@@ -72,12 +76,29 @@ class AIRouteTests(unittest.TestCase):
             self.assertIn('智能优选', status()[0])
             self.assertNotIn('private', status()[0])
             outer['now'] = 'private'
-            ai_pools.save(path, [], '')
+            ai_pools.save_target(path, '')
             ai_pools.attach(proxies, group, inventory, path.parent)
             self.assertIn('已固定', status()[0])
             outer['now'] = auto
+            self.assertTrue(status()[1])
+            path.write_text(json.dumps({'nodes': [], 'target': 'https://relay.example/'}), encoding='utf-8')
+            ai_pools.attach(proxies, group, inventory, path.parent)
+            self.assertTrue(status()[1])
+            self.assertEqual(ai_pools.read_target(path), 'https://relay.example/')
+            proxies[group + '-v2'] = proxies.pop(group + '-v3')
+            ai_pools.attach(proxies, group, inventory, path.parent)
             self.assertFalse(status()[1])
-            self.assertIn('撤回', status()[0])
+            path.write_text(json.dumps({'nodes': list(choices.values()), 'target': ''}), encoding='utf-8')
+            ai_pools.attach(proxies, group, inventory, path.parent)
+            self.assertTrue(status()[1])
+            inventory['private'][0] = ('changed', dict(name='private', type='Http'))
+            ai_pools.attach(proxies, group, inventory, path.parent)
+            self.assertFalse(status()[1])
+            proxies[group + '-v3'] = proxies.pop(group + '-v2')
+            path.write_text('invalid', encoding='utf-8')
+            ai_pools.attach(proxies, group, inventory, path.parent)
+            self.assertIn('配置无效', status()[0])
+            self.assertFalse(status()[1])
             self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_opt_in_urls(self):

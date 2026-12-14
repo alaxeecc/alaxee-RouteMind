@@ -1,4 +1,4 @@
-"""Local per-supplier approvals. No Magpie configuration or API credentials."""
+"""Group membership and optional per-service probe origins. No Magpie configuration or API credentials."""
 import json
 from pathlib import Path
 import re
@@ -6,7 +6,6 @@ import tempfile
 
 
 AUTO = '-智能优选'
-LIMIT = 12
 ORIGIN = re.compile(r'https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}/')
 
 
@@ -38,22 +37,19 @@ def choices(outer, inventory):
     return result
 
 
-def read(path, available):
+def has_pool(proxies, group):
+    return group + '-v2' in proxies or group + '-v3' in proxies
+
+
+def read_target(path):
     try:
-        cfg = json.loads(path.read_text(encoding='utf-8'))
-        target = origin(cfg['target'])
-        nodes = cfg['nodes']
-        if not isinstance(nodes, list) or len(nodes) > LIMIT:
-            raise ValueError
-        return [n['name'] for n in nodes if available.get(n['name']) == n], target
+        return origin(json.loads(path.read_text(encoding='utf-8'))['target'])
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return [], ''
+        return ''
 
 
-def save(path, nodes, target):
-    if len(nodes) > LIMIT:
-        raise ValueError(f'每组最多选择 {LIMIT} 个节点。')
-    data = json.dumps(dict(nodes=nodes, target=origin(target)), ensure_ascii=False)
+def save_target(path, target):
+    data = json.dumps(dict(target=origin(target)))
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         tmp = Path(stream.name)
     try:
@@ -67,11 +63,27 @@ def attach(proxies, group, inventory, directory):
     outer = proxies[group]
     available = choices(outer, inventory)
     outer['_eligible'] = available
-    outer['_approved'], _ = read(directory / (group + '.json'), available)
+    path = directory / (group + '.json')
+    outer['_pool'] = available
+    try:
+        cfg = json.loads(path.read_text(encoding='utf-8'))
+        origin(cfg['target'])
+        if group + '-v2' in proxies:
+            nodes = cfg.get('nodes', [])
+            if not isinstance(nodes, list) or len(nodes) > 12:
+                raise ValueError
+            outer['_pool'] = {n['name'] for n in nodes if available.get(n['name']) == n}
+    except FileNotFoundError:
+        if group + '-v2' in proxies:
+            outer['_pool'] = set()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        outer['_pool'] = None
 
 
 def status(proxies, group, listening, display):
-    marker = proxies[group + '-v2']
+    if (group + '-v3' in proxies) == (group + '-v2' in proxies):
+        return '请检查分组并重载覆写', False
+    marker = proxies.get(group + '-v3', proxies.get(group + '-v2'))
     outer = proxies.get(group, {})
     auto = group + AUTO
     options = outer.get('all')
@@ -93,11 +105,15 @@ def status(proxies, group, listening, display):
             return invalid
         return f'已固定：{display(group)}', True
     node = proxies[auto]['now']
-    approved = outer.get('_approved', [])
-    if not approved:
-        return ('未选候选，当前拒绝连接' if node == 'REJECT' else '候选已失效，等待助手撤回旧出口'), False
+    pool = outer.get('_pool')
+    if pool is None:
+        return '检测配置无效，请重新保存检测地址', False
+    if not pool:
+        if group + '-v2' in proxies:
+            return '请更新并重载 Magpie.js 以启用全组优选', False
+        return '组内没有可识别的节点，请检查订阅并重载', False
     if node == 'REJECT':
-        return f'{len(approved)} 个候选，等待检测通过，当前拒绝连接', False
-    if node not in approved:
-        return '当前出口不在候选池，等待助手更新', False
-    return f'智能优选：{display(auto)}（{len(approved)} 个候选）', True
+        return f'组内 {len(pool)} 个节点，等待检测通过，当前拒绝连接', False
+    if node not in pool:
+        return '当前节点已失效，等待助手更新', False
+    return f'智能优选：{display(auto)}（{len(pool)} 个节点）', True

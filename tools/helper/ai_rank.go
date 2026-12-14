@@ -16,6 +16,7 @@ type aiPoolHealth struct {
 	route    aiPoolRoute
 	history  map[string][]aiSample
 	cursor   int
+	recheck  string
 	fails    int
 	switched time.Time
 	last     time.Time
@@ -80,14 +81,22 @@ func (h *aiPoolHealth) choose(r aiPoolRoute, now time.Time, probe func(string) (
 	var best string
 	var q aiQuality
 	cur := quality(h.history[r.current])
-	// The incumbent plus at most two rotating challengers per service/minute.
-	for i, tested := 0, 0; i < len(r.nodes) && tested < 2; i++ {
+	// A full rotation on a large subscription can outlast the sample window.
+	// Recheck a promising challenger, leaving at least one slot for discovery.
+	recheck := h.recheck
+	h.recheck = ""
+	var tests []string
+	if recheck != "" && recheck != r.current {
+		tests = append(tests, recheck)
+	}
+	for i := 0; i < len(r.nodes) && len(tests) < 2; i++ {
 		name := r.nodes[h.cursor].Name
 		h.cursor = (h.cursor + 1) % len(r.nodes)
-		if name == r.current {
-			continue
+		if name != r.current && name != recheck {
+			tests = append(tests, name)
 		}
-		tested++
+	}
+	for _, name := range tests {
 		d, known := probe(name)
 		if !known {
 			continue
@@ -98,10 +107,14 @@ func (h *aiPoolHealth) choose(r aiPoolRoute, now time.Time, probe func(string) (
 		}
 		candidate := quality(h.history[name])
 		if active && h.fails < 3 {
-			if !currentOK || now.Sub(h.switched) < 10*time.Minute || candidate.good < 3 || cur.good < 3 {
+			if !currentOK || now.Sub(h.switched) < 10*time.Minute || candidate.rate < cur.rate ||
+				(candidate.rate-cur.rate < 0.2 && (candidate.cost > cur.cost*0.75 || cur.cost-candidate.cost < 40)) {
 				continue
 			}
-			if candidate.rate < cur.rate || (candidate.rate-cur.rate < 0.2 && (candidate.cost > cur.cost*0.75 || cur.cost-candidate.cost < 40)) {
+			if candidate.good < 3 || cur.good < 3 {
+				if len(r.nodes) > 30 && h.recheck == "" {
+					h.recheck = name
+				}
 				continue
 			}
 		}

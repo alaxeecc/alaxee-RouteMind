@@ -16,7 +16,7 @@ const (
 	aiProbe = "-检测"
 )
 
-// Bind approval to the subscription and adapter type, not just the display name.
+// Identity for ranking and for reading legacy v2 approvals.
 type aiCandidate struct {
 	Name     string `json:"name"`
 	Provider string `json:"provider"`
@@ -35,9 +35,21 @@ var aiOrigin = regexp.MustCompile(`^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\
 func (e *Engine) poolConfig(service string) aiPoolConfig {
 	var cfg aiPoolConfig
 	data, err := os.ReadFile(filepath.Join(e.cfg.DataDir, service+".json"))
-	if err != nil || json.Unmarshal(data, &cfg) != nil || len(cfg.Nodes) > 12 {
+	if os.IsNotExist(err) {
+		return aiPoolConfig{Target: aiTargets[service]}
+	}
+	var saved struct {
+		Target *string         `json:"target"`
+		Nodes  json.RawMessage `json:"nodes"`
+	}
+	if err != nil || json.Unmarshal(data, &saved) != nil || saved.Target == nil {
 		return aiPoolConfig{}
 	}
+	// Invalid legacy approvals must not disable a valid v3 probe target.
+	if json.Unmarshal(saved.Nodes, &cfg.Nodes) != nil || len(cfg.Nodes) > 12 {
+		cfg.Nodes = nil
+	}
+	cfg.Target = *saved.Target
 	if cfg.Target == "" {
 		cfg.Target = aiTargets[service]
 	} else if len(cfg.Target) > 262 || !aiOrigin.MatchString(cfg.Target) || strings.HasSuffix(cfg.Target, ".localhost/") || strings.HasSuffix(cfg.Target, ".local/") {
@@ -56,8 +68,22 @@ func (r aiPoolRoute) equal(other aiPoolRoute) bool {
 	return r.current == other.current && r.target == other.target && slices.Equal(r.nodes, other.nodes)
 }
 
+func hasPool(px map[string]ProxyInfo, service string) bool {
+	_, v2 := px[service+"-v2"]
+	_, v3 := px[service+"-v3"]
+	return v2 || v3
+}
+
 func poolRoute(px map[string]ProxyInfo, service string, cfg aiPoolConfig) (aiPoolRoute, bool) {
-	marker, outer := px[service+"-v2"], px[service]
+	marker, v3 := px[service+"-v3"]
+	legacy, v2 := px[service+"-v2"]
+	if v2 == v3 {
+		return aiPoolRoute{}, false
+	}
+	if v2 {
+		marker = legacy
+	}
+	outer := px[service]
 	auto, probe := px[service+aiAuto], px[service+aiProbe]
 	if !strings.HasPrefix(service, "RM-Magpie-") || aiTargets[service] == "" ||
 		marker.Type != "Selector" || !marker.Hidden || !slices.Equal(marker.All, []string{"REJECT"}) ||
@@ -72,12 +98,18 @@ func poolRoute(px map[string]ProxyInfo, service string, cfg aiPoolConfig) (aiPoo
 	}
 	r := aiPoolRoute{current: auto.Now, target: cfg.Target}
 	seen := map[string]bool{}
-	for _, id := range cfg.Nodes {
-		n := px[id.Name]
-		if seen[id.Name] || !aiLeaf(id.Name, n) || n.Provider != id.Provider || n.Type != id.Type || !slices.Contains(auto.All[1:], id.Name) {
+	// v3 uses the live group, not the whole subscription or a saved shortlist.
+	// Only v2 still requires the old name/provider/type approvals.
+	for _, name := range outer.All[1:] {
+		n := px[name]
+		if cfg.Target == "" || seen[name] || !aiLeaf(name, n) {
 			continue
 		}
-		seen[id.Name] = true
+		id := aiCandidate{name, n.Provider, n.Type}
+		if v2 && !slices.Contains(cfg.Nodes, id) {
+			continue
+		}
+		seen[name] = true
 		r.nodes = append(r.nodes, id)
 	}
 	return r, true
