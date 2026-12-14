@@ -486,7 +486,7 @@ class Panel(tk.Tk):
     def edit_target(self, service):
         path = DATA / ('RM-Magpie-' + service + '.json')
         win = tk.Toplevel(self.ai_window, bg=BG, padx=20, pady=16)
-        win.title(service + ' · 检测地址')
+        win.title(service + ' · 专线设置')
         win.transient(self.ai_window)
         win.grab_set()
         label(win, '检测地址（留空使用官方 API）', bold=True).pack(fill='x', pady=(0, 4))
@@ -494,12 +494,34 @@ class Panel(tk.Tk):
         entry.insert(0, ai_pools.read_target(path))
         entry.pack(fill='x')
         label(win, '中转只填 https://域名。助手只检测根路径，不发送密钥。', fg=MUTED).pack(fill='x', pady=(4, 12))
+        group = self.proxies['RM-Magpie-' + service]
+        available = group.get('_eligible', {})
+        excluded = list(group.get('_excluded', []))
+        label(win, '不参与自动优选的节点（可选）', bold=True).pack(fill='x', pady=(0, 4))
+        label(win, '默认全部参与。排除不影响手动固定，也不影响其他分组。', fg=MUTED).pack(fill='x')
+        names = list(available)
+        aliases = {n.name: n.alias for rows in self.groups.values() for n in rows if n.alias != '—'}
+        wrap = tk.Frame(win, bg=BG)
+        wrap.pack(fill='both', expand=True, pady=6)
+        box = tk.Listbox(wrap, selectmode=tk.MULTIPLE, exportselection=False, width=52,
+                         height=8, font=(FONT, 10), selectbackground=TEAL, relief='flat')
+        scroll = ttk.Scrollbar(wrap, command=box.yview)
+        box.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right', fill='y')
+        box.pack(fill='both', expand=True)
+        for i, name in enumerate(names):
+            box.insert('end', aliases.get(name, f'节点 {i+1}') if self.hide_names.get() else name)
+            if available[name] in excluded:
+                box.selection_set(i)
         bar = tk.Frame(win, bg=BG)
         bar.pack(fill='x')
 
         def save():
+            # Keep exclusions for temporarily absent subscriptions.
+            blocked = [n for n in excluded if n not in available.values()]
+            blocked.extend(available[names[i]] for i in box.curselection())
             try:
-                ai_pools.save_target(path, entry.get())
+                ai_pools.save_target(path, entry.get(), blocked)
             except (ValueError, OSError) as exc:
                 messagebox.showerror('未保存', str(exc), parent=win)
                 return
@@ -507,6 +529,11 @@ class Panel(tk.Tk):
             if not self.busy:
                 self.update_data()
 
+        def reset():
+            box.selection_clear(0, 'end')
+            excluded.clear()
+
+        button(bar, '清除排除', reset)
         button(bar, '保存', save, True)
         button(bar, '取消', win.destroy)
 
@@ -524,7 +551,7 @@ class Panel(tk.Tk):
         notice = label(win, fg='#884420')
         notice.pack(fill='x', pady=(6, 0))
         label(win, '1. 在 Clash Party 启用并重载 Magpie.js。旧版请先更新这张覆写。').pack(fill='x', pady=(8, 2))
-        label(win, '2. 默认在各自分组内智能优选。点具体节点即可固定，使用中转可修改检测地址。').pack(fill='x')
+        label(win, '2. 默认在各自分组内智能优选。点具体节点即可固定，中转检测地址在「专线设置」。').pack(fill='x')
         label(win, '3. 刷新状态，复制到 Magpie 对应供应商的「代理」，不要改 API 地址。').pack(fill='x', pady=(2, 10))
 
         def copy_url(url, what):
@@ -539,16 +566,17 @@ class Panel(tk.Tk):
             row = tk.Frame(win, bg='white', padx=12, pady=8)
             row.pack(fill='x', pady=1)
             btn = button(row, '复制代理', lambda u=url, s=service: copy_url(u, s + ' 代理'), True)
-            edit = button(row, '检测地址', lambda s=service: self.edit_target(s))
+            edit = button(row, '专线设置', lambda s=service: self.edit_target(s))
             info = tk.Frame(row, bg='white')
             info.pack(side='left', fill='x', expand=True)
             label(info, f'{service}     {url}', 11, INK, True).pack(fill='x')
             state = label(info, fg=MUTED)
+            state.configure(justify='left')
             state.pack(fill='x', pady=(2, 0))
             states[service] = (state, btn, edit)
 
         label(win, 'DeepSeek、Qwen 和浏览器不变。仅对应供应商的模型、账号及密钥代理需继承。', fg=MUTED).pack(fill='x', pady=(10, 2))
-        label(win, '这里只核对本机入口和分组。网络可达不代表账号或地区获准使用。', fg=MUTED).pack(fill='x')
+        label(win, '检测只反映网络可达性，不能确认账号权限或判断实际请求的断流原因。', fg=MUTED).pack(fill='x')
         bar = tk.Frame(win, bg=BG)
         bar.pack(fill='x', pady=(10, 0))
         refresh_btn = button(bar, '刷新状态', self.update_data)
@@ -571,7 +599,7 @@ class Panel(tk.Tk):
                           justify='left', fg='#884420' if warnings else MUTED)
             for service, (state, btn, edit) in states.items():
                 group = 'RM-Magpie-' + service
-                editable = group + '-v3' in self.proxies and group in self.proxies
+                editable = group + '-v3' in self.proxies and '_eligible' in self.proxies.get(group, {})
                 edit.config(state='normal' if ready and editable and not self.busy else 'disabled')
                 text, usable = magpie_status(self.proxies, service, self.ai_ports, self.route)
                 if group + '-v1' in self.proxies:

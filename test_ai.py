@@ -1,4 +1,6 @@
 import json
+import hashlib
+import time
 import tempfile
 import ai_pools
 import socket
@@ -116,6 +118,43 @@ class AIRouteTests(unittest.TestCase):
             self.assertIn('配置无效', status()[0])
             self.assertFalse(status()[1])
             self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_exclusions_and_fresh_probe_only(self):
+        group = 'RM-Magpie-Claude'
+        node = 'demo'
+        auto = group + ai_pools.AUTO
+        outer = dict(type='Selector', all=[auto, node], now=auto)
+        slot = dict(type='Selector', hidden=True, all=['REJECT', node], now='REJECT')
+        proxies = {group: outer, group + '-v3': dict(type='Selector', hidden=True, all=['REJECT']),
+                   auto: dict(slot, now=node), group + '-检测': slot}
+        inventory = {node: [('feed', dict(name=node, type='Http'))]}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / (group + '.json')
+            report = Path(root) / (group + '.probe.json')
+
+            def status():
+                ai_pools.attach(proxies, group, inventory, path.parent)
+                return ai_pools.status(proxies, group, True, lambda _: '匿名')
+
+            self.assertTrue(status()[1])
+            ai_pools.save_target(path, 'https://relay.example', [outer['_eligible'][node]])
+            self.assertFalse(status()[1])
+            outer['now'] = node
+            self.assertIn('已固定', status()[0])
+            outer['now'] = auto
+            inventory[node][0] = ('other', dict(name=node, type='Http'))
+            self.assertTrue(status()[1])
+            data = dict(at=int(time.time()), route=hashlib.sha256(node.encode()).hexdigest(),
+                        reason='检测超时', fails=2, lanes=4)
+            report.write_text(json.dumps(data), encoding='utf-8')
+            self.assertIn('检测超时（连续 2 次）', status()[0])
+            self.assertNotIn(node, status()[0])
+            self.assertEqual(ai_pools.probe_note(report, 'other'), '')
+            data['at'] -= 200
+            report.write_text(json.dumps(data), encoding='utf-8')
+            self.assertNotIn('检测超时', status()[0])
+            ai_pools.save_target(path, '')
+            self.assertEqual(json.loads(path.read_text()), {'target': ''})
 
     def test_opt_in_urls(self):
         self.assertEqual(desktop.MAGPIE_URL, 'http://127.0.0.1:47891/Magpie.js')

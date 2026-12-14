@@ -1,5 +1,7 @@
 """Group membership and optional per-service probe origins. No Magpie configuration or API credentials."""
+import hashlib
 import json
+import time
 from pathlib import Path
 import re
 import tempfile
@@ -48,8 +50,11 @@ def read_target(path):
         return ''
 
 
-def save_target(path, target):
-    data = json.dumps(dict(target=origin(target)))
+def save_target(path, target, excluded=()):
+    config = dict(target=origin(target))
+    if excluded:
+        config['excluded'] = list(excluded)
+    data = json.dumps(config, ensure_ascii=False)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         tmp = Path(stream.name)
     try:
@@ -59,16 +64,47 @@ def save_target(path, target):
         tmp.unlink(missing_ok=True)
 
 
+def probe_note(path, node):
+    try:
+        report = json.loads(path.read_text(encoding='utf-8'))
+        if not 0 <= time.time() - report['at'] < 150:
+            return ''
+        if report['route'] != hashlib.sha256(node.encode()).hexdigest():
+            return ''
+        reason, fails = report['reason'], report['fails']
+        if not isinstance(reason, str) or not isinstance(fails, int):
+            return ''
+        if not reason:
+            return '' if node == 'REJECT' else '最近检测：HTTPS 可达'
+        suffix = f'（连续 {fails} 次）' if fails else ''
+        return '最近检测：' + reason + suffix
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ''
+
+
 def attach(proxies, group, inventory, directory):
     outer = proxies[group]
     available = choices(outer, inventory)
     outer['_eligible'] = available
     path = directory / (group + '.json')
     outer['_pool'] = available
+    outer['_excluded'] = []
+    report = directory / (group + '.probe.json')
+    node = proxies.get(group + AUTO, {}).get('now')
+    outer['_probe'] = probe_note(report, node)
     try:
         cfg = json.loads(path.read_text(encoding='utf-8'))
         origin(cfg['target'])
-        if group + '-v2' in proxies:
+        if outer['_probe'] and path.stat().st_mtime_ns > report.stat().st_mtime_ns:
+            outer['_probe'] = ''
+        if group + '-v3' in proxies:
+            excluded = cfg.get('excluded', [])
+            if not isinstance(excluded, list) or any(not isinstance(n, dict) or
+                    not all(isinstance(n.get(k), str) for k in ('name', 'provider', 'type')) for n in excluded):
+                raise ValueError
+            outer['_excluded'] = excluded
+            outer['_pool'] = {name for name, item in available.items() if item not in excluded}
+        elif group + '-v2' in proxies:
             nodes = cfg.get('nodes', [])
             if not isinstance(nodes, list) or len(nodes) > 12:
                 raise ValueError
@@ -111,9 +147,13 @@ def status(proxies, group, listening, display):
     if not pool:
         if group + '-v2' in proxies:
             return '请更新并重载 Magpie.js 以启用全组优选', False
+        if outer.get('_eligible') and outer.get('_excluded'):
+            return '已排除组内全部节点，请调整专线设置', False
         return '组内没有可识别的节点，请检查订阅并重载', False
+    note = outer.get('_probe')
+    detail = '\n' + note if note else ''
     if node == 'REJECT':
-        return f'组内 {len(pool)} 个节点，等待检测通过，当前拒绝连接', False
+        return f'组内 {len(pool)} 个节点，等待检测通过，当前拒绝连接' + detail, False
     if node not in pool:
         return '当前节点已失效，等待助手更新', False
-    return f'智能优选：{display(auto)}（{len(pool)} 个节点）', True
+    return f'智能优选：{display(auto)}（{len(pool)} 个节点）' + detail, True

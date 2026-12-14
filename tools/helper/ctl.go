@@ -161,12 +161,16 @@ type controllerError struct {
 func (e *controllerError) Error() string { return e.text }
 
 func (c *Ctl) do(method, path string, in, out any) error {
+	return c.doContext(context.Background(), method, path, in, out)
+}
+
+func (c *Ctl) doContext(ctx context.Context, method, path string, in, out any) error {
 	var body io.Reader
 	if in != nil {
 		b, _ := json.Marshal(in)
 		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, c.base+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
 	if err != nil {
 		return err
 	}

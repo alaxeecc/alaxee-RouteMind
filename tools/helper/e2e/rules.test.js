@@ -316,7 +316,7 @@ for (const out of [magpie(main(copy(input))), main(magpie(copy(input)))]) {
     assert.deepStrictEqual(get('').proxies, [group + '-智能优选', 'node'])
     assert(!get('').hidden)
     assert(get('-v3').hidden)
-    for (const suffix of ['-智能优选', '-检测']) {
+    for (const suffix of ['-智能优选', '-检测', '-检测2', '-检测3', '-检测4']) {
       assert(get(suffix).hidden)
       assert.deepStrictEqual(get(suffix).proxies, ['REJECT', 'node'])
       assert.strictEqual(get(suffix)['empty-fallback'], 'REJECT')
@@ -342,7 +342,7 @@ for (const override of [
   { listeners: {} }, { listeners: [null] }, { rules: 'bad' }, { proxies: {} }, { 'proxy-groups': [] },
   { 'proxy-providers': [] }, { 'proxy-providers': { 'RM-Magpie-OpenAI-v1': {} } },
   { 'proxy-groups': [...base['proxy-groups'], { name: 'RM-Magpie-OpenAI-备' }] },
-  ...['', '-v2', '-v3', '-智能优选', '-检测'].map(s => ({ proxies: [...base.proxies, { name: 'RM-Magpie-Claude' + s }] })),
+  ...['', '-v2', '-v3', '-智能优选', '-检测', '-检测2', '-检测3', '-检测4'].map(s => ({ proxies: [...base.proxies, { name: 'RM-Magpie-Claude' + s }] })),
   { listeners: [{ name: 'rm-magpie-openai', port: 7654 }] },
   ...[47898, '47899', '7/47899', '7,47897-47900'].map(port => ({ listeners: [{ name: 'mine', port }] })),
   ...['mixed-port', 'port', 'socks-port', 'tproxy-port', 'redir-port'].map(key => ({ [key]: '47899' })),

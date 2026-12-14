@@ -20,6 +20,7 @@ for service in desktop.MAGPIE_PORTS:
     if state == 'configure':
         eligible = proxies[group]['_eligible']
         assert group + '-v3' in proxies
+        assert all(proxies[group + suffix]['hidden'] for suffix in ('-检测', '-检测2', '-检测3', '-检测4'))
         assert set(eligible) == {'primary', 'backup', 'openai'}
         assert eligible['backup']['provider'] == 'fixture'
         path = directory / (group + '.json')
@@ -32,3 +33,5 @@ for service in desktop.MAGPIE_PORTS:
     if ready:
         mode = '已固定' if state == 'fixed' and service == 'Claude' else '智能优选'
         assert mode in message and 'hidden' in message, message
+        if mode == '智能优选':
+            assert 'HTTPS 可达' in message, message

@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -25,8 +27,9 @@ type aiCandidate struct {
 }
 
 type aiPoolConfig struct {
-	Nodes  []aiCandidate `json:"nodes"`
-	Target string        `json:"target"`
+	Excluded []aiCandidate `json:"excluded,omitempty"`
+	Nodes    []aiCandidate `json:"nodes"`
+	Target   string        `json:"target"`
 }
 
 // Only a bare HTTPS origin. Never copy an API path, credentials or query into
@@ -40,8 +43,9 @@ func (e *Engine) poolConfig(service string) aiPoolConfig {
 		return aiPoolConfig{Target: aiTargets[service]}
 	}
 	var saved struct {
-		Target *string         `json:"target"`
-		Nodes  json.RawMessage `json:"nodes"`
+		Excluded []aiCandidate `json:"excluded"`
+		Target   *string         `json:"target"`
+		Nodes    json.RawMessage `json:"nodes"`
 	}
 	if err != nil || json.Unmarshal(data, &saved) != nil || saved.Target == nil {
 		return aiPoolConfig{}
@@ -50,6 +54,7 @@ func (e *Engine) poolConfig(service string) aiPoolConfig {
 	if json.Unmarshal(saved.Nodes, &cfg.Nodes) != nil || len(cfg.Nodes) > 12 {
 		cfg.Nodes = nil
 	}
+	cfg.Excluded = saved.Excluded
 	cfg.Target = *saved.Target
 	if cfg.Target == "" {
 		cfg.Target = aiTargets[service]
@@ -90,11 +95,15 @@ func (e *Engine) saveHint(service string, id aiCandidate) {
 	if id.Name == "" {
 		return
 	}
-	data, err := json.Marshal(aiHint{id.Name, id.Provider, id.Type, e.now().Unix()})
+	e.writePoolFile(e.hintPath(service), aiHint{id.Name, id.Provider, id.Type, e.now().Unix()})
+}
+
+func (e *Engine) writePoolFile(path string, value any) {
+	data, err := json.Marshal(value)
 	if err != nil {
 		return
 	}
-	tmp, err := os.CreateTemp(e.cfg.DataDir, ".hint-*.tmp")
+	tmp, err := os.CreateTemp(e.cfg.DataDir, ".ai-*.tmp")
 	if err != nil {
 		return
 	}
@@ -105,7 +114,7 @@ func (e *Engine) saveHint(service string, id aiCandidate) {
 		tmp.Close()
 	}
 	if err == nil {
-		err = os.Rename(name, e.hintPath(service))
+		err = os.Rename(name, path)
 	}
 	if err != nil {
 		os.Remove(name)
@@ -114,13 +123,14 @@ func (e *Engine) saveHint(service string, id aiCandidate) {
 
 type aiPoolRoute struct {
 	current string
+	lanes   int
 	target  string
 	nodes   []aiCandidate
 	prefer  string // remembered exit, tried first; never part of identity
 }
 
 func (r aiPoolRoute) equal(other aiPoolRoute) bool {
-	return r.current == other.current && r.target == other.target && slices.Equal(r.nodes, other.nodes)
+	return r.lanes == other.lanes && r.current == other.current && r.target == other.target && slices.Equal(r.nodes, other.nodes)
 }
 
 func hasPool(px map[string]ProxyInfo, service string) bool {
@@ -151,7 +161,15 @@ func poolRoute(px map[string]ProxyInfo, service string, cfg aiPoolConfig) (aiPoo
 			return aiPoolRoute{}, false
 		}
 	}
-	r := aiPoolRoute{current: auto.Now, target: cfg.Target}
+	r := aiPoolRoute{current: auto.Now, target: cfg.Target, lanes: 1}
+	// Older cards have only one probe. Never share a selector between workers.
+	for v3 && r.lanes < 4 {
+		slot, exists := px[probeSlot(service, r.lanes)]
+		if !exists || slot.Type != "Selector" || !slot.Hidden || !slices.Equal(slot.All, probe.All) || !slices.Contains(slot.All, slot.Now) {
+			break
+		}
+		r.lanes++
+	}
 	seen := map[string]bool{}
 	// v3 uses the live group, not the whole subscription or a saved shortlist.
 	// Only v2 still requires the old name/provider/type approvals.
@@ -161,7 +179,7 @@ func poolRoute(px map[string]ProxyInfo, service string, cfg aiPoolConfig) (aiPoo
 			continue
 		}
 		id := aiCandidate{name, n.Provider, n.Type}
-		if v2 && !slices.Contains(cfg.Nodes, id) {
+		if (v2 && !slices.Contains(cfg.Nodes, id)) || (v3 && slices.Contains(cfg.Excluded, id)) {
 			continue
 		}
 		seen[name] = true
@@ -170,80 +188,106 @@ func poolRoute(px map[string]ProxyInfo, service string, cfg aiPoolConfig) (aiPoo
 	return r, true
 }
 
-// Test provider-only nodes via a separate selector. A failed PUT or a profile
-// reload is not a network failure and must not count against the candidate.
-// The third result explains a failed probe; it is empty on success.
-func (c *Ctl) poolDelay(service, name, target string) (int, bool, string) {
-	slot := service + aiProbe
-	pinned := func() bool {
-		var p ProxyInfo
-		return c.do("GET", "/proxies/"+url.PathEscape(slot), nil, &p) == nil && p.Now == name && p.Hidden && p.Type == "Selector"
+func probeSlot(service string, lane int) string {
+	if lane == 0 {
+		return service + aiProbe
 	}
-	if c.Select(slot, name) != nil || !pinned() {
-		return 0, false, "无法进入检测通道"
-	}
-	delay, known, why := c.aiDelayDetail(slot, target)
-	if !pinned() {
-		return 0, false, "检测通道被外部改变"
-	}
-	return delay, known, why
+	return fmt.Sprintf("%s%s%d", service, aiProbe, lane+1)
 }
 
-func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health map[string]*aiHealth, service string, px map[string]ProxyInfo) {
+func (c *Ctl) poolDelay(ctx context.Context, slot, name, target string) aiResult {
+	path := "/proxies/" + url.PathEscape(slot)
+	pinned := func() bool {
+		var p ProxyInfo
+		return c.doContext(ctx, "GET", path, nil, &p) == nil && p.Now == name && p.Hidden && p.Type == "Selector"
+	}
+	if c.doContext(ctx, "PUT", path, map[string]string{"name": name}, nil) != nil || !pinned() {
+		return aiResult{why: "无法确认检测通道"}
+	}
+	delay, known, why := c.aiDelayDetail(ctx, slot, target)
+	if !pinned() {
+		return aiResult{why: "检测通道状态已变化"}
+	}
+	return aiResult{delay, known, why}
+}
+
+// Reports are local, short-lived observations, not diagnoses of user requests.
+// Never store a target URL or raw controller error in the report.
+type aiReport struct {
+	At     int64  `json:"at"`
+	Route  string `json:"route"`
+	Reason string `json:"reason"`
+	Fails  int    `json:"fails"`
+	Lanes  int    `json:"lanes"`
+}
+
+func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, service string, px map[string]ProxyInfo) *aiHealth {
 	r, ok := poolRoute(px, service, e.poolConfig(service))
 	if !ok || (len(r.nodes) == 0 && r.current == "REJECT") {
-		delete(health, service)
-		return
+		return nil
 	}
-	if hint := e.poolHint(service); slices.Contains(r.nodes, hint) {
-		r.prefer = hint.Name
+	if health == nil {
+		health = new(aiHealth)
 	}
-	if health[service] == nil {
-		health[service] = new(aiHealth)
+	h := &health.pool
+	if r.current == "REJECT" {
+		if hint := e.poolHint(service); slices.Contains(r.nodes, hint) {
+			r.prefer = hint.Name
+		}
 	}
-	h := &health[service].pool
 	active := func() bool { return ctx.Err() == nil && !e.paused() && e.controller() == ctl }
 	now := e.now()
-	budget := 10 * time.Second
-	if r.current == "REJECT" {
-		budget = 30 * time.Second
-	}
-	why := ""
-	choice := h.choose(r, now, budget, func(name string) (int, bool) {
+	probeCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	choice, result := h.choose(probeCtx, r, now, func(call context.Context, lane int, name string) aiResult {
 		var outer ProxyInfo
-		if !active() || ctl.do("GET", "/proxies/"+url.PathEscape(service), nil, &outer) != nil || outer.Now != service+aiAuto {
-			return 0, false
+		if call.Err() != nil {
+			return aiResult{}
 		}
-		d, known, detail := ctl.poolDelay(service, name, r.target)
-		if name == r.current && known && d == 0 {
-			why = detail
+		if !active() || ctl.doContext(call, "GET", "/proxies/"+url.PathEscape(service), nil, &outer) != nil || outer.Now != service+aiAuto {
+			if call.Err() == nil {
+				stop()
+			}
+			return aiResult{}
 		}
-		return d, known
+		return ctl.poolDelay(call, probeSlot(service, lane), name, r.target)
 	})
-	h.reason = why
-	// Discard the entire batch if the profile, approvals or user choice changed.
+	if probeCtx.Err() != nil || !active() {
+		return nil
+	}
+	// Discard the batch on manual selection, profile reload or settings change.
 	fresh, err := ctl.aiSnapshot()
 	latest, valid := poolRoute(fresh, service, e.poolConfig(service))
 	if err != nil || !valid || !r.equal(latest) || !active() {
-		delete(health, service)
-		return
+		return nil
 	}
-	if choice == "" {
-		if h.fails == 1 && why != "" {
-			e.logf("AI %s：当前出口检测失败（%s），继续使用", service, why)
+	why := result.why
+	if choice == "" && r.current == "REJECT" && why == "" {
+		why = "首轮检测未完成"
+	}
+	if choice != "" {
+		if ctl.Select(service+aiAuto, choice) != nil {
+			why = "智能出口写入失败"
+		} else {
+			h.route.current, h.fails = choice, 0
+			if choice != "REJECT" {
+				why = ""
+			}
+			e.logf("AI %s：智能优选已更新，%d 个节点，拒绝连接 %t", service, len(r.nodes), choice == "REJECT")
 		}
-		return
 	}
-	if ctl.Select(service+aiAuto, choice) != nil {
-		e.logf("AI %s：智能优选写入失败，请检查分组", service)
-		return
+	if why != "" {
+		e.logf("AI %s：%s，连续明确失败 %d 次", service, why, h.fails)
+	} else if choice != "" || h.hinted.IsZero() || now.Sub(h.hinted) >= 24*time.Hour {
+		for _, id := range r.nodes {
+			if id.Name == h.route.current {
+				e.saveHint(service, id)
+				h.hinted = now
+				break
+			}
+		}
 	}
-	if r.current != "REJECT" {
-		h.switched = now
-	}
-	h.route.current, h.fails = choice, 0
-	if i := slices.IndexFunc(r.nodes, func(id aiCandidate) bool { return id.Name == choice }); i >= 0 {
-		e.saveHint(service, r.nodes[i])
-	}
-	e.logf("AI %s：智能优选已更新，%d 个节点，拒绝连接 %t", service, len(r.nodes), choice == "REJECT")
+	stamp := fmt.Sprintf("%x", sha256.Sum256([]byte(h.route.current)))
+	e.writePoolFile(filepath.Join(e.cfg.DataDir, service+".probe.json"), aiReport{e.now().Unix(), stamp, why, h.fails, r.lanes})
+	return health
 }

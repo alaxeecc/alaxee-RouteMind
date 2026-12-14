@@ -1,39 +1,32 @@
 package main
 
 import (
+	"context"
 	"math"
 	"slices"
+	"sync"
 	"time"
 )
 
 const (
-	// Warm cycles keep browsing traffic on the probe channel; a cold start may
-	// sweep much harder, because nothing usable is selected yet.
 	aiWarmTests  = 2
 	aiColdTests  = 24
 	aiFailStreak = 3
-	// A working exit must survive a long stable stretch. Latency alone is not a
-	// reason to move AI traffic: every switch changes the public address while
-	// a streaming answer is still open.
-	aiStickyFor = 30 * time.Minute
-	aiSampleAge = 30 * time.Minute
+	aiSampleAge  = 30 * time.Minute
 )
 
-// Only known results enter this bounded window. A zero is a transport failure.
 type aiSample struct {
 	at    time.Time
-	delay int
+	delay int // zero is an explicit transport failure, not an unknown result
 }
 
 type aiPoolHealth struct {
-	route    aiPoolRoute
-	history  map[string][]aiSample
-	cursor   int
-	recheck  string
-	fails    int
-	switched time.Time
-	last     time.Time
-	reason   string
+	route   aiPoolRoute
+	history map[string][]aiSample
+	cursor  int
+	fails   int
+	last    time.Time
+	hinted  time.Time
 }
 
 func (h *aiPoolHealth) record(name string, now time.Time, delay int) {
@@ -68,90 +61,126 @@ func quality(samples []aiSample) aiQuality {
 	return aiQuality{float64(good) / float64(len(samples)), mean + jitter, good}
 }
 
-// Return only a freshly verified choice. Without a usable exit the first node
-// that answers ends the outage at once. Otherwise the incumbent stays until an
-// explicit failure streak, and a quality move needs a long stability window
-// and a large gain.
-func (h *aiPoolHealth) choose(r aiPoolRoute, now time.Time, budget time.Duration, probe func(string) (int, bool)) string {
+type aiResult struct {
+	delay int
+	known bool
+	why   string
+}
+
+func (r aiResult) passed() bool { return r.known && r.delay > 0 }
+
+type aiProbeFunc func(context.Context, int, string) aiResult
+
+// Each lane owns one hidden selector. Only the coordinator advances the cursor,
+// and only for probes actually dispatched. No worker survives into the next round.
+func (h *aiPoolHealth) coldStart(ctx context.Context, r aiPoolRoute, probe aiProbeFunc) (string, aiResult) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer cancel()
+	limit := min(aiColdTests, len(r.nodes))
+	var last aiResult
+	if r.prefer != "" && h.cursor == 0 && ctx.Err() == nil {
+		last = probe(ctx, 0, r.prefer)
+		if last.passed() {
+			return r.prefer, last
+		}
+		limit--
+	} else {
+		r.prefer = ""
+	}
+	type answer struct {
+		lane   int
+		name   string
+		result aiResult
+	}
+	results := make(chan answer, r.lanes)
+	pending := 0
+	dispatch := func(lane int) {
+		if limit <= 0 || ctx.Err() != nil {
+			return
+		}
+		name := r.nodes[h.cursor].Name
+		h.cursor = (h.cursor + 1) % len(r.nodes)
+		if name == r.prefer {
+			name = r.nodes[h.cursor].Name
+			h.cursor = (h.cursor + 1) % len(r.nodes)
+		}
+		limit--
+		pending++
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			results <- answer{lane, name, probe(ctx, lane, name)}
+		}()
+	}
+	for i := 0; i < r.lanes; i++ {
+		dispatch(i)
+	}
+	for pending > 0 {
+		select {
+		case <-ctx.Done():
+			return "", aiResult{why: "首轮检测时间已到"}
+		case a := <-results:
+			pending--
+			last = a.result
+			if last.passed() {
+				return a.name, last
+			}
+			dispatch(a.lane)
+		}
+	}
+	return "", last
+}
+
+// Never trade a healthy exit for a faster one. Compare recent success rate,
+// then successful samples and latency jitter, only when replacing a failed exit.
+func (h *aiPoolHealth) choose(ctx context.Context, r aiPoolRoute, now time.Time, probe aiProbeFunc) (string, aiResult) {
 	if !r.equal(h.route) || now.Before(h.last) || now.Sub(h.last) > 2*time.Minute {
 		*h = aiPoolHealth{route: r, history: make(map[string][]aiSample)}
 	}
 	h.last = now
-	active := r.current != "REJECT"
-	if active && !slices.ContainsFunc(r.nodes, func(id aiCandidate) bool { return id.Name == r.current }) {
-		return "REJECT" // Revoked, missing, ambiguous or replaced by another provider.
-	}
-	cur := aiQuality{}
-	currentOK := false
-	if active {
-		d, known := probe(r.current)
-		if known {
-			h.record(r.current, now, d)
+	if r.current == "REJECT" {
+		name, result := h.coldStart(ctx, r, probe)
+		if name != "" {
+			h.record(name, now, result.delay)
 		}
-		currentOK = known && d > 0
-		if known && d == 0 {
-			h.fails++
-		} else {
-			h.fails = 0
-		}
-		cur = quality(h.history[r.current])
+		return name, result
 	}
-	// The remembered exit goes first, so a restart resumes without a full sweep.
-	limit := aiWarmTests
-	if !active {
-		limit = aiColdTests
+	if !slices.ContainsFunc(r.nodes, func(id aiCandidate) bool { return id.Name == r.current }) {
+		return "REJECT", aiResult{why: "当前节点已失效或被排除"}
 	}
-	recheck := h.recheck
-	h.recheck = ""
-	var order []string
-	add := func(name string) {
-		if name == "" || name == r.current || slices.Contains(order, name) {
-			return
-		}
-		order = append(order, name)
+	current := probe(ctx, 0, r.current)
+	if current.known {
+		h.record(r.current, now, current.delay)
 	}
-	add(r.prefer)
-	add(recheck)
-	for i := 0; i < len(r.nodes) && len(order) < limit; i++ {
-		name := r.nodes[h.cursor].Name
-		h.cursor = (h.cursor + 1) % len(r.nodes)
-		add(name)
+	if current.known && current.delay == 0 {
+		h.fails++
+	} else {
+		h.fails = 0
 	}
-	deadline := time.Now().Add(budget)
 	var best string
 	var q aiQuality
-	for tested, i := 0, 0; i < len(order) && tested < limit && time.Now().Before(deadline); i++ {
-		name := order[i]
+	for i, tested := 0, 0; i < len(r.nodes) && tested < aiWarmTests && ctx.Err() == nil; i++ {
+		name := r.nodes[h.cursor].Name
+		h.cursor = (h.cursor + 1) % len(r.nodes)
+		if name == r.current {
+			continue
+		}
 		tested++
-		d, known := probe(name)
-		if !known {
+		result := probe(ctx, 0, name)
+		if !result.known {
 			continue
 		}
-		h.record(name, now, d)
-		if d == 0 {
+		h.record(name, now, result.delay)
+		if !result.passed() || h.fails < aiFailStreak {
 			continue
-		}
-		if !active {
-			return name
 		}
 		candidate := quality(h.history[name])
-		if h.fails < aiFailStreak {
-			if !currentOK || now.Sub(h.switched) < aiStickyFor {
-				continue
-			}
-			if candidate.rate < cur.rate || (candidate.rate-cur.rate < 0.25 && (candidate.cost > cur.cost*0.6 || cur.cost-candidate.cost < 100)) {
-				continue
-			}
-			if candidate.good < 3 || cur.good < 3 {
-				if len(r.nodes) > 30 && h.recheck == "" {
-					h.recheck = name
-				}
-				continue
-			}
-		}
-		if best == "" || candidate.rate > q.rate || (candidate.rate == q.rate && candidate.cost < q.cost) {
+		if best == "" || candidate.rate > q.rate || (candidate.rate == q.rate &&
+			(candidate.good > q.good || (candidate.good == q.good && candidate.cost < q.cost))) {
 			best, q = name, candidate
 		}
 	}
-	return best
+	return best, current
 }

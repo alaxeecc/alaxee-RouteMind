@@ -62,13 +62,13 @@ func aiRouteFor(px map[string]ProxyInfo, name string) (aiRoute, bool) {
 // Only a timeout or a failed URL test reported by the core counts as a failure.
 // A disconnected controller, unknown node or malformed reply is inconclusive.
 func (c *Ctl) aiDelay(node, target string) (int, bool) {
-	delay, known, _ := c.aiDelayDetail(node, target)
+	delay, known, _ := c.aiDelayDetail(context.Background(), node, target)
 	return delay, known
 }
 
 // Same probe, with a short reason when the exit did not answer. The reason is
 // shown to the user, so it must describe only what the core actually reported.
-func (c *Ctl) aiDelayDetail(node, target string) (int, bool, string) {
+func (c *Ctl) aiDelayDetail(ctx context.Context, node, target string) (int, bool, string) {
 	expected := "200"
 	if strings.HasPrefix(node, "RM-Magpie-") {
 		// A public HEAD on an API root may have no resource or no HEAD handler.
@@ -80,10 +80,15 @@ func (c *Ctl) aiDelayDetail(node, target string) (int, bool, string) {
 	}
 	path := "/proxies/" + url.PathEscape(node)
 	started := time.Now()
-	if err := c.do("GET", path+"/delay?"+q.Encode(), nil, &result); err != nil {
+	if err := c.doContext(ctx, "GET", path+"/delay?"+q.Encode(), nil, &result); err != nil {
 		var failure *controllerError
-		if errors.As(err, &failure) && (failure.status == http.StatusServiceUnavailable || failure.status == http.StatusGatewayTimeout) {
-			return 0, true, "连接超时或目标无响应"
+		if errors.As(err, &failure) {
+			switch failure.status {
+			case http.StatusGatewayTimeout:
+				return 0, true, "检测超时"
+			case http.StatusServiceUnavailable:
+				return 0, true, "核心报告连接检测失败"
+			}
 		}
 		return 0, false, "控制器未返回结果"
 	}
@@ -97,7 +102,7 @@ func (c *Ctl) aiDelayDetail(node, target string) (int, bool, string) {
 			} `json:"history"`
 		} `json:"extra"`
 	}
-	if result.Delay <= 0 || c.do("GET", path, nil, &slot) != nil {
+	if result.Delay <= 0 || c.doContext(ctx, "GET", path, nil, &slot) != nil {
 		return 0, false, "未能读取检测记录"
 	}
 	history := slot.Extra[target].History
@@ -110,8 +115,11 @@ func (c *Ctl) aiDelayDetail(node, target string) (int, bool, string) {
 	}
 	// A status mismatch (including 401/403/429) is neither a transport
 	// failure on the current slot nor a reason to accept the backup.
-	if int(*last.Delay) != result.Delay {
+	if *last.Delay == 0 {
 		return 0, false, "目标返回了非预期状态"
+	}
+	if int(*last.Delay) != result.Delay {
+		return 0, false, "检测记录不匹配"
 	}
 	return result.Delay, true, ""
 }
@@ -200,13 +208,14 @@ func (e *Engine) checkAI(ctx context.Context, ctl *Ctl, health map[string]*aiHea
 		clear(health)
 		return
 	}
+	var pools []string
 	for service, target := range aiTargets {
 		if ctx.Err() != nil || e.paused() || e.controller() != ctl {
 			clear(health)
 			return
 		}
 		if hasPool(px, service) {
-			e.checkPool(ctx, ctl, health, service, px)
+			pools = append(pools, service)
 			continue
 		}
 		route, ok := aiRouteFor(px, service)
@@ -240,6 +249,28 @@ func (e *Engine) checkAI(ctx context.Context, ctl *Ctl, health map[string]*aiHea
 			e.logf("AI %s：新连接已切换到 %s", service, route.other)
 		} else {
 			e.logf("AI %s：切换失败，请检查核心分组", service)
+		}
+	}
+
+	// A cold or unresponsive service must not hold up the other service. Only
+	// this goroutine reads or updates the health map; workers own distinct rows.
+	type result struct {
+		service string
+		health  *aiHealth
+	}
+	done := make(chan result, len(pools))
+	for _, service := range pools {
+		h := health[service]
+		go func() {
+			done <- result{service, e.checkPool(ctx, ctl, h, service, px)}
+		}()
+	}
+	for range pools {
+		x := <-done
+		if x.health == nil {
+			delete(health, x.service)
+		} else {
+			health[x.service] = x.health
 		}
 	}
 }

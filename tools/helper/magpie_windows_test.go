@@ -27,6 +27,7 @@ import (
 type magpieNode struct {
 	name   string
 	tls    *tls.Config
+	resume chan struct{}
 	status atomic.Int32 // zero closes the tunnel to simulate a transport failure
 	probes atomic.Int32
 	hits   atomic.Int32
@@ -53,6 +54,16 @@ func (n *magpieNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer req.Body.Close()
+	if req.URL.Path == "/stream" {
+		conn.SetDeadline(time.Now().Add(30 * time.Second))
+		io.WriteString(stream, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nfirst")
+		select {
+		case <-n.resume:
+			io.WriteString(stream, "final")
+		case <-time.After(25 * time.Second):
+		}
+		return
+	}
 	code := int32(200)
 	if req.Method == "HEAD" && (req.URL.Path == "/probe" || (req.Host == "example.com" && req.URL.Path == "/")) {
 		n.probes.Add(1)
@@ -99,7 +110,7 @@ func TestMagpieCore(t *testing.T) {
 	nodes := map[string]*magpieNode{}
 	ports := map[string]int{}
 	for _, name := range []string{"primary", "backup", "openai", "ordinary", "api"} {
-		n := &magpieNode{name: name, tls: &tls.Config{Certificates: origin.TLS.Certificates}}
+		n := &magpieNode{name: name, resume: make(chan struct{}), tls: &tls.Config{Certificates: origin.TLS.Certificates}}
 		n.status.Store(204)
 		srv := httptest.NewServer(n)
 		defer srv.Close()
@@ -216,6 +227,9 @@ func TestMagpieCore(t *testing.T) {
 	panel("configure") // Only a relay origin for Claude; no file at all for OpenAI.
 	backup.status.Store(403)
 	e.checkAI(ctx, ctl, health)
+	if health[claude] == nil || health[openai] == nil || health[claude].pool.route.lanes != 4 || health[openai].pool.route.lanes != 4 {
+		t.Fatal("missing independent cold-start lanes")
+	}
 	panel("auto")
 	request(47898, origin.URL, "primary")
 	request(47899, origin.URL, "openai")
@@ -280,47 +294,58 @@ func TestMagpieCore(t *testing.T) {
 	backup.status.Store(404)
 	round(0, 1, "primary")
 	round(0, 2, "primary")
+	// Hold an actual TLS response across the failover, not just a browser session.
+	streamClient := http.Client{Timeout: 25 * time.Second, Transport: &http.Transport{
+		Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: "127.0.0.1:47898"}),
+		TLSClientConfig: &tls.Config{RootCAs: roots},
+	}}
+	response, err := streamClient.Get(origin.URL + "/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	chunk := make([]byte, 5)
+	if _, err := io.ReadFull(response.Body, chunk); err != nil || string(chunk) != "first" {
+		t.Fatalf("stream start: %v %q", err, chunk)
+	}
 	before := backup.relay.Load()
 	round(0, 0, "backup")
 	if backup.relay.Load() != before+1 {
 		t.Fatal("backup not freshly verified")
 	}
+	close(primary.resume)
+	if rest, err := io.ReadAll(response.Body); err != nil || string(rest) != "final" {
+		t.Fatalf("stream interrupted on switch: %v %q", err, rest)
+	}
+	t.Log("existing TLS response completed across failover")
 	panel("auto")
 	request(47898, origin.URL, "backup")
 	request(47899, origin.URL, "openai")
 	ordinary()
 	t.Log("unhealthy candidate blocked; third failure switched only Claude to file-provider backup")
-	// A faster node may win, but only after the exit has stayed stable for a
-	// long stretch. Nothing may move inside that window.
+	// Recreate the helper state and clear the automatic output. Both exits
+	// are healthy now; the remembered provider node must be re-verified first.
+	primary.status.Store(204)
+	if err := ctl.Select(claude+aiAuto, "REJECT"); err != nil {
+		t.Fatal(err)
+	}
+	clear(health)
+	before = backup.relay.Load()
+	e.checkAI(ctx, ctl, health)
+	if backup.relay.Load() != before+1 {
+		t.Fatal("remembered exit not verified")
+	}
+	request(47898, origin.URL, "backup")
 	clock := e.now()
 	e.now = func() time.Time { return clock }
 	backup.slow.Store(true)
-	switched := false
-	for i := 1; i <= 40; i++ {
+	for i := 0; i < 8; i++ {
 		clock = clock.Add(time.Minute)
-		primary.status.Store(204)
-		e.checkAI(ctx, ctl, health)
-		px, err := ctl.aiSnapshot()
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := px[claude+aiAuto].Now
-		if !switched && got == "primary" {
-			if i < 30 {
-				t.Fatalf("moved the exit after %d minutes of stability", i)
-			}
-			switched = true
-		}
-		if switched && got != "primary" {
-			t.Fatal("reverted after a quality switch")
-		}
+		round(204, 0, "backup")
 	}
-	if !switched {
-		t.Fatal("a stable fast node never won")
-	}
-	request(47898, origin.URL, "primary")
+	request(47898, origin.URL, "backup")
 	ordinary()
-	t.Log("exit kept through the stability window; faster node won only after it")
+	t.Log("remembered provider exit reverified and retained despite latency; ordinary paths unchanged")
 	if edge != nil {
 		edge.resume(t, "switched")
 		edge.checkpoint(t, "after-switch")
