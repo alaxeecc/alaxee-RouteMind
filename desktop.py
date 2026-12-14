@@ -237,8 +237,8 @@ class Panel(tk.Tk):
         self.mode.current(0)
         self.mode.pack(side='left', padx=10)
         self.mode.bind('<<ComboboxSelected>>', self.draw)
-        self.names = tk.BooleanVar(value=False)
-        tk.Checkbutton(bar, text='显示节点名', variable=self.names, command=self.draw, bg=BG, fg=INK).pack(side='right')
+        self.hide_names = tk.BooleanVar(value=False)
+        tk.Checkbutton(bar, text='隐藏节点名', variable=self.hide_names, command=self.toggle_names, bg=BG, fg=INK).pack(side='right')
         self.search = ttk.Entry(bar, width=18)
         self.search.pack(side='right')
         self.search.bind('<KeyRelease>', self.draw)
@@ -389,8 +389,14 @@ class Panel(tk.Tk):
             self.metrics.config(text=metrics)
         self.draw()
 
+    def toggle_names(self):
+        self.search.delete(0, 'end')
+        self.draw()
+        if self.ai_window and self.ai_window.winfo_exists():
+            self.ai_window.refresh_routes()
+
     def display(self, row):
-        return row.name if self.names.get() else row.alias
+        return row.alias if self.hide_names.get() else row.name
 
     def route(self, group):
         target = self.proxies.get(group, {}).get('now')
@@ -398,7 +404,7 @@ class Panel(tk.Tk):
             return '待选'
         if self.proxies.get(target, {}).get('type') == 'Smart':
             return 'Smart'
-        if self.names.get():
+        if not self.hide_names.get():
             return target[:32]
         return next((n.alias for n in self.groups.get(self.group.get(), []) if n.name == target), '其他分组或节点')
 
@@ -550,7 +556,7 @@ class Panel(tk.Tk):
         feedback = label(bar, fg=TEAL)
         feedback.pack(side='left')
 
-        def refresh():
+        def refresh_routes():
             ready = installed() == VERSION and running()
             install.config(state='normal' if ready else 'disabled')
             refresh_btn.config(state='disabled' if self.busy else 'normal', text='刷新中…' if self.busy else '刷新状态')
@@ -574,8 +580,12 @@ class Panel(tk.Tk):
                     text = '旧版范围 · ' + text
                 state.config(text=text, fg=TEAL if usable else '#884420')
                 btn.config(state='normal' if ready and usable and not self.busy else 'disabled')
+
+        def refresh():
+            refresh_routes()
             win.after(1000, refresh)
 
+        win.refresh_routes = refresh_routes
         if not self.busy:
             self.update_data()
         refresh()
@@ -733,7 +743,8 @@ class Diagnostic(tk.Toplevel):
         dns, counts, probes, mode = panel.snapshot
         self.heading.config(text=f'在用节点  ·  {panel.updated} 更新')
         rows = panel.groups.get(panel.group.get(), [])
-        self.nodes.config(text=diagnosis.node_summary(rows, counts, time.time_ns() // 1000))
+        self.nodes.config(text=diagnosis.node_summary(rows, counts, time.time_ns() // 1000,
+                                                      hide_names=panel.hide_names.get()))
         self.dns.config(text=dns)
         activity = '测速状态未知' if probes is None else '此刻未观察到助手测速连接'
         if probes:

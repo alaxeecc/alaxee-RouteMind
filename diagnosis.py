@@ -142,7 +142,7 @@ def inspect_core(pipe):
     return dns, counts, probes, config.get('mode')
 
 
-def node_summary(rows, counts, now_us):
+def node_summary(rows, counts, now_us, *, hide_names=False):
     if counts is None:
         return '核心连接信息不可用，无法定位在用节点。'
     active = [n for n in rows if counts[n.name] and n.alias != '—']
@@ -165,7 +165,8 @@ def node_summary(rows, counts, now_us):
         baseline = median(good)
         if not delay or delay >= max(2 * baseline, baseline + 300):
             value = f'{delay} ms' if delay else '失败'
-            evidence.append(f'{node.alias}  {value}，同组中位 {baseline:.0f} ms，{(now_us - stamp) // 60_000_000} 分钟前')
+            name = node.alias if hide_names else node.name
+            evidence.append(f'{name}  {value}，同组中位 {baseline:.0f} ms，{(now_us - stamp) // 60_000_000} 分钟前')
     if evidence:
         return f'疑似节点或其线路异常（{len(evidence)}/{compared} 个可比在用节点）\n' + '\n'.join(evidence[:3])
     if len(recent) >= 5 and sum(d == 0 for _, d in recent.values()) >= len(recent) / 2:

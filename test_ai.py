@@ -5,13 +5,29 @@ import socket
 import struct
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import desktop
 import diagnosis
 
 
 class AIRouteTests(unittest.TestCase):
+    def test_panel_node_visibility(self):
+        panel = Mock()
+        node = Mock(alias='abc')
+        node.name = 'example node'
+        panel.group.get.return_value = 'Smart'
+        panel.groups = {'Smart': [node]}
+        panel.proxies = {'AI': {'now': node.name}}
+        for hidden, expected in [(False, node.name), (True, node.alias), (False, node.name)]:
+            panel.hide_names.get.return_value = hidden
+            self.assertEqual(desktop.Panel.display(panel, node), expected)
+            self.assertEqual(desktop.Panel.route(panel, 'AI'), expected)
+        desktop.Panel.toggle_names(panel)
+        panel.search.delete.assert_called_once_with(0, 'end')
+        panel.draw.assert_called_once_with()
+        panel.ai_window.refresh_routes.assert_called_once_with()
+
     def test_status_checks_owner_selection_and_privacy(self):
         group = 'RM-Magpie-OpenAI'
         primary, backup = group + '-主', group + '-备'
