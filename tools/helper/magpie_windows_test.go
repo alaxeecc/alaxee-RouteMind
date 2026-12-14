@@ -387,6 +387,21 @@ func TestMagpieCore(t *testing.T) {
 	if nodes["openai"].relay.Load() <= before || health[openai].pool.route.source != "learned" {
 		t.Fatal("learned host was not actually probed")
 	}
+	if health[openai].pool.fails != 0 || health[openai].pool.route.current != "openai" {
+		t.Fatal("anonymous rejection moved the active stream")
+	}
+	// Model the state after switching a working manual pin back to automatic.
+	// Only the observed exit passes the neutral 204; the relay rejects its HEAD.
+	if err := ctl.Select(openai+aiAuto, "REJECT"); err != nil {
+		t.Fatal(err)
+	}
+	clear(health)
+	e.checkAI(ctx, ctl, health)
+	if health[openai] == nil || health[openai].pool.route.current != "openai" || len(health[openai].pool.history["openai"]) != 0 {
+		t.Fatal("failed to restore verified provisional node without scoring the HTTP rejection")
+	}
+	request(47899, origin.URL, "openai")
+	t.Log("anonymous rejection: rechecked previous live exit without claiming API success")
 	close(nodes["openai"].resume)
 	if rest, err := io.ReadAll(learnResp.Body); err != nil || string(rest) != "z" {
 		t.Fatal("learning interrupted the stream")

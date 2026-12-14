@@ -59,10 +59,11 @@ func DefaultHeavyConfig() HeavyConfig {
 }
 
 type heavySite struct {
-	Class string    `json:"class,omitempty"` // 空 = heavy（第 5 版的文件）
-	First time.Time `json:"first"`
-	Last  time.Time `json:"last"`
-	Hits  int       `json:"hits"`
+	Class     string    `json:"class,omitempty"` // 空 = heavy（第 5 版的文件）
+	First     time.Time `json:"first"`
+	Last      time.Time `json:"last"`
+	Hits      int       `json:"hits"`
+	LastTrial time.Time `json:"last_trial,omitempty"`
 }
 
 type heavySample struct {
@@ -80,6 +81,7 @@ type Heavy struct {
 	mu                  sync.Mutex
 	web                 map[string]webTrend
 	webReturns          int
+	trial               transferTrial
 	shadow              transferShadow // 仅在内存观察，不参与决策
 	sites               map[string]*heavySite
 	prev                map[string]int64 // 连接 id → 上次看到的下载字节数
@@ -181,6 +183,9 @@ func (h *Heavy) List(class ...string) []string {
 	defer h.mu.Unlock()
 	out := make([]string, 0, len(h.sites))
 	for k, s := range h.sites {
+		if k == h.trial.host && s.class() == ClassHeavy {
+			continue // temporary original-path sample, not a permanent demotion
+		}
 		if len(class) == 0 || s.class() == class[0] {
 			out = append(out, k)
 		}

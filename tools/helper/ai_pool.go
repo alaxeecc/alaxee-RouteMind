@@ -28,9 +28,9 @@ type aiCandidate struct {
 
 type aiPoolConfig struct {
 	automatic bool
-	Excluded []aiCandidate `json:"excluded,omitempty"`
-	Nodes    []aiCandidate `json:"nodes"`
-	Target   string        `json:"target"`
+	Excluded  []aiCandidate `json:"excluded,omitempty"`
+	Nodes     []aiCandidate `json:"nodes"`
+	Target    string        `json:"target"`
 }
 
 // Only a bare HTTPS origin. Never copy an API path, credentials or query into
@@ -124,13 +124,13 @@ func (e *Engine) writePoolFile(path string, value any) {
 }
 
 type aiPoolRoute struct {
-	source string
+	source    string
 	bootstrap bool
-	current string
-	lanes   int
-	target  string
-	nodes   []aiCandidate
-	prefer  string // remembered exit, tried first; never part of identity
+	current   string
+	lanes     int
+	target    string
+	nodes     []aiCandidate
+	prefer    string // remembered exit, tried first; never part of identity
 }
 
 func (r aiPoolRoute) equal(other aiPoolRoute) bool {
@@ -259,7 +259,17 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 			}
 			return aiResult{}
 		}
-		res := ctl.poolDelay(call, probeSlot(service, lane), name, r.target, r.bootstrap)
+		slot := probeSlot(service, lane)
+		res := ctl.poolDelay(call, slot, name, r.target, r.bootstrap)
+		// Coming back from a manual pin, an authenticated relay may reject
+		// anonymous HEAD. Only re-test the recently observed, eligible node;
+		// never treat the HTTP rejection itself as positive API evidence.
+		if r.current == "REJECT" && name == r.prefer && res.why == aiUnexpected && e.observedExit(service, r, name) {
+			if neutral := ctl.poolDelay(call, slot, name, e.cfg.LatencyURL, true); neutral.passed() {
+				neutral.why = aiProvisional
+				return neutral
+			}
+		}
 		if name == r.current && res.known && !res.passed() && e.recentAITransfer(service, r) {
 			return aiResult{why: "检测失败，但专线仍在接收数据"}
 		}
@@ -276,6 +286,9 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 	}
 	source := r.source
 	why := result.why
+	if why == aiProvisional && !e.observedExit(service, r, choice) {
+		return nil
+	}
 	if choice != "" && choice != "REJECT" && r.current != "REJECT" && e.recentAITransfer(service, r) {
 		choice, h.fails, why = "", 0, "检测失败，但专线仍在接收数据"
 	}
@@ -287,7 +300,7 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 			why = "智能出口写入失败"
 		} else {
 			h.route.current, h.fails = choice, 0
-			if choice != "REJECT" {
+			if choice != "REJECT" && why != aiProvisional {
 				why = ""
 			}
 			e.logf("AI %s：智能优选已更新，%d 个节点，拒绝连接 %t", service, len(r.nodes), choice == "REJECT")

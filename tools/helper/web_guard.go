@@ -78,9 +78,31 @@ type webFlow struct {
 }
 
 type webTrend struct {
-	flow         webFlow
-	at, baseline time.Time
+	flow          webFlow
+	at, baseline  time.Time
 	before, after []float64
+}
+
+// Existing heavy hosts may never have a pre-promotion baseline. Briefly
+// release one persistently slow host for a natural comparison, at most once
+// per host per day. Existing tunnels are never restarted to obtain a sample.
+type transferTrial struct {
+	host  string
+	start time.Time
+	rate  float64
+}
+
+func (h *Heavy) retreat(key string, now time.Time) {
+	delete(h.sites, key)
+	delete(h.samples, key)
+	delete(h.web, key)
+	if h.avoid[key] == nil {
+		h.avoid[key] = new(avoidRec)
+	}
+	h.avoid[key].Until = now.Add(30 * time.Minute)
+	h.guardDirty, h.dirty = true, true
+	h.markChanged(ClassHeavy)
+	h.webReturns++
 }
 
 func (h *Heavy) slowTransfers(now time.Time, conns []ConnInfo) bool {
@@ -112,8 +134,17 @@ func (h *Heavy) slowTransfers(now time.Time, conns []ConnInfo) bool {
 		current[host] = webFlow{c.ID, strings.Join(c.Chains, "\x00"), c.Start(), c.Download, tier}
 	}
 	changed := false
+	if t := h.trial; t.host != "" && (now.Before(t.start) || now.Sub(t.start) >= 2*time.Minute || h.sites[t.host] == nil) {
+		delete(h.web, t.host)
+		h.trial = transferTrial{}
+		h.markChanged(ClassHeavy)
+		changed = true
+	}
 	for key, x := range h.web {
 		if current[key].id == "" {
+			if key == h.trial.host {
+				x.before = nil
+			}
 			x.flow, x.after = webFlow{}, nil
 			h.web[key] = x
 		}
@@ -132,17 +163,38 @@ func (h *Heavy) slowTransfers(now time.Time, conns []ConnInfo) bool {
 		}
 		prev, dt := x.flow, now.Sub(x.at)
 		x.flow, x.at = flow, now
-		if now.Sub(x.baseline) > 15*time.Minute || now.Before(x.baseline) {
-			x.before, x.after = nil, nil
+		if !x.baseline.IsZero() && (now.Sub(x.baseline) > 15*time.Minute || now.Before(x.baseline)) {
+			x.before, x.after, x.baseline = nil, nil, time.Time{}
 		}
 		if dt < time.Second || dt > 5*time.Second || prev.id != flow.id || prev.route != flow.route || !prev.start.Equal(flow.start) || flow.down <= prev.down {
 			x.after = nil
+			if key == h.trial.host {
+				x.before = nil
+			}
 			h.web[key] = x
 			continue
 		}
 		rate := float64(flow.down-prev.down) / dt.Seconds()
 		site := h.sites[key]
-		if !flow.tier && (site == nil || site.class() == ClassMedium) {
+		if h.trial.host == key {
+			if !flow.tier && flow.start.After(h.trial.start) && !h.pending[RuleSetHeavy] && h.providerStateKnown && !h.providerDisabled[RuleSetHeavy] {
+				if rate >= 64<<10 {
+					x.before = append(x.before, rate)
+				} else {
+					x.before = nil
+				}
+				if len(x.before) >= 4 {
+					if percentile(x.before, .5)*.4 > h.trial.rate {
+						h.retreat(key, now)
+					}
+					h.trial = transferTrial{}
+					delete(h.web, key)
+					h.markChanged(ClassHeavy)
+					changed = true
+					continue
+				}
+			}
+		} else if !flow.tier && (site == nil || site.class() == ClassMedium) {
 			if rate >= 256<<10 {
 				x.before = append(x.before, rate)
 				if len(x.before) > 8 {
@@ -150,22 +202,28 @@ func (h *Heavy) slowTransfers(now time.Time, conns []ConnInfo) bool {
 				}
 				x.baseline = now
 			}
-		} else if flow.tier && site != nil && site.class() == ClassHeavy && len(x.before) >= 4 {
+		} else if flow.tier && site != nil && site.class() == ClassHeavy {
 			if rate < 64<<10 {
 				x.after = nil
 			} else {
 				x.after = append(x.after, rate)
 			}
 			if len(x.after) >= 5 {
-				if percentile(x.after, .8) < .4*percentile(x.before, .5) {
-					delete(h.sites, key)
-					delete(h.samples, key)
-					delete(h.web, key)
-					h.avoid[key] = &avoidRec{Until: now.Add(30 * time.Minute)}
-					h.guardDirty, h.dirty, changed = true, true, true
-					h.markChanged(ClassHeavy)
-					h.webReturns++
+				tierRate := percentile(x.after, .8)
+				if len(x.before) >= 4 && tierRate < .4*percentile(x.before, .5) {
+					h.retreat(key, now)
+					changed = true
 					continue
+				}
+				if len(x.before) < 4 && tierRate < 512<<10 && h.trial.host == "" &&
+					now.Sub(site.LastTrial) >= 24*time.Hour && !h.pending[RuleSetHeavy] &&
+					h.providerStateKnown && !h.providerDisabled[RuleSetHeavy] {
+					h.trial = transferTrial{key, now, tierRate}
+					site.LastTrial = now
+					x.baseline = time.Time{}
+					h.markChanged(ClassHeavy)
+					h.dirty, changed = true, true
+					x.before = nil
 				}
 				x.after = x.after[1:]
 			}

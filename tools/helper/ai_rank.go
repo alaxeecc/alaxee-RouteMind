@@ -142,7 +142,7 @@ func (h *aiPoolHealth) choose(ctx context.Context, r aiPoolRoute, now time.Time,
 	h.last = now
 	if r.current == "REJECT" {
 		name, result := h.coldStart(ctx, r, probe)
-		if name != "" {
+		if name != "" && result.why != aiProvisional {
 			h.record(name, now, result.delay)
 		}
 		return name, result

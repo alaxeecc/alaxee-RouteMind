@@ -116,3 +116,57 @@ func TestLargeTransferRetreat(t *testing.T) {
 		})
 	}
 }
+
+func TestExistingHeavyHostTrial(t *testing.T) {
+	for _, mode := range []string{"better", "same", "no-traffic", "gap", "blocked"} {
+		t.Run(mode, func(t *testing.T) {
+			const host = "images.example.com"
+			now := time.Now()
+			h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), nil, t.Logf)
+			h.now = func() time.Time { return now }
+			h.providerStateKnown = true
+			h.providerDisabled[RuleSetHeavy] = mode == "blocked"
+			h.sites[host] = &heavySite{Class: ClassHeavy, Last: now, Hits: 30}
+			c := gconn("old", host, 700, 4096, now, "node", "大流量优选")
+			c.Metadata.Network = "tcp"
+			feed := func(bytes int64, n int) {
+				for i := 0; i < n; i++ {
+					now = now.Add(2 * time.Second)
+					c.Download += bytes
+					h.Observe([]ConnInfo{c})
+				}
+			}
+			feed(512<<10, 6)
+			if mode == "blocked" {
+				if h.trial.host != "" || len(h.List(ClassHeavy)) != 1 {
+					t.Fatal("trial despite provider conflict")
+				}
+				return
+			}
+			if h.trial.host != host || len(h.List(ClassHeavy)) != 0 || !h.pending[RuleSetHeavy] {
+				t.Fatal("no temporary baseline trial")
+			}
+			h.pending[RuleSetHeavy] = false
+			now = now.Add(time.Second)
+			c = gconn("new", host, 700, 4096, now, "other", "SMART-NEXUS")
+			c.Metadata.Network = "tcp"
+			switch mode {
+			case "better":
+				feed(3<<20, 5)
+			case "same":
+				feed(512<<10, 5)
+			case "no-traffic":
+				now = now.Add(3 * time.Minute)
+				h.Observe(nil)
+			case "gap":
+				h.observationGap()
+			}
+			if h.trial.host != "" || !h.pending[RuleSetHeavy] || h.avoided(host, now) != (mode == "better") || len(h.toKill) != 0 {
+				t.Fatalf("incorrect trial result: %+v, %+v", h.trial, h.avoid)
+			}
+			if mode != "better" && len(h.List(ClassHeavy)) != 1 {
+				t.Fatal("original tier not restored")
+			}
+		})
+	}
+}

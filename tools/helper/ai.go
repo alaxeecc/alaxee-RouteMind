@@ -59,6 +59,8 @@ func aiRouteFor(px map[string]ProxyInfo, name string) (aiRoute, bool) {
 	return aiRoute{name, slots[0], slots[1], nodes[0], nodes[1], [2]string{px[nodes[0]].Provider, px[nodes[1]].Provider}}, true
 }
 
+const aiUnexpected = "目标返回了非预期状态"
+
 // Only a timeout or a failed URL test reported by the core counts as a failure.
 // A disconnected controller, unknown node or malformed reply is inconclusive.
 func (c *Ctl) aiDelay(node, target string) (int, bool) {
@@ -120,7 +122,7 @@ func (c *Ctl) aiDelayExpected(ctx context.Context, node, target, expected string
 	// A status mismatch (including 401/403/429) is neither a transport
 	// failure on the current slot nor a reason to accept the backup.
 	if *last.Delay == 0 {
-		return 0, false, "目标返回了非预期状态"
+		return 0, false, aiUnexpected
 	}
 	if int(*last.Delay) != result.Delay {
 		return 0, false, "检测记录不匹配"

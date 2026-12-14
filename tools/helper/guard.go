@@ -125,6 +125,10 @@ func (h *Heavy) observationGap() {
 	h.samples = map[string][]heavySample{}
 	h.heavyRebaseline = true
 	h.web = nil
+	if h.trial.host != "" {
+		h.trial = transferTrial{}
+		h.markChanged(ClassHeavy)
+	}
 	h.shadow.prev = nil
 	h.shadow.at = time.Time{}
 }

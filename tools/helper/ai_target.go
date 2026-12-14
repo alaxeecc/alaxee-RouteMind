@@ -44,13 +44,6 @@ func learnedOrigin(host string) string {
 
 func aiObservation(c ConnInfo) (aiTraffic, bool) {
 	m := c.Metadata
-	if c.ID == "" || len(c.Chains) < 2 || m.Network != "tcp" || (string(m.DestinationPort) != `"443"` && string(m.DestinationPort) != "443") ||
-		!net.ParseIP(m.SourceIP).IsLoopback() || c.Upload <= 0 || c.Download < 1024 || c.Start().IsZero() {
-		return aiTraffic{}, false
-	}
-	if ip := net.ParseIP(m.DestinationIP); m.DestinationIP != "" && (ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback()) {
-		return aiTraffic{}, false
-	}
 	var service string
 	switch m.InboundName {
 	case "rm-magpie-claude":
@@ -58,6 +51,13 @@ func aiObservation(c ConnInfo) (aiTraffic, bool) {
 	case "rm-magpie-openai":
 		service = "RM-Magpie-OpenAI"
 	default:
+		return aiTraffic{}, false
+	}
+	if c.ID == "" || len(c.Chains) < 2 || m.Network != "tcp" || (string(m.DestinationPort) != `"443"` && string(m.DestinationPort) != "443") ||
+		!net.ParseIP(m.SourceIP).IsLoopback() || c.Upload <= 0 || c.Download < 1024 || c.Start().IsZero() {
+		return aiTraffic{}, false
+	}
+	if ip := net.ParseIP(m.DestinationIP); m.DestinationIP != "" && (ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback()) {
 		return aiTraffic{}, false
 	}
 	if !hasChain(c, service) || (m.SniffHost != "" && normalizeDLHost(m.SniffHost) != normalizeDLHost(m.Host)) {
@@ -164,4 +164,12 @@ func (e *Engine) recentAITransfer(service string, r aiPoolRoute) bool {
 	x := e.learning.get(service, now)
 	age := now.Sub(x.active)
 	return r.source == "learned" && x.origin == r.target && x.node == r.current && age >= 0 && age < 15*time.Second
+}
+
+const aiProvisional = "临时出口已联网，目标未接受匿名检测"
+
+func (e *Engine) observedExit(service string, r aiPoolRoute, name string) bool {
+	now := e.now()
+	x := e.learning.get(service, now)
+	return r.source == "learned" && x.origin == r.target && x.node == name && now.Sub(x.seen) < 5*time.Minute
 }
