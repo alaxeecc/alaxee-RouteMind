@@ -124,6 +124,7 @@ func (h *Heavy) observationGap() {
 	h.prev = map[string]int64{}
 	h.samples = map[string][]heavySample{}
 	h.heavyRebaseline = true
+	h.web = nil
 	h.shadow.prev = nil
 	h.shadow.at = time.Time{}
 }

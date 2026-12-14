@@ -74,10 +74,16 @@ def probe_note(path, node):
         reason, fails = report['reason'], report['fails']
         if not isinstance(reason, str) or not isinstance(fails, int):
             return ''
+        source = report.get('source')
+        if source == 'bootstrap':
+            if reason:
+                return '初始联网检测：' + reason
+            return '临时出口：HTTPS 可达，等待学习专线目标' if node != 'REJECT' else ''
+        label = {'learned': '实际目标', 'manual': '指定目标', 'default': '官方目标'}.get(source, '最近检测')
         if not reason:
-            return '' if node == 'REJECT' else '最近检测：HTTPS 可达'
+            return '' if node == 'REJECT' else label + '：HTTPS 可达'
         suffix = f'（连续 {fails} 次）' if fails else ''
-        return '最近检测：' + reason + suffix
+        return label + '：' + reason + suffix
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return ''
 

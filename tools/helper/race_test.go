@@ -228,7 +228,7 @@ func TestRacerShutdownClosesActiveTunnel(t *testing.T) {
 	smart := startEntrance(t, "smart", "ok", 10*time.Millisecond)
 	r := NewRacer(DefaultRaceConfig(), t.TempDir(), t.Logf, nil)
 	r.cfg.PathPorts = []int{smart.port}
-	r.cfg.Cap = 10 * time.Second
+	r.cfg.Cap = 500 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
 	server, client := net.Pipe()
@@ -263,7 +263,16 @@ func TestRacerShutdownClosesActiveTunnel(t *testing.T) {
 	if _, err := io.ReadFull(br, got); err != nil || string(got) != "hello-from-smart" {
 		t.Fatalf("first tunneled response %q: %v", got, err)
 	}
-	_ = client.SetReadDeadline(time.Time{})
+	// A completed handshake must not leave the short dial deadline attached.
+	time.Sleep(r.cfg.Cap + 100*time.Millisecond)
+	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Write([]byte("ping")); err != nil {
+		t.Fatal("winner closed at handshake timeout:", err)
+	}
+	if _, err := io.ReadFull(br, got[:4]); err != nil || string(got[:4]) != "ping" {
+		t.Fatalf("tunnel after handshake deadline: %q, %v", got[:4], err)
+	}
+	_ = client.SetDeadline(time.Time{})
 
 	cancel() // keep the browser socket open; shutdown itself must close the tunnel
 	select {

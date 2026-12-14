@@ -27,6 +27,7 @@ type aiCandidate struct {
 }
 
 type aiPoolConfig struct {
+	automatic bool
 	Excluded []aiCandidate `json:"excluded,omitempty"`
 	Nodes    []aiCandidate `json:"nodes"`
 	Target   string        `json:"target"`
@@ -40,7 +41,7 @@ func (e *Engine) poolConfig(service string) aiPoolConfig {
 	var cfg aiPoolConfig
 	data, err := os.ReadFile(filepath.Join(e.cfg.DataDir, service+".json"))
 	if os.IsNotExist(err) {
-		return aiPoolConfig{Target: aiTargets[service]}
+		return aiPoolConfig{Target: aiTargets[service], automatic: true}
 	}
 	var saved struct {
 		Excluded []aiCandidate `json:"excluded"`
@@ -58,6 +59,7 @@ func (e *Engine) poolConfig(service string) aiPoolConfig {
 	cfg.Target = *saved.Target
 	if cfg.Target == "" {
 		cfg.Target = aiTargets[service]
+		cfg.automatic = true
 	} else if len(cfg.Target) > 262 || !aiOrigin.MatchString(cfg.Target) || strings.HasSuffix(cfg.Target, ".localhost/") || strings.HasSuffix(cfg.Target, ".local/") {
 		return aiPoolConfig{}
 	}
@@ -122,6 +124,8 @@ func (e *Engine) writePoolFile(path string, value any) {
 }
 
 type aiPoolRoute struct {
+	source string
+	bootstrap bool
 	current string
 	lanes   int
 	target  string
@@ -130,7 +134,7 @@ type aiPoolRoute struct {
 }
 
 func (r aiPoolRoute) equal(other aiPoolRoute) bool {
-	return r.lanes == other.lanes && r.current == other.current && r.target == other.target && slices.Equal(r.nodes, other.nodes)
+	return r.source == other.source && r.bootstrap == other.bootstrap && r.lanes == other.lanes && r.current == other.current && r.target == other.target && slices.Equal(r.nodes, other.nodes)
 }
 
 func hasPool(px map[string]ProxyInfo, service string) bool {
@@ -195,7 +199,7 @@ func probeSlot(service string, lane int) string {
 	return fmt.Sprintf("%s%s%d", service, aiProbe, lane+1)
 }
 
-func (c *Ctl) poolDelay(ctx context.Context, slot, name, target string) aiResult {
+func (c *Ctl) poolDelay(ctx context.Context, slot, name, target string, bootstrap bool) aiResult {
 	path := "/proxies/" + url.PathEscape(slot)
 	pinned := func() bool {
 		var p ProxyInfo
@@ -204,7 +208,11 @@ func (c *Ctl) poolDelay(ctx context.Context, slot, name, target string) aiResult
 	if c.doContext(ctx, "PUT", path, map[string]string{"name": name}, nil) != nil || !pinned() {
 		return aiResult{why: "无法确认检测通道"}
 	}
-	delay, known, why := c.aiDelayDetail(ctx, slot, target)
+	expected := "200-299/404/405"
+	if bootstrap {
+		expected = "204"
+	}
+	delay, known, why := c.aiDelayExpected(ctx, slot, target, expected)
 	if !pinned() {
 		return aiResult{why: "检测通道状态已变化"}
 	}
@@ -214,6 +222,7 @@ func (c *Ctl) poolDelay(ctx context.Context, slot, name, target string) aiResult
 // Reports are local, short-lived observations, not diagnoses of user requests.
 // Never store a target URL or raw controller error in the report.
 type aiReport struct {
+	Source string `json:"source"`
 	At     int64  `json:"at"`
 	Route  string `json:"route"`
 	Reason string `json:"reason"`
@@ -222,7 +231,7 @@ type aiReport struct {
 }
 
 func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, service string, px map[string]ProxyInfo) *aiHealth {
-	r, ok := poolRoute(px, service, e.poolConfig(service))
+	r, ok := e.effectivePool(px, service)
 	if !ok || (len(r.nodes) == 0 && r.current == "REJECT") {
 		return nil
 	}
@@ -230,7 +239,7 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 		health = new(aiHealth)
 	}
 	h := &health.pool
-	if r.current == "REJECT" {
+	if r.current == "REJECT" && r.prefer == "" {
 		if hint := e.poolHint(service); slices.Contains(r.nodes, hint) {
 			r.prefer = hint.Name
 		}
@@ -250,18 +259,26 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 			}
 			return aiResult{}
 		}
-		return ctl.poolDelay(call, probeSlot(service, lane), name, r.target)
+		res := ctl.poolDelay(call, probeSlot(service, lane), name, r.target, r.bootstrap)
+		if name == r.current && res.known && !res.passed() && e.recentAITransfer(service, r) {
+			return aiResult{why: "检测失败，但专线仍在接收数据"}
+		}
+		return res
 	})
 	if probeCtx.Err() != nil || !active() {
 		return nil
 	}
 	// Discard the batch on manual selection, profile reload or settings change.
 	fresh, err := ctl.aiSnapshot()
-	latest, valid := poolRoute(fresh, service, e.poolConfig(service))
+	latest, valid := e.effectivePool(fresh, service)
 	if err != nil || !valid || !r.equal(latest) || !active() {
 		return nil
 	}
+	source := r.source
 	why := result.why
+	if choice != "" && choice != "REJECT" && r.current != "REJECT" && e.recentAITransfer(service, r) {
+		choice, h.fails, why = "", 0, "检测失败，但专线仍在接收数据"
+	}
 	if choice == "" && r.current == "REJECT" && why == "" {
 		why = "首轮检测未完成"
 	}
@@ -278,7 +295,7 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 	}
 	if why != "" {
 		e.logf("AI %s：%s，连续明确失败 %d 次", service, why, h.fails)
-	} else if choice != "" || h.hinted.IsZero() || now.Sub(h.hinted) >= 24*time.Hour {
+	} else if !r.bootstrap && (choice != "" || h.hinted.IsZero() || now.Sub(h.hinted) >= 24*time.Hour) {
 		for _, id := range r.nodes {
 			if id.Name == h.route.current {
 				e.saveHint(service, id)
@@ -288,6 +305,6 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 		}
 	}
 	stamp := fmt.Sprintf("%x", sha256.Sum256([]byte(h.route.current)))
-	e.writePoolFile(filepath.Join(e.cfg.DataDir, service+".probe.json"), aiReport{e.now().Unix(), stamp, why, h.fails, r.lanes})
+	e.writePoolFile(filepath.Join(e.cfg.DataDir, service+".probe.json"), aiReport{source, e.now().Unix(), stamp, why, h.fails, r.lanes})
 	return health
 }

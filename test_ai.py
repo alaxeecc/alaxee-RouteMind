@@ -156,6 +156,18 @@ class AIRouteTests(unittest.TestCase):
             ai_pools.save_target(path, '')
             self.assertEqual(json.loads(path.read_text()), {'target': ''})
 
+    def test_auto_target_status_never_claims_api_access(self):
+        with tempfile.TemporaryDirectory() as root:
+            report = Path(root) / 'probe.json'
+            data = dict(at=int(time.time()), route=hashlib.sha256(b'node').hexdigest(),
+                        reason='', fails=0, lanes=4)
+            for source, expected in [('bootstrap', '临时出口'), ('learned', '实际目标'), ('manual', '指定目标')]:
+                report.write_text(json.dumps(dict(data, source=source)), encoding='utf-8')
+                note = ai_pools.probe_note(report, 'node')
+                self.assertIn(expected, note)
+                self.assertNotIn('API 可用', note)
+                self.assertNotIn('node', note)
+
     def test_opt_in_urls(self):
         self.assertEqual(desktop.MAGPIE_URL, 'http://127.0.0.1:47891/Magpie.js')
         self.assertEqual(desktop.MAGPIE_PORTS, {'Claude': 47898, 'OpenAI': 47899})

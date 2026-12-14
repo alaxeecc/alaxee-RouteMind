@@ -388,7 +388,10 @@ type ConnInfo struct {
 		Host        string `json:"host"`
 		SniffHost   string `json:"sniffHost"`
 		Process     string `json:"process"`
-		InboundName string `json:"inboundName"`
+		InboundName     string          `json:"inboundName"`
+		SourceIP        string          `json:"sourceIP"`
+		DestinationIP   string          `json:"destinationIP"`
+		DestinationPort json.RawMessage `json:"destinationPort"`
 	} `json:"metadata"`
 }
 

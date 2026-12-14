@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -77,6 +78,8 @@ type Heavy struct {
 	ctl  *Ctl
 
 	mu                  sync.Mutex
+	web                 map[string]webTrend
+	webReturns          int
 	shadow              transferShadow // 仅在内存观察，不参与决策
 	sites               map[string]*heavySite
 	prev                map[string]int64 // 连接 id → 上次看到的下载字节数
@@ -102,6 +105,7 @@ type Heavy struct {
 	guardDirty      bool
 	toKill          []string
 	toBan           []string
+	OnConnections   func(time.Time, []ConnInfo)
 	OnBadNode       func(node string, until time.Time) // 节点经常卡住时通知测速助手换节点
 
 	// dlwatch.go
@@ -189,7 +193,7 @@ func (h *Heavy) List(class ...string) []string {
 func (h *Heavy) TransferReport() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.shadow.report(h.now())
+	return fmt.Sprintf("大流量保护：本次运行 %d 个主机暂退分档。\r\n", h.webReturns) + h.shadow.report(h.now())
 }
 
 func processExeName(process string) string {
@@ -240,6 +244,9 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 	defer h.mu.Unlock()
 	h.shadow.observe(now, conns)
 	gChanged, bans, kill := h.guardObserve(conns, now)
+	if h.slowTransfers(now, conns) {
+		gChanged = true
+	}
 	h.toBan = append(h.toBan, bans...)
 	h.toKill = append(h.toKill, kill...)
 	next := make(map[string]int64, len(conns))
@@ -676,6 +683,9 @@ func (h *Heavy) Run(ctx context.Context) {
 			continue
 		}
 		fails = 0
+		if h.OnConnections != nil {
+			h.OnConnections(h.now(), conns)
+		}
 		if h.Direct != nil {
 			h.Direct.Observe(conns)
 			if h.Direct.TakeChanged() {

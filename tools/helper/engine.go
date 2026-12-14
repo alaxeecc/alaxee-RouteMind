@@ -139,6 +139,7 @@ type State struct {
 }
 
 type Engine struct {
+	learning aiLearning
 	cfg   Config
 	ctlMu sync.RWMutex
 	ctl   *Ctl

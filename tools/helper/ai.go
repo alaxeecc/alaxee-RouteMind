@@ -74,6 +74,10 @@ func (c *Ctl) aiDelayDetail(ctx context.Context, node, target string) (int, bool
 		// A public HEAD on an API root may have no resource or no HEAD handler.
 		expected = "200-299/404/405"
 	}
+	return c.aiDelayExpected(ctx, node, target, expected)
+}
+
+func (c *Ctl) aiDelayExpected(ctx context.Context, node, target, expected string) (int, bool, string) {
 	q := url.Values{"url": {target}, "timeout": {"5000"}, "expected": {expected}}
 	var result struct {
 		Delay int `json:"delay"`

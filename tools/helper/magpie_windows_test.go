@@ -54,6 +54,16 @@ func (n *magpieNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer req.Body.Close()
+	if req.URL.Path == "/learn" {
+		conn.SetDeadline(time.Now().Add(20 * time.Second))
+		io.WriteString(stream, "HTTP/1.1 200 OK\r\nContent-Length: 4097\r\nConnection: close\r\n\r\n"+strings.Repeat("a", 4096))
+		select {
+		case <-n.resume:
+			io.WriteString(stream, "z")
+		case <-time.After(15 * time.Second):
+		}
+		return
+	}
 	if req.URL.Path == "/stream" {
 		conn.SetDeadline(time.Now().Add(30 * time.Second))
 		io.WriteString(stream, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nfirst")
@@ -158,6 +168,7 @@ func TestMagpieCore(t *testing.T) {
 	}
 	e := testEngine(t, time.Now())
 	e.logf = t.Logf
+	e.cfg.LatencyURL = origin.URL + "/probe" // isolated bootstrap, never a public endpoint
 	e.setController(ctl)
 	panel := func(state string) {
 		t.Helper()
@@ -346,6 +357,41 @@ func TestMagpieCore(t *testing.T) {
 	request(47898, origin.URL, "backup")
 	ordinary()
 	t.Log("remembered provider exit reverified and retained despite latency; ordinary paths unchanged")
+	// The proxy fixture terminates CONNECT locally and has the example.com
+	// test certificate. Neither the learner nor the fixture resolves a public name.
+	learnClient := http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{
+		Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: "127.0.0.1:47899"}),
+		TLSClientConfig: &tls.Config{RootCAs: roots},
+	}}
+	learnResp, err := learnClient.Get("https://example.com/learn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer learnResp.Body.Close()
+	if _, err := io.CopyN(io.Discard, learnResp.Body, 4096); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		clock = clock.Add(2 * time.Second)
+		rows, err := ctl.Connections()
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.learning.observe(clock, rows)
+	}
+	if x := e.learning.get(openai, clock); x.origin != "https://example.com/" || x.node != "openai" {
+		t.Fatal("did not learn the loopback fixture's destination on the OpenAI inlet")
+	}
+	before = nodes["openai"].relay.Load()
+	e.checkAI(ctx, ctl, health)
+	if nodes["openai"].relay.Load() <= before || health[openai].pool.route.source != "learned" {
+		t.Fatal("learned host was not actually probed")
+	}
+	close(nodes["openai"].resume)
+	if rest, err := io.ReadAll(learnResp.Body); err != nil || string(rest) != "z" {
+		t.Fatal("learning interrupted the stream")
+	}
+	t.Log("automatic target: bootstrap, actual connection metadata, relay probe and uninterrupted stream verified")
 	if edge != nil {
 		edge.resume(t, "switched")
 		edge.checkpoint(t, "after-switch")

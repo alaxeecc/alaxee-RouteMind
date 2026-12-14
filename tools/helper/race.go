@@ -89,6 +89,7 @@ type raceRec struct {
 }
 
 type Racer struct {
+	images  map[string]imageTrial
 	control func() bool
 	cfg     RaceConfig
 	dir     string
@@ -530,6 +531,12 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 	// 面板的配对检测固定走普通竞速策略，避免把人工流量当作用户访问。
 	diagnostic := req.Header.Get("X-RouteMind-Diagnostic") == "1"
 	useDirect := !diagnostic && r.Direct != nil && r.Direct.Leg(site, host)
+	imageHost := normalizeDLHost(host)
+	compareImage := medium && !diagnostic && !useDirect && len(paths) > 1 && heavyKey(imageHost) == imageHost
+	if compareImage && r.originalFirst(imageHost, paths[0].key) {
+		paths[0], paths[1] = paths[1], paths[0]
+		compareImage = false
+	}
 	arm := ""
 	if !diagnostic && !medium && !useDirect && len(paths) > 1 && r.control != nil {
 		arm = "race"
@@ -542,8 +549,11 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 		paths = append([]racePath{paths[0], {port: r.Direct.cfg.Port, key: KeyDirect}}, paths[1:]...)
 	}
 	hedge := r.hedgeDelay(site)
-	if medium && hedge == 0 {
-		hedge = r.cfg.HedgeDefault
+	if medium {
+		// Do not keep Smart waiting behind a slow image route for up to 1.5s.
+		if hedge == 0 || hedge > r.cfg.HedgeMin {
+			hedge = r.cfg.HedgeMin
+		}
 	}
 
 	start := time.Now()
@@ -646,6 +656,9 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 			return
 		}
 		r.nodeOutcomes(paths, own)
+		if compareImage && paths[1].key == "" && ctx.Err() == nil {
+			r.noteImage(imageHost, paths[0].key, own[0], ttfb[1])
+		}
 		if useDirect {
 			si := -1
 			for i, p := range paths {
@@ -689,6 +702,11 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 		finish()
 		return
 	}
+	// Cap limits the handshake, not the lifetime of an established tunnel.
+	// Detach only the winner from the race timer. Shutdown must still unblock
+	// both copy directions, including when the browser is idle.
+	win.pc.stopClose()
+	win.pc.stopClose = context.AfterFunc(ctx, win.pc.closeUnderlying)
 	_ = win.pc.SetReadDeadline(time.Time{})
 	// 输了的几路：继续等到它们回应（或到时间）再关掉——这样才知道「只用 Smart」会怎样
 	go func(pending int) {
@@ -796,6 +814,7 @@ func (r *Racer) Report() string {
 	r.mu.Unlock()
 	var b strings.Builder
 	b.WriteString(evaluateRace(recs, r.now(), r.cfg) + "\r\n")
+	b.WriteString(r.imageReport())
 	hours := r.cfg.Keep.Hours()
 	noBackup := len(r.pathsSmartFirst()) == 1
 	if len(recs) < 30 {

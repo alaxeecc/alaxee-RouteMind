@@ -25,8 +25,8 @@ import updater
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
 FONT = 'Microsoft YaHei UI'
-VERSION = '24.9'
-AB_VERSIONS = ('24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', VERSION)
+VERSION = '24.10'
+AB_VERSIONS = ('24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', VERSION)
 PAUSE_VERSIONS = ('24.1', *AB_VERSIONS)
 
 
@@ -489,11 +489,11 @@ class Panel(tk.Tk):
         win.title(service + ' · 专线设置')
         win.transient(self.ai_window)
         win.grab_set()
-        label(win, '检测地址（留空使用官方 API）', bold=True).pack(fill='x', pady=(0, 4))
+        label(win, '检测地址（留空自动学习专线目标）', bold=True).pack(fill='x', pady=(0, 4))
         entry = ttk.Entry(win, font=(FONT, 10))
         entry.insert(0, ai_pools.read_target(path))
         entry.pack(fill='x')
-        label(win, '中转只填 https://域名。助手只检测根路径，不发送密钥。', fg=MUTED).pack(fill='x', pady=(4, 12))
+        label(win, '可手动指定 https://域名。只检测根路径，不发送密钥。', fg=MUTED).pack(fill='x', pady=(4, 12))
         group = self.proxies['RM-Magpie-' + service]
         available = group.get('_eligible', {})
         excluded = list(group.get('_excluded', []))
@@ -551,7 +551,7 @@ class Panel(tk.Tk):
         notice = label(win, fg='#884420')
         notice.pack(fill='x', pady=(6, 0))
         label(win, '1. 在 Clash Party 启用并重载 Magpie.js。旧版请先更新这张覆写。').pack(fill='x', pady=(8, 2))
-        label(win, '2. 默认在各自分组内智能优选。点具体节点即可固定，中转检测地址在「专线设置」。').pack(fill='x')
+        label(win, '2. 默认在各自分组内智能优选。点具体节点即可固定，检测地址留空即可自动学习。').pack(fill='x')
         label(win, '3. 刷新状态，复制到 Magpie 对应供应商的「代理」，不要改 API 地址。').pack(fill='x', pady=(2, 10))
 
         def copy_url(url, what):
