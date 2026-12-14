@@ -231,6 +231,7 @@ func TestPoolEmergency(t *testing.T) {
 	round(0, 0, "")
 	round(0, 0, "")
 	round(0, 80, "b")
+	r.current, h.route.current = "b", "b"
 	r.nodes = r.nodes[:1]
 	round(80, 0, "REJECT")
 }
