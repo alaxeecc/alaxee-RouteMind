@@ -30,6 +30,8 @@ type magpieNode struct {
 	status atomic.Int32 // zero closes the tunnel to simulate a transport failure
 	probes atomic.Int32
 	hits   atomic.Int32
+	relay  atomic.Int32
+	slow   atomic.Bool
 }
 
 func (n *magpieNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -52,8 +54,14 @@ func (n *magpieNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer req.Body.Close()
 	code := int32(200)
-	if req.Method == "HEAD" && req.URL.Path == "/probe" {
+	if req.Method == "HEAD" && (req.URL.Path == "/probe" || (req.Host == "example.com" && req.URL.Path == "/")) {
 		n.probes.Add(1)
+		if req.Host == "example.com" {
+			n.relay.Add(1)
+		}
+		if n.slow.Load() {
+			time.Sleep(200 * time.Millisecond)
+		}
 		code = n.status.Load()
 		if code == 0 {
 			return
@@ -133,9 +141,12 @@ func TestMagpieCore(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	e := testEngine(t, time.Now())
+	e.logf = t.Logf
+	e.setController(ctl)
 	panel := func(state string) {
 		t.Helper()
-		p := exec.CommandContext(ctx, "python", "-X", "utf8", "-m", "tools.helper.e2e.magpie_panel", pipe, strconv.Itoa(cmd.Process.Pid), state)
+		p := exec.CommandContext(ctx, "python", "-X", "utf8", "-m", "tools.helper.e2e.magpie_panel", pipe, strconv.Itoa(cmd.Process.Pid), state, e.cfg.DataDir)
 		p.Dir = "../.."
 		if out, err := p.CombinedOutput(); err != nil {
 			t.Fatalf("panel (%s): %v: %s", state, err, out)
@@ -193,15 +204,40 @@ func TestMagpieCore(t *testing.T) {
 		}
 	}
 	ordinary()
-	for slot, name := range map[string]string{claude + "-主": "primary", claude + "-备": "backup", openai + "-主": "openai"} {
-		if err := ctl.Select(slot, name); err != nil {
-			t.Fatal(err)
-		}
+	old := aiTargets
+	defer func() { aiTargets = old }()
+	aiTargets = map[string]string{claude: origin.URL + "/probe", openai: origin.URL + "/probe"}
+	health := map[string]*aiHealth{}
+	primary, backup := nodes["primary"], nodes["backup"]
+	e.checkAI(ctx, ctl, health)
+	if len(health) != 0 || primary.probes.Load()+backup.probes.Load()+nodes["openai"].probes.Load() != 0 {
+		t.Fatal("empty pool probed nodes")
 	}
-	panel("主")
+	panel("configure") // Python writes actual approvals in the test data directory.
+	backup.status.Store(403)
+	e.checkAI(ctx, ctl, health)
+	panel("auto")
 	request(47898, origin.URL, "primary")
 	request(47899, origin.URL, "openai")
-	t.Log("dual listeners, initial REJECT, independent exits and original rules OK")
+	if primary.relay.Load() == 0 || nodes["openai"].relay.Load() != 0 {
+		t.Fatal("custom HTTPS origin not isolated")
+	}
+	t.Log("dual listeners, empty REJECT, independent relay and default targets OK")
+	if err := ctl.Select(claude, "backup"); err != nil {
+		t.Fatal(err)
+	}
+	beforePin := primary.probes.Load() + backup.probes.Load()
+	e.checkAI(ctx, ctl, health)
+	if health[claude] != nil || primary.probes.Load()+backup.probes.Load() != beforePin {
+		t.Fatal("probed a manually pinned service")
+	}
+	panel("fixed")
+	request(47898, origin.URL, "backup")
+	if err := ctl.Select(claude, claude+aiAuto); err != nil {
+		t.Fatal(err)
+	}
+	request(47898, origin.URL, "primary")
+	t.Log("provider pin preserved; user restored automatic selection")
 
 	// Keep the same browser and extension session across the actual switch.
 	var edge *edgeSession
@@ -211,15 +247,7 @@ func TestMagpieCore(t *testing.T) {
 		edge.checkpoint(t, "before-switch")
 	}
 
-	old := aiTargets
-	defer func() { aiTargets = old }()
-	aiTargets = map[string]string{claude: origin.URL + "/probe", openai: origin.URL + "/probe"}
-	e := testEngine(t, time.Now())
-	e.logf = t.Logf
-	e.setController(ctl)
-	health := map[string]*aiHealth{}
-	primary, backup := nodes["primary"], nodes["backup"]
-	round := func(status int32, fails int, switched bool) {
+	round := func(status int32, fails int, want string) {
 		t.Helper()
 		primary.status.Store(status)
 		before := primary.probes.Load()
@@ -228,46 +256,51 @@ func TestMagpieCore(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if primary.probes.Load() != before+1 || health[openai] == nil || health[openai].fails != 0 || px[openai].Now != openai+"-主" {
-			t.Fatalf("probe missing or OpenAI affected: Claude=%+v OpenAI=%+v", px[claude], px[openai])
+		if primary.probes.Load() != before+1 || health[openai] == nil || px[openai+aiAuto].Now != "openai" || px[openai].Now != openai+aiAuto {
+			t.Fatalf("probe missing or OpenAI affected: %+v", px[openai+aiAuto])
 		}
-		if switched {
-			if px[claude].Now != claude+"-备" || health[claude] != nil {
-				t.Fatalf("expected failover, got %+v", px[claude])
-			}
-		} else if h := health[claude]; h == nil || h.fails != fails || px[claude].Now != claude+"-主" {
-			t.Fatalf("status %d: expected primary, streak %d; got %+v, %+v", status, fails, h, px[claude])
+		if h := health[claude]; h == nil || h.pool.fails != fails || px[claude].Now != claude+aiAuto || px[claude+aiAuto].Now != want {
+			t.Fatalf("status %d: expected %s, streak %d; got %+v, %+v", status, want, fails, px[claude+aiAuto], h)
 		}
 	}
 	for _, status := range []int32{401, 403, 429} {
-		round(0, 1, false)
-		round(0, 2, false)
-		round(status, 0, false)
-	}
-	if backup.probes.Load() != 0 {
-		t.Fatal("HTTP responses must not trigger backup checks")
+		round(0, 1, "primary")
+		round(0, 2, "primary")
+		round(status, 0, "primary")
 	}
 	t.Log("401/403/429 each broke a two-failure streak")
-	backup.status.Store(403)
-	round(0, 1, false)
-	round(0, 2, false)
-	round(0, 3, false)
-	if backup.probes.Load() != 1 {
-		t.Fatal("expected one rejected backup check")
-	}
-	round(204, 0, false)
+	round(0, 1, "primary")
+	round(0, 2, "primary")
+	round(0, 3, "primary")
+	round(204, 0, "primary")
 	backup.status.Store(404)
-	round(0, 1, false)
-	round(0, 2, false)
-	round(0, 0, true)
-	if backup.probes.Load() != 2 {
-		t.Fatal("backup not rechecked before switching")
+	round(0, 1, "primary")
+	round(0, 2, "primary")
+	before := backup.probes.Load()
+	round(0, 0, "backup")
+	if backup.probes.Load() != before+1 {
+		t.Fatal("backup not freshly verified")
 	}
-	panel("备")
+	panel("auto")
 	request(47898, origin.URL, "backup")
 	request(47899, origin.URL, "openai")
 	ordinary()
-	t.Log("unhealthy backup blocked; third failure switched only Claude to file-provider backup")
+	t.Log("unhealthy candidate blocked; third failure switched only Claude to file-provider backup")
+	// A recovered node can win on quality after the cooldown, without an outage.
+	clock := e.now()
+	e.now = func() time.Time { return clock }
+	backup.slow.Store(true)
+	for i := 1; i <= 10; i++ {
+		clock = clock.Add(time.Minute)
+		want := "backup"
+		if i == 10 {
+			want = "primary"
+		}
+		round(204, 0, want)
+	}
+	request(47898, origin.URL, "primary")
+	ordinary()
+	t.Log("recovered node won after cooldown; ordinary paths unchanged")
 	if edge != nil {
 		edge.resume(t, "switched")
 		edge.checkpoint(t, "after-switch")

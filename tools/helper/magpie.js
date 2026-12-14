@@ -1,4 +1,4 @@
-// RouteMind 24.5 · Magpie 供应商入口：只增加本机代理入口，不改浏览器规则。
+// RouteMind 24.6 · Magpie 供应商入口：只增加本机代理入口，不改浏览器规则。
 function main(config) {
   const entries = [
     { group: 'RM-Magpie-Claude', port: 47898 },
@@ -15,7 +15,9 @@ function main(config) {
 
   const proxies = Array.isArray(config.proxies) ? config.proxies : []
   const names = []
-  for (const item of entries) names.push(item.group, item.group + '-主', item.group + '-备', item.group + '-v1')
+  for (const item of entries) {
+    for (const suffix of ['', '-智能优选', '-检测', '-v2', '-主', '-备', '-v1']) names.push(item.group + suffix)
+  }
   if (groups.concat(proxies).some(p => p && names.includes(p.name))) return config
   const pool = config['proxy-providers']
   if (pool !== undefined && (!pool || typeof pool !== 'object' || Array.isArray(pool))) return config
@@ -50,14 +52,16 @@ function main(config) {
   }
 
   for (const item of entries) {
-    const slots = [item.group + '-主', item.group + '-备']
-    for (const name of slots) {
-      const slot = { name, type: 'select', proxies: ['REJECT', ...nodes], 'empty-fallback': 'REJECT' }
+    // Only the user changes the outer selector. Testing a provider node must
+    // never put it on the listener's live path, even for a single request.
+    const auto = item.group + '-智能优选'
+    for (const name of [auto, item.group + '-检测', item.group]) {
+      const hidden = name !== item.group
+      const slot = { name, type: 'select', hidden, proxies: [hidden ? 'REJECT' : auto, ...nodes], 'empty-fallback': 'REJECT' }
       if (use.length) slot.use = use.slice()
       groups.push(slot)
     }
-    groups.push({ name: item.group, type: 'select', proxies: slots })
-    groups.push({ name: item.group + '-v1', type: 'select', proxies: ['REJECT'], hidden: true })
+    groups.push({ name: item.group + '-v2', type: 'select', proxies: ['REJECT'], hidden: true })
     listeners.push({
       name: item.group.toLowerCase(), type: 'mixed', listen: '127.0.0.1',
       port: item.port, proxy: item.group, udp: false

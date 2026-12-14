@@ -17,6 +17,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
+import ai_pools
 import diagnosis
 import routemind as rm
 import updater
@@ -24,8 +25,8 @@ import updater
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
 FONT = 'Microsoft YaHei UI'
-VERSION = '24.5'
-AB_VERSIONS = ('24.2', '24.3', '24.4', VERSION)
+VERSION = '24.6'
+AB_VERSIONS = ('24.2', '24.3', '24.4', '24.5', VERSION)
 PAUSE_VERSIONS = ('24.1', *AB_VERSIONS)
 
 
@@ -95,7 +96,13 @@ def load(diagnose=False, inspect_ai=False):
                 row.speed = download.get(row.name, 0)
             groups[group['name']] = rows
     ports = set() if inspect_ai else None
-    if inspect_ai and any('RM-Magpie-' + name + '-v1' in proxies for name in MAGPIE_PORTS):
+    if inspect_ai:
+        for name in MAGPIE_PORTS:
+            group = 'RM-Magpie-' + name
+            if group + '-v2' in proxies and group in proxies:
+                ai_pools.attach(proxies, group, nodes, DATA)
+    if inspect_ai and any('RM-Magpie-' + name + suffix in proxies
+                          for name in MAGPIE_PORTS for suffix in ('-v1', '-v2')):
         try:
             ports = rm.read_core(lambda pipe: diagnosis.core_listeners(pipe, MAGPIE_PORTS.values()))
         except (OSError, RuntimeError, AttributeError):
@@ -124,6 +131,8 @@ def magpie_status(proxies, service, ports, display):
     marker = proxies.get(group + '-v1')
     if not proxies:
         return '请检查 Clash Party 连接', False
+    if group + '-v2' in proxies:
+        return ai_pools.status(proxies, group, MAGPIE_PORTS[service] in ports, display)
     if marker is None:
         return '未检测到 Magpie 覆写，请导入并重载', False
     slots = [group + '-主', group + '-备']
@@ -468,6 +477,68 @@ class Panel(tk.Tk):
         self.pause.config(text='恢复测速' if PAUSE.exists() else '暂停测速')
         self.draw()
 
+    def edit_pool(self, service):
+        group = 'RM-Magpie-' + service
+        path = DATA / (group + '.json')
+        choices = self.proxies[group]['_eligible']
+        approved, target = ai_pools.read(path, choices)
+        win = tk.Toplevel(self.ai_window, bg=BG, padx=20, pady=16)
+        win.title(service + ' · 智能优选')
+        win.transient(self.ai_window)
+        win.grab_set()
+        label(win, '允许自动使用的节点', 13, TEAL, True).pack(fill='x')
+        label(win, '单击多选，最多 12 个。清空后，助手下轮会关闭自动出口。', fg=MUTED).pack(fill='x', pady=(4, 8))
+        names = list(choices)
+        wrap = tk.Frame(win)
+        wrap.pack(fill='both', expand=True)
+        box = tk.Listbox(wrap, selectmode=tk.MULTIPLE, exportselection=False, width=55,
+                         height=12, font=(FONT, 10), selectbackground=TEAL, relief='flat')
+        scroll = ttk.Scrollbar(wrap, command=box.yview)
+        box.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right', fill='y')
+        box.pack(fill='both', expand=True)
+        aliases = {n.name: n.alias for rows in self.groups.values() for n in rows if n.alias != '—'}
+        show = tk.BooleanVar(value=self.names.get())
+
+        def populate(selected):
+            box.delete(0, 'end')
+            for i, name in enumerate(names):
+                box.insert('end', name if show.get() else aliases.get(name, f'候选 {i+1}'))
+                if name in selected:
+                    box.selection_set(i)
+
+        populate(approved)
+        tk.Checkbutton(win, text='在此窗口显示节点名', variable=show, bg=BG, font=(FONT, 10),
+                       command=lambda: populate([names[i] for i in box.curselection()])).pack(anchor='w')
+        label(win, '检测地址（留空使用官方 API）', bold=True).pack(fill='x', pady=(8, 4))
+        entry = ttk.Entry(win, font=(FONT, 10))
+        entry.insert(0, target)
+        entry.pack(fill='x')
+        label(win, '中转只填 https://域名。助手只检测根路径，不发送密钥。', fg=MUTED).pack(fill='x', pady=(4, 12))
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill='x')
+        count = label(bar, fg=TEAL)
+        count.pack(side='left')
+
+        def update_count(event=None):
+            count.config(text=f'已选 {len(box.curselection())} / {ai_pools.LIMIT}')
+
+        box.bind('<<ListboxSelect>>', update_count)
+        update_count()
+
+        def save():
+            try:
+                ai_pools.save(path, [choices[names[i]] for i in box.curselection()], entry.get())
+            except (ValueError, OSError) as exc:
+                messagebox.showerror('未保存', str(exc), parent=win)
+                return
+            win.destroy()
+            if not self.busy:
+                self.update_data()
+
+        button(bar, '保存候选', save, True)
+        button(bar, '取消', win.destroy)
+
     def ai_routes(self):
         if self.ai_window and self.ai_window.winfo_exists():
             self.ai_window.lift()
@@ -481,8 +552,8 @@ class Panel(tk.Tk):
         label(title, 'Magpie 供应商专线', 14, TEAL, True).pack(side='left')
         notice = label(win, fg='#884420')
         notice.pack(fill='x', pady=(6, 0))
-        label(win, '1. 在 Clash Party「覆写」导入一次，启用并重载。').pack(fill='x', pady=(8, 2))
-        label(win, '2. 在「代理」为所需的 RM-Magpie 分组选择主节点，备用可留空。').pack(fill='x')
+        label(win, '1. 在 Clash Party 启用并重载 Magpie.js。旧版请先更新这张覆写。').pack(fill='x', pady=(8, 2))
+        label(win, '2. 只为需要的供应商设置候选。分组默认智能优选，点具体节点即可固定。').pack(fill='x')
         label(win, '3. 刷新状态，复制到 Magpie 对应供应商的「代理」，不要改 API 地址。').pack(fill='x', pady=(2, 10))
 
         def copy_url(url, what):
@@ -497,12 +568,13 @@ class Panel(tk.Tk):
             row = tk.Frame(win, bg='white', padx=12, pady=8)
             row.pack(fill='x', pady=1)
             btn = button(row, '复制代理', lambda u=url, s=service: copy_url(u, s + ' 代理'), True)
+            edit = button(row, '设置候选', lambda s=service: self.edit_pool(s))
             info = tk.Frame(row, bg='white')
             info.pack(side='left', fill='x', expand=True)
             label(info, f'{service}     {url}', 11, INK, True).pack(fill='x')
             state = label(info, fg=MUTED)
             state.pack(fill='x', pady=(2, 0))
-            states[service] = (state, btn)
+            states[service] = (state, btn, edit)
 
         label(win, 'DeepSeek、Qwen 和浏览器不变。仅对应供应商的模型、账号及密钥代理需继承。', fg=MUTED).pack(fill='x', pady=(10, 2))
         label(win, '这里只核对本机入口和分组。网络可达不代表账号或地区获准使用。', fg=MUTED).pack(fill='x')
@@ -524,10 +596,15 @@ class Panel(tk.Tk):
                 warnings.append('测速已暂停，专线不自动切换。')
             if any('RM-AI-' + s + '-v1' in self.proxies for s in ('Claude', 'OpenAI', 'OpenCode')):
                 warnings.append('仅需 Magpie 时，请停用旧 AI 域名覆写，避免影响浏览器。')
-            notice.config(text='\n'.join(warnings) or '连续三次网络检测失败且备用通过才切换，不中断已有连接。',
+            notice.config(text='\n'.join(warnings) or '每分钟检测。点回「智能优选」恢复自动选择，不主动断开旧连接。',
                           justify='left', fg='#884420' if warnings else MUTED)
-            for service, (state, btn) in states.items():
+            for service, (state, btn, edit) in states.items():
+                group = 'RM-Magpie-' + service
+                available = self.proxies.get(group, {}).get('_eligible')
+                edit.config(state='normal' if ready and available is not None and not self.busy else 'disabled')
                 text, usable = magpie_status(self.proxies, service, self.ai_ports, self.route)
+                if group + '-v1' in self.proxies:
+                    text = '旧版主备 · ' + text
                 state.config(text=text, fg=TEAL if usable else '#884420')
                 btn.config(state='normal' if ready and usable and not self.busy else 'disabled')
             win.after(1000, refresh)

@@ -10,9 +10,7 @@ import (
 	"time"
 )
 
-// Public endpoints only. HTTPS reachability says nothing about account/model access.
-// The user chooses the primary and backup nodes in Clash Party; the helper never
-// claims that a node is unrestricted and never changes an account or model.
+// Default endpoints. HTTPS reachability says nothing about account/model access.
 var aiTargets = map[string]string{
 	"RM-AI-Claude":     "https://claude.ai/robots.txt",
 	"RM-AI-OpenAI":     "https://chatgpt.com/robots.txt",
@@ -50,12 +48,7 @@ func aiRouteFor(px map[string]ProxyInfo, name string) (aiRoute, bool) {
 		if s.Now == "REJECT" {
 			continue
 		}
-		n := px[s.Now]
-		if n.Name != s.Now || n.All != nil || strings.HasPrefix(s.Now, "RM-") {
-			return aiRoute{}, false
-		}
-		switch strings.ToLower(n.Type) {
-		case "", "direct", "reject", "rejectdrop", "reject-drop", "pass", "passrule", "compatible", "dns", "smart", "selector", "fallback", "urltest", "loadbalance":
+		if !aiLeaf(s.Now, px[s.Now]) {
 			return aiRoute{}, false
 		}
 		nodes[i] = s.Now
@@ -113,7 +106,23 @@ func (c *Ctl) aiDelay(node, target string) (int, bool) {
 	return result.Delay, true
 }
 
+func aiLeaf(name string, n ProxyInfo) bool {
+	if name == "" || n.Name != name || n.All != nil || strings.HasPrefix(strings.ToUpper(name), "RM-") {
+		return false
+	}
+	switch strings.ToUpper(name) {
+	case "REJECT", "REJECT-DROP", "DIRECT", "GLOBAL", "PASS", "COMPATIBLE":
+		return false
+	}
+	switch strings.ToLower(n.Type) {
+	case "", "direct", "reject", "rejectdrop", "reject-drop", "pass", "passrule", "compatible", "dns", "smart", "select", "selector", "fallback", "urltest", "url-test", "loadbalance", "load-balance":
+		return false
+	}
+	return true
+}
+
 type aiHealth struct {
+	pool  aiPoolHealth
 	route aiRoute
 	fails int
 }
@@ -167,7 +176,9 @@ func (c *Ctl) aiSnapshot() (map[string]ProxyInfo, error) {
 		return nil, err
 	}
 	for service := range aiTargets {
-		if _, enabled := px[service+"-v1"]; enabled {
+		_, legacy := px[service+"-v1"]
+		_, pool := px[service+"-v2"]
+		if legacy || pool {
 			return c.withProviders(px, true)
 		}
 	}
@@ -184,6 +195,10 @@ func (e *Engine) checkAI(ctx context.Context, ctl *Ctl, health map[string]*aiHea
 		if ctx.Err() != nil || e.paused() || e.controller() != ctl {
 			clear(health)
 			return
+		}
+		if _, pool := px[service+"-v2"]; pool {
+			e.checkPool(ctx, ctl, health, service, px)
+			continue
 		}
 		route, ok := aiRouteFor(px, service)
 		if !ok {
