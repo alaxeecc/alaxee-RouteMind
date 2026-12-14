@@ -296,8 +296,8 @@ func TestMagpieCore(t *testing.T) {
 	e.now = func() time.Time { return clock }
 	backup.slow.Store(true)
 	switched := false
-	for i := 1; i <= 14; i++ {
-		clock = clock.Add(3 * time.Minute)
+	for i := 1; i <= 40; i++ {
+		clock = clock.Add(time.Minute)
 		primary.status.Store(204)
 		e.checkAI(ctx, ctl, health)
 		px, err := ctl.aiSnapshot()
@@ -306,8 +306,8 @@ func TestMagpieCore(t *testing.T) {
 		}
 		got := px[claude+aiAuto].Now
 		if !switched && got == "primary" {
-			if i < 10 {
-				t.Fatalf("moved the exit after %d minutes of stability", (i-1)*3)
+			if i < 30 {
+				t.Fatalf("moved the exit after %d minutes of stability", i)
 			}
 			switched = true
 		}

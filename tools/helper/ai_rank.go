@@ -97,6 +97,10 @@ func (h *aiPoolHealth) choose(r aiPoolRoute, now time.Time, budget time.Duration
 		cur = quality(h.history[r.current])
 	}
 	// The remembered exit goes first, so a restart resumes without a full sweep.
+	limit := aiWarmTests
+	if !active {
+		limit = aiColdTests
+	}
 	recheck := h.recheck
 	h.recheck = ""
 	var order []string
@@ -108,14 +112,10 @@ func (h *aiPoolHealth) choose(r aiPoolRoute, now time.Time, budget time.Duration
 	}
 	add(r.prefer)
 	add(recheck)
-	for i := 0; i < len(r.nodes); i++ {
+	for i := 0; i < len(r.nodes) && len(order) < limit; i++ {
 		name := r.nodes[h.cursor].Name
 		h.cursor = (h.cursor + 1) % len(r.nodes)
 		add(name)
-	}
-	limit := aiWarmTests
-	if !active {
-		limit = aiColdTests
 	}
 	deadline := time.Now().Add(budget)
 	var best string
