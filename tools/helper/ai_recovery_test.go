@@ -1,0 +1,148 @@
+package main
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+func testTargetInventory() map[string]ProxyInfo {
+	const svc = "RM-Magpie-OpenAI"
+	outer := ProxyInfo{Type: "Selector", All: []string{svc + aiAuto, "leaf", "other"}, Now: svc + aiAuto}
+	slot := ProxyInfo{Type: "Selector", Hidden: true, All: []string{"REJECT", "leaf", "other"}, Now: "leaf"}
+	return map[string]ProxyInfo{
+		svc: outer, svc + aiAuto: slot, svc + aiProbe: slot,
+		svc + "-v3": {Type: "Selector", Hidden: true, All: []string{"REJECT"}},
+		"leaf":      {Name: "leaf", Provider: "feed", Type: "Http"},
+		"other":     {Name: "other", Provider: "feed", Type: "Http"},
+	}
+}
+
+func TestFailedRequestsGiveTargetNotSuccess(t *testing.T) {
+	const svc = "RM-Magpie-OpenAI"
+	for _, short := range []bool{false, true} {
+		now := time.Now()
+		e := testEngine(t, now)
+		e.now = func() time.Time { return now }
+		px := testTargetInventory()
+		e.learning.bind(nil, px, now)
+		c := relayConnection(now)
+		c.Download = 0
+		e.learning.observe(now, []ConnInfo{c})
+		if short {
+			now = now.Add(2 * time.Second)
+			e.learning.observe(now, nil)
+			c.ID = "second"
+		}
+		now = now.Add(2 * time.Second)
+		e.learning.observe(now, []ConnInfo{c})
+		r, ok := e.effectivePool(px, svc)
+		if !ok || r.target != "https://relay.example.com/" || r.source != "learning" || r.prefer != "" || e.observedExit(svc, r, "leaf") {
+			t.Fatal("a failed request should guide detection but not count as a successful exit")
+		}
+		var h aiPoolHealth
+		for i := 1; i <= 3; i++ {
+			choice, _ := h.choose(context.Background(), r, now, func(_ context.Context, _ int, name string) aiResult {
+				if name == "leaf" {
+					return aiResult{known: true}
+				}
+				return aiResult{known: true, delay: 12}
+			})
+			if (i == 3 && choice != "other") || (i < 3 && choice != "") {
+				t.Fatalf("unexpected choice at round %d: %q", i, choice)
+			}
+			now = now.Add(time.Minute)
+		}
+	}
+}
+
+func TestIndependentTransferEvidence(t *testing.T) {
+	const svc = "RM-Magpie-OpenAI"
+	for _, reverse := range []bool{true, false} {
+		now := time.Now()
+		e := testEngine(t, now)
+		e.now = func() time.Time { return now }
+		px := testTargetInventory()
+		e.learning.bind(nil, px, now)
+		a, b := relayConnection(now), relayConnection(now)
+		b.ID, b.Chains[0] = "second", "other"
+		observe := func() {
+			now = now.Add(2 * time.Second)
+			rows := []ConnInfo{a, b}
+			if reverse {
+				rows[0], rows[1] = rows[1], rows[0]
+			}
+			e.learning.observe(now, rows)
+		}
+		observe()
+		a.Download++
+		b.Download++
+		observe()
+		r, _ := e.effectivePool(px, svc)
+		if r.source != "learned" || r.prefer != "" || !e.recentAITransfer(svc, r) {
+			t.Fatal("same host with two active nodes lost current transfer")
+		}
+		b.Metadata.Host = "second.example.com"
+		observe()
+		b.Download++
+		observe()
+		r, _ = e.effectivePool(px, svc)
+		if r.target != "https://second.example.com/" || !e.recentAITransfer(svc, r) {
+			t.Fatal("idle old host overruled live host or lost recent protection")
+		}
+		a.Download++
+		b.Download++
+		observe()
+		r, _ = e.effectivePool(px, svc)
+		if r.source != "ambiguous" || !e.recentAITransfer(svc, r) {
+			t.Fatal("ambiguous targets retained a stale probe")
+		}
+	}
+}
+
+func TestIdlePinAndReplacedIdentity(t *testing.T) {
+	const svc = "RM-Magpie-OpenAI"
+	for _, change := range []string{"idle", "provider", "type", "controller"} {
+		now := time.Now()
+		e := testEngine(t, now)
+		e.now = func() time.Time { return now }
+		e.cfg.LatencyURL = "https://custom.example.com/"
+		px := testTargetInventory()
+		slot := px[svc+aiAuto]
+		slot.Now = "REJECT"
+		px[svc+aiAuto] = slot
+		e.learning.bind(nil, px, now)
+		c := relayConnection(now)
+		e.learning.observe(now, []ConnInfo{c})
+		now = now.Add(time.Second)
+		e.learning.observe(now, []ConnInfo{c})
+		prior, _ := e.effectivePool(px, svc)
+		if !e.observedExit(svc, prior, "leaf") {
+			t.Fatal("fresh observed identity not recognized")
+		}
+		now = now.Add(time.Second)
+		p := px["leaf"]
+		var ctl *Ctl
+		switch change {
+		case "idle":
+			now = now.Add(6 * time.Minute)
+		case "type":
+			p.Type = "Vmess"
+		case "provider":
+			p.Provider = "replacement"
+		case "controller":
+			ctl = new(Ctl)
+		}
+		px["leaf"] = p
+		e.learning.bind(ctl, px, now)
+		if change == "type" || change == "provider" {
+			e.learning.observe(now, []ConnInfo{c})
+			now = now.Add(time.Second)
+			e.learning.observe(now, []ConnInfo{c})
+		}
+		r, ok := e.effectivePool(px, svc)
+		if !ok || !r.bootstrap || r.prefer != "" || r.target == e.cfg.LatencyURL || e.observedExit(svc, prior, "leaf") {
+			t.Fatal("stale identity or broken neutral restart:", change)
+		}
+	}
+}

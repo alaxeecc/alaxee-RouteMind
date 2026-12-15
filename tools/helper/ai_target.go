@@ -11,21 +11,95 @@ import (
 // A hostname seen on the browser/mixed listener cannot identify a model or an app.
 // Keep observations in memory only. No URLs, headers or request data are inspected.
 type aiLearning struct {
-	mu       sync.Mutex
-	previous map[string]aiTraffic
-	services map[string]aiLearned
-	last     time.Time
+	mu        sync.Mutex
+	ctl       *Ctl
+	inventory map[aiMember]aiCandidate
+	changed   map[aiMember]time.Time
+	previous  map[string]aiTraffic
+	services  map[string]aiLearned
+	active    map[aiPath]time.Time
+	pending   map[aiPath]aiClue
+	last      time.Time
 }
 
+type aiMember struct{ service, name string }
+type aiPath struct {
+	service, host string
+	exit          aiCandidate
+}
+type aiClue struct {
+	id string
+	at time.Time
+}
 type aiTraffic struct {
 	service, host, node string
 	start               time.Time
 	down                int64
+	counted             bool
 }
 
 type aiLearned struct {
-	origin, node string
-	seen, active time.Time
+	origin    string
+	exit      aiCandidate // empty when multiple exits are equally supported
+	seen      time.Time
+	confirmed bool
+	ambiguous bool
+}
+
+// Bind observations to the controller's actual leaf identities even during
+// manual pinning. Cached evidence must not migrate to a namesake subscription.
+func (l *aiLearning) bind(ctl *Ctl, px map[string]ProxyInfo, now time.Time) {
+	next := make(map[aiMember]aiCandidate)
+	for _, svc := range []string{"RM-Magpie-Claude", "RM-Magpie-OpenAI"} {
+		if _, ok := px[svc+"-v3"]; !ok {
+			continue
+		}
+		for _, name := range px[svc].All {
+			if p := px[name]; aiLeaf(name, p) {
+				next[aiMember{svc, name}] = aiCandidate{name, p.Provider, p.Type}
+			}
+		}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if ctl != l.ctl {
+		l.previous, l.services, l.active, l.pending = nil, nil, nil, nil
+		l.changed = nil
+	}
+	if l.changed == nil {
+		l.changed = make(map[aiMember]time.Time)
+	}
+	for key, since := range l.changed {
+		if now.Sub(since) >= 24*time.Hour || now.Before(since) {
+			delete(l.changed, key)
+		}
+	}
+	for key, old := range l.inventory {
+		if next[key] == old {
+			continue
+		}
+		l.changed[key] = now
+		if l.services[key.service].exit == old {
+			delete(l.services, key.service)
+		}
+	}
+	for id, row := range l.previous {
+		key := aiMember{row.service, row.node}
+		if next[key] != l.inventory[key] {
+			delete(l.previous, id)
+		}
+	}
+	for path := range l.active {
+		if next[aiMember{path.service, path.exit.Name}] != path.exit {
+			delete(l.active, path)
+		}
+	}
+	for path := range l.pending {
+		if next[aiMember{path.service, path.exit.Name}] != path.exit {
+			delete(l.pending, path)
+		}
+	}
+	l.ctl, l.inventory = ctl, next
 }
 
 func learnedOrigin(host string) string {
@@ -54,7 +128,7 @@ func aiObservation(c ConnInfo) (aiTraffic, bool) {
 		return aiTraffic{}, false
 	}
 	if c.ID == "" || len(c.Chains) < 2 || m.Network != "tcp" || (string(m.DestinationPort) != `"443"` && string(m.DestinationPort) != "443") ||
-		!net.ParseIP(m.SourceIP).IsLoopback() || c.Upload <= 0 || c.Download < 1024 || c.Start().IsZero() {
+		!net.ParseIP(m.SourceIP).IsLoopback() || c.Upload <= 0 || c.Download < 0 || c.Start().IsZero() {
 		return aiTraffic{}, false
 	}
 	if ip := net.ParseIP(m.DestinationIP); m.DestinationIP != "" && (ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback()) {
@@ -67,56 +141,134 @@ func aiObservation(c ConnInfo) (aiTraffic, bool) {
 	if host == "" {
 		return aiTraffic{}, false
 	}
-	return aiTraffic{service, host, c.Chains[0], c.Start(), c.Download}, true
+	return aiTraffic{service: service, host: host, node: c.Chains[0], start: c.Start(), down: c.Download}, true
 }
 
-// Require two consecutive matching snapshots. Never chase a different host on
-// each poll when a service is multiplexing several destinations.
+// A clue is not a successful probe. Require the same connection twice or
+// two short requests to the same destination. Retain activity independently
+// for every exit; snapshot order is never an input to the selection policy.
 func (l *aiLearning) observe(now time.Time, conns []ConnInfo) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.services == nil || now.Before(l.last) {
 		l.services = make(map[string]aiLearned)
+		l.active = make(map[aiPath]time.Time)
 	}
 	if !now.After(l.last) || now.Sub(l.last) > 10*time.Second {
-		l.previous = nil
+		l.previous, l.pending = nil, nil
+		clear(l.active)
+	}
+	if l.pending == nil {
+		l.pending = make(map[aiPath]aiClue)
 	}
 	l.last = now
-	next := make(map[string]aiTraffic)
-	confirmed := make(map[string]aiLearned)
-	ambiguous := make(map[string]bool)
-	for _, c := range conns {
-		x, ok := aiObservation(c)
-		if !ok || now.Before(x.start) || len(next) >= 512 {
-			continue
-		}
-		next[c.ID] = x
-		old, found := l.previous[c.ID]
-		if !found || old.service != x.service || old.host != x.host || old.node != x.node || !old.start.Equal(x.start) || old.down > x.down {
-			continue
-		}
-		prev := confirmed[x.service]
-		if prev.origin != "" && prev.origin != x.host {
-			ambiguous[x.service] = true
-		}
-		if prev.origin == "" || x.down > old.down {
-			item := aiLearned{origin: x.host, node: x.node, seen: now}
-			if x.down > old.down {
-				item.active = now
-			}
-			confirmed[x.service] = item
+	for path, at := range l.active {
+		if now.Sub(at) >= 15*time.Second {
+			delete(l.active, path)
 		}
 	}
-	l.previous = next
-	for svc, x := range confirmed {
-		if ambiguous[svc] {
+	for path, clue := range l.pending {
+		if now.Sub(clue.at) > 2*time.Minute {
+			delete(l.pending, path)
+		}
+	}
+	next := make(map[string]aiTraffic)
+	votes := make(map[aiPath]int)
+	clues := make(map[aiPath]aiClue)
+	for _, c := range conns {
+		x, ok := aiObservation(c)
+		if !ok || now.Before(x.start) {
 			continue
 		}
-		prev := l.services[svc]
-		if x.origin == prev.origin && x.node == prev.node && x.active.IsZero() {
-			x.active = prev.active
+		member := aiMember{x.service, x.node}
+		id, ok := l.inventory[member]
+		if !ok || x.start.Before(l.changed[member]) {
+			continue
 		}
-		l.services[svc] = x
+		if len(next) >= 512 {
+			// An incomplete snapshot cannot disambiguate competing hosts.
+			l.previous, l.pending = nil, nil
+			for _, svc := range []string{"RM-Magpie-Claude", "RM-Magpie-OpenAI"} {
+				l.services[svc] = aiLearned{seen: now, ambiguous: true}
+			}
+			return
+		}
+		next[c.ID] = x
+		path := aiPath{x.service, x.host, id}
+		old, found := l.previous[c.ID]
+		same := found && old.service == x.service && old.host == x.host && old.node == x.node && old.start.Equal(x.start) && old.down <= x.down
+		clue, prior := l.pending[path]
+		if !same {
+			if first, ok := clues[path]; !ok || c.ID < first.id {
+				clues[path] = aiClue{c.ID, now}
+			}
+		}
+		if !same && !(prior && clue.id != c.ID) {
+			continue
+		}
+		x.counted = true
+		next[c.ID] = x
+		if same && old.counted && x.down == old.down {
+			continue // idle keep-alives do not renew evidence
+		}
+		weight := 1 // only a target clue, even when no response was seen
+		if x.down >= 1024 {
+			weight = 2
+		}
+		if same && x.down > old.down {
+			l.active[path] = now
+			if x.down >= 1024 {
+				weight = 3
+			}
+		}
+		votes[path] = max(votes[path], weight)
+	}
+	l.previous = next
+	for path, clue := range clues {
+		if _, exists := l.pending[path]; exists || len(l.pending) < 512 {
+			l.pending[path] = clue
+		}
+	}
+	// Only a unique active host may beat idle keep-alives. An idle connection
+	// must not refresh an old target forever or suppress a new stalled request.
+	for _, svc := range []string{"RM-Magpie-Claude", "RM-Magpie-OpenAI"} {
+		var target aiLearned
+		best := 0
+		for path, weight := range votes {
+			if path.service != svc {
+				continue
+			}
+			if _, flowing := l.active[path]; flowing && weight >= 2 {
+				weight = 3
+			}
+			if weight > best {
+				best = weight
+				target = aiLearned{origin: path.host, exit: path.exit, seen: now, confirmed: weight >= 2}
+			} else if weight == best {
+				if target.origin != path.host {
+					target.ambiguous = true
+				}
+				if target.exit != path.exit {
+					target.exit = aiCandidate{}
+				}
+			}
+		}
+		// A just-confirmed but idle connection cannot replace a still flowing host.
+		if best > 0 && best < 3 {
+			prior := l.services[svc]
+			for path := range l.active {
+				if path.service == svc && path.host == prior.origin && prior.confirmed {
+					best = 0
+					target = aiLearned{}
+					break
+				}
+			}
+		}
+		if target.ambiguous {
+			l.services[svc] = aiLearned{seen: now, ambiguous: true}
+		} else if best > 0 {
+			l.services[svc] = target
+		}
 	}
 }
 
@@ -124,7 +276,7 @@ func (l *aiLearning) get(service string, now time.Time) aiLearned {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	x := l.services[service]
-	if now.Before(x.seen) || now.Sub(x.seen) >= 24*time.Hour {
+	if now.Before(x.seen) || now.Sub(x.seen) >= 24*time.Hour || (x.ambiguous && now.Sub(x.seen) >= time.Minute) {
 		delete(l.services, service)
 		return aiLearned{}
 	}
@@ -138,32 +290,56 @@ func (e *Engine) effectivePool(px map[string]ProxyInfo, service string) (aiPoolR
 		return r, ok
 	}
 	r.source = "manual"
-	if cfg.automatic {
-		r.source = "default"
-		if _, v3 := px[service+"-v3"]; v3 {
-			x := e.learning.get(service, e.now())
-			if x.origin != "" {
-				r.target, r.source = x.origin, "learned"
-				for _, id := range r.nodes {
-					if id.Name == x.node {
-						r.prefer = x.node
-					}
-				}
-			} else {
-				r.target, r.source, r.bootstrap = e.cfg.LatencyURL, "bootstrap", true
+	if !cfg.automatic {
+		return r, true
+	}
+	r.source = "default"
+	if _, v3 := px[service+"-v3"]; !v3 {
+		return r, true
+	}
+	now := e.now()
+	x := e.learning.get(service, now)
+	// Never require new traffic through a closed outlet to renew a stale hint.
+	// Restart with an independent neutral check, not an old node exemption.
+	if x.origin == "" || (r.current == "REJECT" && (now.Sub(x.seen) >= 5*time.Minute || !x.confirmed || x.exit.Name == "")) {
+		r.target, r.source, r.bootstrap = e.cfg.aiBootstrapURL, "bootstrap", true
+		if x.ambiguous {
+			r.source = "ambiguous"
+		}
+		return r, true
+	}
+	r.target, r.source = x.origin, "learning"
+	if x.confirmed {
+		r.source = "learned"
+		for _, id := range r.nodes {
+			if id == x.exit {
+				r.prefer = id.Name
 			}
+		}
+		if r.current == "REJECT" && r.prefer == "" {
+			r.target, r.source, r.bootstrap = e.cfg.aiBootstrapURL, "bootstrap", true
 		}
 	}
 	return r, true
 }
 
-// Growing download counters contradict a total transport outage; they never
-// prove that a particular API request succeeded or that the model is allowed.
+// Protect every active connection of the current exit, even if a different
+// host is the detection target. Receipt of bytes is not proof of API success.
 func (e *Engine) recentAITransfer(service string, r aiPoolRoute) bool {
+	if r.source == "manual" || r.source == "default" {
+		return false
+	}
 	now := e.now()
-	x := e.learning.get(service, now)
-	age := now.Sub(x.active)
-	return r.source == "learned" && x.origin == r.target && x.node == r.current && age >= 0 && age < 15*time.Second
+	l := &e.learning
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	id := l.inventory[aiMember{service, r.current}]
+	for path, at := range l.active {
+		if path.service == service && path.exit == id && !now.Before(at) && now.Sub(at) < 15*time.Second {
+			return true
+		}
+	}
+	return false
 }
 
 const aiProvisional = "临时出口已联网，目标未接受匿名检测"
@@ -171,5 +347,13 @@ const aiProvisional = "临时出口已联网，目标未接受匿名检测"
 func (e *Engine) observedExit(service string, r aiPoolRoute, name string) bool {
 	now := e.now()
 	x := e.learning.get(service, now)
-	return r.source == "learned" && x.origin == r.target && x.node == name && now.Sub(x.seen) < 5*time.Minute
+	if r.source != "learned" || x.origin != r.target || !x.confirmed || x.exit.Name != name || now.Sub(x.seen) >= 5*time.Minute {
+		return false
+	}
+	for _, id := range r.nodes {
+		if id == x.exit {
+			return true
+		}
+	}
+	return false
 }

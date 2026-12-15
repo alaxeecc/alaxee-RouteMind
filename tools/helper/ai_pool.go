@@ -239,7 +239,7 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 		health = new(aiHealth)
 	}
 	h := &health.pool
-	if r.current == "REJECT" && r.prefer == "" {
+	if r.current == "REJECT" && r.prefer == "" && r.source != "learning" {
 		if hint := e.poolHint(service); slices.Contains(r.nodes, hint) {
 			r.prefer = hint.Name
 		}
@@ -265,10 +265,13 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 		// anonymous HEAD. Only re-test the recently observed, eligible node;
 		// never treat the HTTP rejection itself as positive API evidence.
 		if r.current == "REJECT" && name == r.prefer && res.why == aiUnexpected && e.observedExit(service, r, name) {
-			if neutral := ctl.poolDelay(call, slot, name, e.cfg.LatencyURL, true); neutral.passed() {
+			if neutral := ctl.poolDelay(call, slot, name, e.cfg.aiBootstrapURL, true); neutral.passed() {
 				neutral.why = aiProvisional
 				return neutral
 			}
+		}
+		if name == r.current && r.source == "ambiguous" {
+			return aiResult{why: "多个目标同时活跃，保留当前出口"}
 		}
 		if name == r.current && res.known && !res.passed() && e.recentAITransfer(service, r) {
 			return aiResult{why: "检测失败，但专线仍在接收数据"}
@@ -292,6 +295,9 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 	if choice != "" && choice != "REJECT" && r.current != "REJECT" && e.recentAITransfer(service, r) {
 		choice, h.fails, why = "", 0, "检测失败，但专线仍在接收数据"
 	}
+	if r.source == "bootstrap" && r.current != "REJECT" && choice == "" && why == "" && now.Sub(h.started) >= 3*time.Minute {
+		why = "尚未识别实际目标，持续失败时可在专线设置指定域名"
+	}
 	if choice == "" && r.current == "REJECT" && why == "" {
 		why = "首轮检测未完成"
 	}
@@ -308,7 +314,7 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 	}
 	if why != "" {
 		e.logf("AI %s：%s，连续明确失败 %d 次", service, why, h.fails)
-	} else if !r.bootstrap && (choice != "" || h.hinted.IsZero() || now.Sub(h.hinted) >= 24*time.Hour) {
+	} else if !r.bootstrap && r.source != "learning" && (choice != "" || h.hinted.IsZero() || now.Sub(h.hinted) >= 24*time.Hour) {
 		for _, id := range r.nodes {
 			if id.Name == h.route.current {
 				e.saveHint(service, id)

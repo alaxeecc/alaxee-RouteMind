@@ -179,6 +179,7 @@ func (e *Engine) watchAI(ctx context.Context) {
 		ctl := e.controller()
 		if ctl != previous {
 			clear(health)
+			e.learning.bind(ctl, nil, e.now())
 			previous = ctl
 		}
 		if ctl == nil || e.paused() {
@@ -214,6 +215,7 @@ func (e *Engine) checkAI(ctx context.Context, ctl *Ctl, health map[string]*aiHea
 		clear(health)
 		return
 	}
+	e.learning.bind(ctl, px, e.now())
 	var pools []string
 	for service, target := range aiTargets {
 		if ctx.Err() != nil || e.paused() || e.controller() != ctl {

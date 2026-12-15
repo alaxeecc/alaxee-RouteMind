@@ -29,7 +29,7 @@ func TestAITargetBoundaries(t *testing.T) {
 		func(x *ConnInfo) { x.Metadata.DestinationIP = "10.1.1.1" },
 		func(x *ConnInfo) { x.Metadata.DestinationPort = json.RawMessage(`80`) },
 		func(x *ConnInfo) { x.Metadata.Network = "udp" },
-		func(x *ConnInfo) { x.Download = 0 },
+		func(x *ConnInfo) { x.Upload = 0 },
 	} {
 		x := c
 		change(&x)
@@ -52,9 +52,10 @@ func TestAITargetLearning(t *testing.T) {
 		"leaf":    {Name: "leaf", Type: "Http"},
 	}
 	c := relayConnection(now)
+	e.learning.bind(nil, px, now)
 	e.learning.observe(now, []ConnInfo{c})
 	r, ok := e.effectivePool(px, g)
-	if !ok || !r.bootstrap || r.target != e.cfg.LatencyURL || r.target == aiTargets[g] {
+	if !ok || !r.bootstrap || r.target != e.cfg.aiBootstrapURL || r.target == aiTargets[g] {
 		t.Fatal("failed to break the first-use dependency")
 	}
 	now = now.Add(2 * time.Second)
@@ -91,6 +92,7 @@ func TestAITargetLearning(t *testing.T) {
 func TestAITargetAmbiguityAndGaps(t *testing.T) {
 	var l aiLearning
 	now := time.Now()
+	l.bind(nil, testTargetInventory(), now)
 	a, b := relayConnection(now), relayConnection(now)
 	b.ID, b.Metadata.Host = "other", "other.example.com"
 	l.observe(now, []ConnInfo{a, b})
