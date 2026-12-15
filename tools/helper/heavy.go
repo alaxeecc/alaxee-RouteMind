@@ -146,6 +146,8 @@ func NewHeavy(cfg HeavyConfig, dir string, ctl *Ctl, logf func(string, ...any)) 
 			if site == nil {
 				delete(h.sites, k)
 				h.dirty = true
+			} else {
+				h.rememberTrial(k, site.LastTrial)
 			}
 		}
 	}

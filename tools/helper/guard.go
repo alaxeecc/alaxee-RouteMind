@@ -75,8 +75,9 @@ func guardEventInWindow(now, at time.Time, window time.Duration) bool {
 }
 
 type avoidRec struct {
-	Until   time.Time `json:"until"`
-	Strikes int       `json:"strikes"`
+	Until     time.Time `json:"until"`
+	Strikes   int       `json:"strikes"`
+	LastTrial time.Time `json:"last_trial,omitempty"`
 }
 
 func tierChain(chains []string) bool {
@@ -349,7 +350,7 @@ func (h *Heavy) guardObserve(conns []ConnInfo, now time.Time) (changed bool, ban
 		}
 	}
 	for k, a := range h.avoid {
-		if now.After(a.Until.Add(30 * 24 * time.Hour)) { // 很久没再犯：忘掉
+		if a == nil || (now.After(a.Until.Add(30*24*time.Hour)) && now.Sub(a.LastTrial) >= 24*time.Hour) { // 很久没再犯：忘掉
 			delete(h.avoid, k)
 			h.guardDirty = true
 		}

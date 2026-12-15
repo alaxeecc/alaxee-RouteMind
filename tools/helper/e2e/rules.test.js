@@ -230,6 +230,18 @@ const genericOut = main(genericFallback)
 const genericIndex = genericOut.rules.findIndex(x => /^GEOSITE,geolocation-!cn,/i.test(x))
 const genericHeavy = genericOut.rules.findIndex(x => /^RULE-SET,rm-heavy,/i.test(x))
 assert(genericHeavy >= 0 && genericHeavy < genericIndex, '动态规则须在识别出的通用兜底规则之前')
+for (const geo of ['GEOSITE,geolocation-!cn,Overseas', 'GEOSITE,geolocation-!cn,PROXY']) {
+  const profile = copy(base)
+  profile['proxy-groups'].push({ name: 'Overseas', type: 'select', proxies: ['node'] })
+  const prior = [geo, 'GEOIP,CN,DIRECT', 'DOMAIN,personal.example,DIRECT']
+  profile.rules = [...prior, 'MATCH,PROXY']
+  const next = main(profile)
+  assert.deepStrictEqual(next.rules.slice(0, prior.length), prior, 'user routes must win before broad HTTPS matches')
+  assert.deepStrictEqual(main(copy(next)).rules, next.rules)
+}
+const dedicated = copy(base)
+dedicated.rules = ['GEOSITE,geolocation-!cn,Overseas', 'MATCH,PROXY']
+assert.strictEqual(main(dedicated).rules[0], 'GEOSITE,geolocation-!cn,Overseas')
 const finalFallback = copy(base)
 finalFallback['proxy-groups'].push({ name: 'ALT-FALLBACK', type: 'select', proxies: ['SMART-NEXUS'] })
 finalFallback.rules = ['DOMAIN,custom.example,DIRECT', 'FINAL,ALT-FALLBACK', 'DOMAIN,after-final.example,DIRECT']

@@ -1,4 +1,4 @@
-// RouteMind v24.1
+// RouteMind v24.2
 //
 // 安装（v22 起）：Clash Party「覆写」页顶部「输入覆写 URL」粘贴 http://127.0.0.1:47891/RouteMind.js → 导入 → 打开「全局启用」，
 //   旧的覆写关掉「全局启用」。以后助手升级、status.txt 提示覆写需要更新时，在这张卡片上点一下刷新按钮即可。
@@ -275,15 +275,16 @@ function main(config) {
   if (raceOK && fallback === base && !tail.some((r) => typeof r === 'string' && /^AND,\(\(NETWORK,TCP\),\(DST-PORT,443\)\),/.test(r))) {
     head.push('AND,((NETWORK,TCP),(DST-PORT,443)),' + RACE.group)
   }
-  // 保留输入规则的原有顺序：自动规则置于可识别的通用 fallback 前，通常在具体既有规则之后。
-  // 未识别的宽规则仍保持原位，可能遮蔽自动规则；对旧覆写输出不猜来源、不删除或重排。
-  const isGenericFallback = (r) => {
-    if (typeof r !== 'string') return false
-    const s = r.trim()
-    return isTerminalFallback(s) || /^GEOSITE,geolocation-!cn,/i.test(s)
-  }
-  const fallbackIndex = tail.findIndex(isGenericFallback)
-  tail.splice(fallbackIndex < 0 ? tail.length : fallbackIndex, 0, ...head)
+  // A foreign-domain rule is not a generic fallback if it selects a
+  // different group, or if placing a broad TCP rule here would shadow
+  // later explicit exceptions (e.g. GEOIP,CN,DIRECT).
+  const terminal = tail.findIndex(isTerminalFallback)
+  let insert = terminal < 0 ? tail.length : terminal
+  const last = tail[insert - 1]
+  if (typeof last === 'string' && /^GEOSITE,geolocation-!cn,/i.test(last.trim()) &&
+      last.trim().split(',').length === 3 && last.trim().split(',')[2].trim() === fallback &&
+      fallback !== 'DIRECT' && hasGroup(fallback)) insert--
+  tail.splice(insert, 0, ...head)
   if (rulesAreArray) {
     config.rules = tail
     if (rules.some((r) => typeof r === 'string' && /^DOMAIN-SUFFIX,googlevideo\.com,/i.test(r))) {

@@ -80,6 +80,7 @@ type webFlow struct {
 type webTrend struct {
 	flow          webFlow
 	at, baseline  time.Time
+	baselineRoute string
 	before, after []float64
 }
 
@@ -92,7 +93,30 @@ type transferTrial struct {
 	rate  float64
 }
 
+// The site entry can disappear on retreat or eviction. Keep its trial
+// timestamp independently, including timestamps written by 24.10.
+func (h *Heavy) rememberTrial(key string, at time.Time) {
+	if at.IsZero() {
+		return
+	}
+	if h.avoid[key] == nil {
+		h.avoid[key] = new(avoidRec)
+	}
+	if at.After(h.avoid[key].LastTrial) {
+		h.avoid[key].LastTrial = at
+		h.guardDirty = true
+	}
+}
+
+func (h *Heavy) trialDue(key string, now time.Time) bool {
+	a := h.avoid[key]
+	return a == nil || now.Sub(a.LastTrial) >= 24*time.Hour
+}
+
 func (h *Heavy) retreat(key string, now time.Time) {
+	if site := h.sites[key]; site != nil {
+		h.rememberTrial(key, site.LastTrial)
+	}
 	delete(h.sites, key)
 	delete(h.samples, key)
 	delete(h.web, key)
@@ -123,12 +147,12 @@ func (h *Heavy) slowTransfers(now time.Time, conns []ConnInfo) bool {
 		if host == "" || heavyKey(host) != host || h.avoided(host, now) {
 			continue
 		}
-		if _, exists := current[host]; exists {
-			current[host] = webFlow{}
-			continue
-		}
+		// Count all relevant TCP flows before interpreting their route. A
+		// custom route makes the window ambiguous in either input order.
 		tier := hasChain(c, "大流量优选")
-		if !tier && !hasChain(c, GroupRace) && !hasChain(c, "均衡优选") && !hasChain(c, "SMART-NEXUS") {
+		ordinary := hasChain(c, GroupRace) || hasChain(c, "均衡优选") || hasChain(c, "SMART-NEXUS")
+		if _, exists := current[host]; exists || (!tier && !ordinary) {
+			current[host] = webFlow{}
 			continue
 		}
 		current[host] = webFlow{c.ID, strings.Join(c.Chains, "\x00"), c.Start(), c.Download, tier}
@@ -141,8 +165,8 @@ func (h *Heavy) slowTransfers(now time.Time, conns []ConnInfo) bool {
 		changed = true
 	}
 	for key, x := range h.web {
-		if current[key].id == "" {
-			if key == h.trial.host {
+		if flow, present := current[key]; flow.id == "" {
+			if present || key == h.trial.host {
 				x.before = nil
 			}
 			x.flow, x.after = webFlow{}, nil
@@ -163,8 +187,14 @@ func (h *Heavy) slowTransfers(now time.Time, conns []ConnInfo) bool {
 		}
 		prev, dt := x.flow, now.Sub(x.at)
 		x.flow, x.at = flow, now
-		if !x.baseline.IsZero() && (now.Sub(x.baseline) > 15*time.Minute || now.Before(x.baseline)) {
+		// A different ordinary route invalidates the old comparison immediately,
+		// even if no sample on the new one is fast enough to be counted.
+		if (!flow.tier && x.baselineRoute != flow.route) || (!x.baseline.IsZero() &&
+			(now.Sub(x.baseline) > 15*time.Minute || now.Before(x.baseline))) {
 			x.before, x.after, x.baseline = nil, nil, time.Time{}
+		}
+		if !flow.tier {
+			x.baselineRoute = flow.route
 		}
 		if dt < time.Second || dt > 5*time.Second || prev.id != flow.id || prev.route != flow.route || !prev.start.Equal(flow.start) || flow.down <= prev.down {
 			x.after = nil
@@ -216,10 +246,11 @@ func (h *Heavy) slowTransfers(now time.Time, conns []ConnInfo) bool {
 					continue
 				}
 				if len(x.before) < 4 && tierRate < 512<<10 && h.trial.host == "" &&
-					now.Sub(site.LastTrial) >= 24*time.Hour && !h.pending[RuleSetHeavy] &&
+					now.Sub(site.LastTrial) >= 24*time.Hour && h.trialDue(key, now) && !h.pending[RuleSetHeavy] &&
 					h.providerStateKnown && !h.providerDisabled[RuleSetHeavy] {
 					h.trial = transferTrial{key, now, tierRate}
 					site.LastTrial = now
+					h.rememberTrial(key, now)
 					x.baseline = time.Time{}
 					h.markChanged(ClassHeavy)
 					h.dirty, changed = true, true
