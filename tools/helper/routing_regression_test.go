@@ -77,7 +77,12 @@ func TestTrialLimitSurvivesRetreatRestartAndPromotion(t *testing.T) {
 	h = NewHeavy(DefaultHeavyConfig(), dir, nil, t.Logf)
 	clock := now.Add(31 * time.Minute)
 	h.now = func() time.Time { return clock }
-	h.sites[key] = &heavySite{Class: ClassHeavy, Last: clock}
+	h.Observe(nil)
+	h.Observe([]ConnInfo{conn("promote", key, 20<<20, "node", "SMART-NEXUS")})
+	if site := h.sites[key]; site == nil || site.class() != ClassHeavy || !site.LastTrial.Equal(now) {
+		t.Fatal("promotion did not restore the previous trial timestamp")
+	}
+	h.pending[RuleSetHeavy] = false
 	h.providerStateKnown = true
 	c := gconn("slow", key, 500, 4096, clock, "node", "大流量优选")
 	c.Metadata.Network = "tcp"

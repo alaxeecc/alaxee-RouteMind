@@ -316,6 +316,9 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 				h.markChanged(ClassHeavy)
 				changed = true
 			}
+			if a := h.avoid[key]; a != nil && a.LastTrial.After(h.sites[key].LastTrial) {
+				h.sites[key].LastTrial = a.LastTrial
+			}
 			h.dirty = true
 		case h.cfg.Medium > 0 && sum >= h.cfg.Medium:
 			if s, ok := h.sites[key]; ok {
@@ -516,7 +519,9 @@ func (h *Heavy) syncProviderConflicts(now time.Time) (known bool, blockedPending
 }
 
 // notify：通知内核重读变了的规则集；返回本轮所有通知是否成功（成功也不证明目标一定改路）。
-func (h *Heavy) notify() bool {
+func (h *Heavy) notify() bool { return h.notifyRules("") }
+
+func (h *Heavy) notifyRules(only string) bool {
 	known, blockedPending := h.syncProviderConflicts(h.now())
 	if !known {
 		return false
@@ -525,7 +530,7 @@ func (h *Heavy) notify() bool {
 	h.mu.Lock()
 	var names []string
 	for n, p := range h.pending {
-		if !p {
+		if !p || (only != "" && n != only) {
 			continue
 		}
 		if h.providerDisabled[n] {
@@ -642,6 +647,35 @@ func (h *Heavy) serve(ctx context.Context) {
 	}
 }
 
+// The trial deadline also bounds the wait for a tick and a stalled snapshot.
+// Only the polling loop changes the trial or refreshes the provider.
+func (h *Heavy) nextSnapshot(ctx context.Context, ticks <-chan time.Time) ([]ConnInfo, error) {
+	h.mu.Lock()
+	trial, ctl := h.trial, h.ctl
+	h.mu.Unlock()
+	if trial.host != "" {
+		limit, cancel := context.WithTimeout(ctx, trial.start.Add(transferTrialLimit).Sub(h.now()))
+		defer cancel()
+		select {
+		case <-limit.Done():
+		case <-ticks:
+			return ctl.connectionsContext(limit) // on timeout, take the normal gap/restore path
+		}
+		if ctx.Err() == nil {
+			h.mu.Lock()
+			h.endTrial()
+			h.mu.Unlock()
+			h.notifyRules(RuleSetHeavy)
+		}
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-ticks:
+		return ctl.connectionsContext(ctx)
+	}
+}
+
 func (h *Heavy) Run(ctx context.Context) {
 	go h.serve(ctx)
 	h.mu.Lock()
@@ -658,15 +692,17 @@ func (h *Heavy) Run(ctx context.Context) {
 	t := time.NewTicker(h.cfg.Poll)
 	defer t.Stop()
 	for {
-		select {
-		case <-ctx.Done():
+		conns, err := h.nextSnapshot(ctx, t.C)
+		if ctx.Err() != nil {
 			h.save()
 			return
-		case <-t.C:
 		}
-		conns, err := h.ctl.Connections()
 		if err != nil {
-			h.observationGap()
+			// Abort the trial on the first gap. Retry a failed restore even
+			// when /connections remains unavailable; never act on stale rows.
+			if h.observationGap() {
+				h.notifyRules(RuleSetHeavy)
+			}
 			if h.Direct != nil {
 				h.Direct.observationGap()
 			}

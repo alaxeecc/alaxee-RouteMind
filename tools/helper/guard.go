@@ -113,8 +113,8 @@ func (h *Heavy) avoided(key string, now time.Time) bool {
 }
 
 // observationGap：连接快照中断，不把观测盲区推断为连接关闭或本窗口下载量。
-// 不撤销已经执行或保存的保护决定，也不触碰正在使用的连接。
-func (h *Heavy) observationGap() {
+// 不撤销已经执行或保存的保护决定，也不触碰正在使用的连接。返回大流量列表是否待刷新。
+func (h *Heavy) observationGap() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.tracks = map[string]*connTrack{}
@@ -127,11 +127,11 @@ func (h *Heavy) observationGap() {
 	h.heavyRebaseline = true
 	h.web = nil
 	if h.trial.host != "" {
-		h.trial = transferTrial{}
-		h.markChanged(ClassHeavy)
+		h.endTrial()
 	}
 	h.shadow.prev = nil
 	h.shadow.at = time.Time{}
+	return h.pending[RuleSetHeavy]
 }
 
 // guardObserve：在 h.mu 里调用。返回列表有没有变、要拉黑的节点、要关掉的连接。

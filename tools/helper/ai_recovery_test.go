@@ -20,16 +20,27 @@ func testTargetInventory() map[string]ProxyInfo {
 
 func TestFailedRequestsGiveTargetNotSuccess(t *testing.T) {
 	const svc = "RM-Magpie-OpenAI"
-	for _, short := range []bool{false, true} {
+	for _, mode := range []string{"no response", "partial response", "short requests"} {
 		now := time.Now()
 		e := testEngine(t, now)
 		e.now = func() time.Time { return now }
 		px := testTargetInventory()
 		e.learning.bind(nil, px, now)
+		var h aiPoolHealth
+		bootstrap, _ := e.effectivePool(px, svc)
+		if !bootstrap.bootstrap {
+			t.Fatal("expected an unverified starting route")
+		}
+		h.choose(context.Background(), bootstrap, now, func(context.Context, int, string) aiResult {
+			return aiResult{delay: 1, known: true}
+		})
 		c := relayConnection(now)
 		c.Download = 0
+		if mode == "partial response" {
+			c.Download = 512
+		}
 		e.learning.observe(now, []ConnInfo{c})
-		if short {
+		if mode == "short requests" {
 			now = now.Add(2 * time.Second)
 			e.learning.observe(now, nil)
 			c.ID = "second"
@@ -40,7 +51,6 @@ func TestFailedRequestsGiveTargetNotSuccess(t *testing.T) {
 		if !ok || r.target != "https://relay.example.com/" || r.source != "learning" || r.prefer != "" || e.observedExit(svc, r, "leaf") {
 			t.Fatal("a failed request should guide detection but not count as a successful exit")
 		}
-		var h aiPoolHealth
 		for i := 1; i <= 3; i++ {
 			choice, _ := h.choose(context.Background(), r, now, func(_ context.Context, _ int, name string) aiResult {
 				if name == "leaf" {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -106,7 +107,49 @@ func startAssignedRacer(t *testing.T, control func() bool, backups []string, ent
 	return r
 }
 
-var fakeHello = append([]byte{0x16, 0x03, 0x01, 0x00, 0x05}, []byte("HELLO")...)
+// Minimal TLS 1.2 ClientHello: 32-byte random, empty session ID, one suite.
+var fakeHello = func() []byte {
+	b := []byte{0x16, 3, 1, 0, 47, 1, 0, 0, 43, 3, 3}
+	b = append(b, make([]byte, 32)...)
+	return append(b, 0, 0, 2, 0, 0x2f, 1, 0, 0, 0)
+}()
+
+func TestReadHelloRecordBoundaries(t *testing.T) {
+	record := func(b []byte) []byte {
+		return append([]byte{0x16, 3, 1, byte(len(b) >> 8), byte(len(b))}, b...)
+	}
+	payload := fakeHello[5:]
+	fragmented := append(record(payload[:2]), record(payload[2:19])...)
+	fragmented = append(fragmented, record(payload[19:])...)
+	app := []byte{0x17, 3, 3, 0, 2, 'o', 'k'}
+	for _, tc := range []struct {
+		name        string
+		wire, extra []byte
+		race        bool
+	}{
+		{"one", fakeHello, app, true},
+		{"fragmented", fragmented, app, true},
+		{"partial", fragmented[:len(fragmented)-2], nil, false},
+		{"wrong type", record([]byte{2, 0, 0, 1, 0}), nil, false},
+		{"interrupted", record(payload[:20]), app, false},
+		{"excess", record(append(bytes.Clone(payload), 0)), nil, false},
+		{"oversize", []byte{0x16, 3, 1, 0x41, 0, 1}, nil, false},
+		{"record limit", append(record(payload[:4]), bytes.Repeat(record([]byte{1}), 41)...), nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, client := net.Pipe()
+			defer server.Close()
+			defer client.Close()
+			input := append(bytes.Clone(tc.wire), tc.extra...)
+			br := bufio.NewReaderSize(bytes.NewReader(input), 16)
+			got, race := readHello(server, br, time.Second)
+			rest, err := io.ReadAll(br)
+			if err != nil || race != tc.race || (race && !bytes.Equal(got, tc.wire)) || !bytes.Equal(append(got, rest...), input) {
+				t.Fatalf("incorrect race or byte boundary: race=%t, read=%d, remaining=%d, err=%v", race, len(got), len(rest), err)
+			}
+		})
+	}
+}
 
 // browse：像浏览器一样经过竞速入口连 target，发 first，返回收到的第一段回应和耗时。
 func browse(t *testing.T, r *Racer, target string, first []byte) (string, time.Duration) {
@@ -391,6 +434,66 @@ func TestRaceNonTLSSinglePath(t *testing.T) {
 	got, _ := browse(t, r, "plain.example.com:443", []byte("GET / HTTP/1.1\r\n\r\n"))
 	if got != "hello-from-smart" || b1.conns.Load() != 0 {
 		t.Fatalf("got %q, backup conns %d", got, b1.conns.Load())
+	}
+}
+
+func TestImageRaceCleanupIsNotALoss(t *testing.T) {
+	const host = "img.example.com"
+	for _, mode := range []string{"cancel", "timeout", "fail"} {
+		t.Run(mode, func(t *testing.T) {
+			smart := startEntrance(t, "smart", "ok", time.Millisecond)
+			tierMode := "hang"
+			if mode == "fail" {
+				tierMode = "fail"
+			}
+			tier := startEntrance(t, "tier", tierMode, 0)
+			r := NewRacer(DefaultRaceConfig(), t.TempDir(), t.Logf, func() []string { return []string{"tier"} })
+			r.cfg.PathPorts = []int{smart.port, tier.port}
+			r.cfg.HedgeMin = 20 * time.Millisecond
+			if mode == "timeout" {
+				r.cfg.Cap = 300 * time.Millisecond
+			}
+			// noteTrouble runs after both the node and image results are recorded.
+			r.trouble = map[string]*troubleSite{host: {}}
+			server, client := net.Pipe()
+			defer client.Close()
+			client.SetDeadline(time.Now().Add(2 * time.Second))
+			go r.handle(context.Background(), server, true)
+			fmt.Fprintf(client, "CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", host, host)
+			br := bufio.NewReader(client)
+			if _, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"}); err != nil {
+				t.Fatal(err)
+			}
+			client.Write(fakeHello)
+			buf := make([]byte, len("hello-from-smart"))
+			if _, err := io.ReadFull(br, buf); err != nil || string(buf) != "hello-from-smart" {
+				t.Fatalf("unexpected winner: %q %v", buf, err)
+			}
+			if mode == "cancel" {
+				client.Close() // ends the short winner; closes the pending socket via AfterFunc
+			}
+			for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+				r.mu.Lock()
+				var finished bool
+				for _, b := range r.trouble[host].buckets {
+					finished = finished || b.n != 0
+				}
+				x, node := r.images[host], r.nodes["tier"]
+				r.mu.Unlock()
+				if finished {
+					want := 1
+					if mode == "cancel" {
+						want = 0
+					}
+					if (node != nil) != (want == 1) || x.losses != want || x.samples != want {
+						t.Fatalf("bad loss evidence: %+v, node=%+v", x, node)
+					}
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			t.Fatal("pending race did not finish")
+		})
 	}
 }
 

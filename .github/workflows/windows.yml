@@ -62,7 +62,7 @@ jobs:
       - name: Pin Alaxee Proxy for the browser route test
         run: |
           $proxySrc = Join-Path $env:RUNNER_TEMP 'alaxee-proxy'
-          $proxyRev = 'd1c5932462ced03a996e255016bc92672b4ff15c'
+          $proxyRev = '5e04d265af0aaeef72d69ef7b5bf16513089b627'
           git init -q $proxySrc
           git -C $proxySrc fetch --depth=1 https://github.com/alaxeecc/alaxee-Proxy.git $proxyRev
           git -C $proxySrc switch --detach $proxyRev

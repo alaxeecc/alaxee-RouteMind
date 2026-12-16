@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -217,6 +218,62 @@ func TestRuleProviderHandlerExpiryRefreshesEmptyHeavyList(t *testing.T) {
 	h.ctl = newHTTPCtl(ctlServer.URL, "")
 	if !h.notify() || h.pending[RuleSetHeavy] || refreshes != 1 {
 		t.Fatalf("refresh result: pending=%v requests=%d", h.pending, refreshes)
+	}
+}
+
+func TestTrialRestoresWithoutGoodSnapshot(t *testing.T) {
+	for _, mode := range []string{"malformed", "stalled", "no tick"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			cfg := DefaultHeavyConfig()
+			cfg.Port, cfg.Poll = 0, 10*time.Millisecond
+			if mode == "no tick" {
+				cfg.Poll = time.Hour
+			}
+			h := NewHeavy(cfg, t.TempDir(), nil, t.Logf)
+			const host = "images.example.com"
+			var reads, puts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method + " " + req.URL.Path {
+				case "GET /connections":
+					if reads.Add(1) >= 4 { // stop before controller rediscovery even on failure
+						cancel()
+					}
+					if mode == "stalled" {
+						select {
+						case <-req.Context().Done():
+						case <-ctx.Done():
+						}
+					}
+					fmt.Fprint(w, `{}`)
+				case "GET /proxies":
+					fmt.Fprint(w, `{"proxies":{"RM-覆写版本-24":{}}}`)
+				case "PUT /providers/rules/rm-heavy":
+					if list := h.List(ClassHeavy); len(list) != 1 || list[0] != host {
+						t.Errorf("refresh still excludes the trial host: %v", list)
+					}
+					if puts.Add(1) == 1 && mode == "malformed" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+					cancel()
+				default:
+					t.Errorf("unexpected action: %s %s", req.Method, req.URL.Path)
+					cancel()
+				}
+			}))
+			defer srv.Close()
+			h.ctl = newHTTPCtl(srv.URL, "")
+			h.sites[host] = &heavySite{Class: ClassHeavy, Last: time.Now()}
+			h.trial = transferTrial{host: host, start: time.Now().Add(-transferTrialLimit + 200*time.Millisecond)}
+			h.Run(ctx)
+			if ctx.Err() == context.DeadlineExceeded || h.pending[RuleSetHeavy] || h.trial.host != "" || puts.Load() == 0 ||
+				(mode == "malformed" && puts.Load() != 2) || (mode == "stalled" && reads.Load() == 0) {
+				t.Fatalf("trial was not restored: reads=%d puts=%d pending=%v", reads.Load(), puts.Load(), h.pending)
+			}
+		})
 	}
 }
 

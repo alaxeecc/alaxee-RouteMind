@@ -84,6 +84,8 @@ type webTrend struct {
 	before, after []float64
 }
 
+const transferTrialLimit = 2 * time.Minute
+
 // Existing heavy hosts may never have a pre-promotion baseline. Briefly
 // release one persistently slow host for a natural comparison, at most once
 // per host per day. Existing tunnels are never restarted to obtain a sample.
@@ -129,6 +131,13 @@ func (h *Heavy) retreat(key string, now time.Time) {
 	h.webReturns++
 }
 
+// Called with h.mu held. Refresh outside the lock: the core reads List back.
+func (h *Heavy) endTrial() {
+	delete(h.web, h.trial.host)
+	h.trial = transferTrial{}
+	h.markChanged(ClassHeavy)
+}
+
 func (h *Heavy) slowTransfers(now time.Time, conns []ConnInfo) bool {
 	if h.web == nil {
 		h.web = make(map[string]webTrend)
@@ -158,10 +167,8 @@ func (h *Heavy) slowTransfers(now time.Time, conns []ConnInfo) bool {
 		current[host] = webFlow{c.ID, strings.Join(c.Chains, "\x00"), c.Start(), c.Download, tier}
 	}
 	changed := false
-	if t := h.trial; t.host != "" && (now.Before(t.start) || now.Sub(t.start) >= 2*time.Minute || h.sites[t.host] == nil) {
-		delete(h.web, t.host)
-		h.trial = transferTrial{}
-		h.markChanged(ClassHeavy)
+	if t := h.trial; t.host != "" && (now.Before(t.start) || now.Sub(t.start) >= transferTrialLimit || h.sites[t.host] == nil) {
+		h.endTrial()
 		changed = true
 	}
 	for key, x := range h.web {
@@ -217,9 +224,7 @@ func (h *Heavy) slowTransfers(now time.Time, conns []ConnInfo) bool {
 					if percentile(x.before, .5)*.4 > h.trial.rate {
 						h.retreat(key, now)
 					}
-					h.trial = transferTrial{}
-					delete(h.web, key)
-					h.markChanged(ClassHeavy)
+					h.endTrial()
 					changed = true
 					continue
 				}

@@ -403,10 +403,14 @@ func (c ConnInfo) Start() time.Time {
 
 // Connections：当前所有连接。缺失或损坏的快照不是“所有连接都已关闭”。
 func (c *Ctl) Connections() ([]ConnInfo, error) {
+	return c.connectionsContext(context.Background())
+}
+
+func (c *Ctl) connectionsContext(ctx context.Context) ([]ConnInfo, error) {
 	var v struct {
 		Connections json.RawMessage `json:"connections"`
 	}
-	if err := c.do("GET", "/connections", nil, &v); err != nil {
+	if err := c.doContext(ctx, "GET", "/connections", nil, &v); err != nil {
 		return nil, err
 	}
 	if len(v.Connections) == 0 {

@@ -376,28 +376,50 @@ func dialPath(ctx context.Context, port int, target string) (*pathConn, error) {
 	return pc, nil
 }
 
-// readHello：读浏览器的第一段数据。是 TLS 握手记录就读完整（可能分几个包到）并返回 tls = true。
+// Only race a complete ClientHello ending at a record boundary. On fallback
+// the single path receives exactly the consumed prefix, then the rest of br.
 func readHello(c net.Conn, br *bufio.Reader, wait time.Duration) ([]byte, bool) {
 	_ = c.SetReadDeadline(time.Now().Add(wait))
 	defer c.SetReadDeadline(time.Time{})
-	h, err := br.Peek(5)
-	if err != nil || h[0] != 0x16 || h[1] != 3 {
-		n := br.Buffered()
-		b, _ := br.Peek(n)
-		out := append([]byte(nil), b...)
-		_, _ = br.Discard(n)
-		return out, false
+	const maxHello = 64 << 10
+	var wire []byte
+	var header [4]byte // handshake type and uint24 length, possibly split too
+	payload := 0
+	for record := 0; record < 16; record++ {
+		h, err := br.Peek(5)
+		if err != nil || h[0] != 0x16 || h[1] != 3 {
+			return wire, false // Peek leaves this record in br for pipe.
+		}
+		size := int(h[3])<<8 | int(h[4])
+		if size == 0 || size > 16<<10 || payload+size > maxHello {
+			return wire, false
+		}
+		if record == 0 {
+			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		}
+		start := len(wire)
+		wire = append(wire, make([]byte, 5+size)...)
+		if n, err := io.ReadFull(br, wire[start:]); err != nil {
+			return wire[:start+n], false
+		}
+		if payload < len(header) {
+			copy(header[payload:], wire[start+5:])
+		}
+		payload += size
+		if header[0] != 1 {
+			return wire, false
+		}
+		if payload >= len(header) {
+			length := int(header[1])<<16 | int(header[2])<<8 | int(header[3])
+			if length < 41 || length+4 > maxHello { // minimum ClientHello body
+				return wire, false
+			}
+			if payload >= length+4 {
+				return wire, payload == length+4
+			}
+		}
 	}
-	l := int(h[3])<<8 | int(h[4])
-	if l > 18*1024 {
-		return nil, false
-	}
-	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 5+l)
-	if _, err := io.ReadFull(br, buf); err != nil {
-		return buf, false
-	}
-	return buf, true
+	return wire, false
 }
 
 func pipe(client net.Conn, cbr io.Reader, up net.Conn, first []byte) {
@@ -564,7 +586,15 @@ func (r *Racer) handle(ctx context.Context, c net.Conn, medium bool) {
 		go func() {
 			res := raceResult{i: i}
 			t0 := time.Now()
-			send := func() { res.own = time.Since(t0); results <- res }
+			send := func() {
+				res.own = time.Since(t0)
+				// AfterFunc closes pending sockets on cleanup. Classify here,
+				// before a later cancellation can mask a completed failure.
+				if errors.Is(res.err, net.ErrClosed) && rctx.Err() == context.Canceled {
+					res.err = context.Canceled
+				}
+				results <- res
+			}
 			pc, err := dialPath(rctx, paths[i].port, target)
 			if err != nil {
 				res.err = err
