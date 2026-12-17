@@ -451,7 +451,11 @@ func (c *Ctl) TunEnabled() (bool, error) {
 
 // CloseConnection：关掉一条连接（DELETE /connections/<id>）。
 func (c *Ctl) CloseConnection(id string) error {
-	return c.do("DELETE", "/connections/"+url.PathEscape(id), nil, nil)
+	return c.closeConnectionContext(context.Background(), id)
+}
+
+func (c *Ctl) closeConnectionContext(ctx context.Context, id string) error {
+	return c.doContext(ctx, "DELETE", "/connections/"+url.PathEscape(id), nil, nil)
 }
 
 // CheckProxy：让内核马上测一次这个代理（GET /proxies/<name>/delay），成功后它会被标成可用。

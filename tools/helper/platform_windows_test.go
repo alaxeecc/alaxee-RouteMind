@@ -1,0 +1,186 @@
+//go:build windows
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"unsafe"
+)
+
+func TestInstalledBuildMatches(t *testing.T) {
+	cfg := Config{DataDir: t.TempDir()}
+	src := filepath.Join(cfg.DataDir, "bundled.exe")
+	dst := filepath.Join(cfg.DataDir, exeName)
+	version := filepath.Join(cfg.DataDir, "version.txt")
+	write := func(path, contents string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(version, Version)
+	write(src, "new")
+	if installedBuildMatches(cfg, src) {
+		t.Fatal("missing installed file matched")
+	}
+	write(dst, "old")
+	if installedBuildMatches(cfg, src) {
+		t.Fatal("same version and size must not reuse a different build")
+	}
+	write(dst, "new")
+	if !installedBuildMatches(cfg, src) {
+		t.Fatal("identical build should start without replacing the backup")
+	}
+	write(dst+".previous", "new")
+	if installedBuildMatches(cfg, dst+".previous") {
+		t.Fatal("rollback must bypass the shortcut")
+	}
+	write(version, "old")
+	if installedBuildMatches(cfg, src) {
+		t.Fatal("wrong version matched")
+	}
+}
+
+func lockForReading(t *testing.T, path string) {
+	t.Helper()
+	// Allow a backup read but deny replacement even if os.Open changes its share mode.
+	name, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := syscall.CreateFile(name, syscall.GENERIC_READ, syscall.FILE_SHARE_READ, nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.CloseHandle(h) })
+}
+
+func TestFailedReinstallPreservesRollback(t *testing.T) {
+	for _, mode := range []string{"locked", "start", "rollback", "register", "backup"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			src := filepath.Join(dir, "bundled.exe")
+			dst := filepath.Join(dir, exeName)
+			version := filepath.Join(dir, "version.txt")
+			files := map[string]string{src: "new", dst: "old", dst + ".previous": "older", version: Version}
+			for path, data := range files {
+				if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "rollback" {
+				src = dst + ".previous"
+			}
+			if mode == "locked" {
+				lockForReading(t, dst)
+			}
+			failure := errors.New("simulated failure")
+			start := func(path string) error {
+				if mode == "locked" {
+					t.Fatal("locked destination was replaced")
+				}
+				if data, err := os.ReadFile(path); err != nil || string(data) != files[src] {
+					t.Fatalf("staged contents: %q, %v", data, err)
+				}
+				if err := os.WriteFile(version, []byte("changed"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "start" || mode == "rollback" {
+					return failure
+				}
+				if mode == "backup" {
+					lockForReading(t, dst+".previous")
+				}
+				return nil
+			}
+			register := func(string) error {
+				if mode != "register" {
+					t.Fatal("unexpected registration")
+				}
+				if data, err := os.ReadFile(dst + ".previous"); err != nil || string(data) != files[dst] {
+					t.Fatalf("rollback target not ready before registration: %q, %v", data, err)
+				}
+				return failure
+			}
+			stops := 0
+			err := replaceHelper(src, dst, false, start, register, func() { stops++ })
+			if mode == "locked" || mode == "backup" {
+				want := dst
+				if mode == "backup" {
+					want += ".previous"
+				}
+				var renameErr *os.LinkError
+				if !errors.As(err, &renameErr) || renameErr.New != want {
+					t.Fatalf("expected rename to %s to fail, got %v", want, err)
+				}
+			} else if !errors.Is(err, failure) {
+				t.Fatalf("expected simulated failure, got %v", err)
+			}
+			if stops != 0 && stops != 1 || (stops == 1) != (mode == "register" || mode == "backup") {
+				t.Fatalf("unexpected stops: %d", stops)
+			}
+			for path, want := range files {
+				if data, err := os.ReadFile(path); err != nil || string(data) != want {
+					t.Errorf("%s: got %q, %v; want %q", filepath.Base(path), data, err, want)
+				}
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != len(files) {
+				t.Fatalf("unexpected installation leftovers: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func markerVisible(t *testing.T, key string) bool {
+	t.Helper()
+	name, err := syscall.UTF16PtrFromString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _, _ := procOpenMutexW.Call(0x00100000, 0, uintptr(unsafe.Pointer(name)))
+	if h == 0 {
+		return false
+	}
+	syscall.CloseHandle(syscall.Handle(h))
+	return true
+}
+
+func TestOverrideReadyMarkerKeepsItsOwnHandle(t *testing.T) {
+	// Only use this test process's PID, never the single-instance mutex.
+	key := fmt.Sprintf(`Local\RouteMindHelperOverride47891-%d`, os.Getpid())
+	if markerVisible(t, key) {
+		t.Fatal("unexpected marker before startup")
+	}
+	observer, err := holdReadyMarker(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !markerVisible(t, key) {
+		t.Error("new marker is not visible")
+	}
+	release, err := signalOverrideReady() // ERROR_ALREADY_EXISTS is still a valid handle.
+	observer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !markerVisible(t, key) {
+		t.Error("observer closing its handle revoked listener readiness")
+	}
+	release()
+	if markerVisible(t, key) {
+		t.Error("marker outlived the last handle")
+	}
+}
+
+func TestReadyMarkerFailureReturnsSafeRelease(t *testing.T) {
+	release, err := holdReadyMarker("bad\x00key")
+	if err == nil || release == nil {
+		t.Fatal("invalid marker must report failure and allow cleanup")
+	}
+	release()
+}

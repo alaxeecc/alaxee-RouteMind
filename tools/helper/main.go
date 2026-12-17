@@ -22,7 +22,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"io"
@@ -37,6 +39,7 @@ import (
 )
 
 const title = "RouteMind 测速助手"
+const exeName = "routemind-helper.exe"
 
 var flagHeavyPort *int
 
@@ -92,7 +95,7 @@ func main() {
 		doUninstall(cfg, self)
 	case *doInstall || *rollback:
 		if *rollback {
-			self = filepath.Join(cfg.DataDir, "routemind-helper.exe.previous")
+			self = filepath.Join(cfg.DataDir, exeName+".previous")
 		}
 		if err := install(self); err != nil {
 			messageBox(title, err.Error(), false)
@@ -179,7 +182,12 @@ func runBackground(cfg Config, once bool) {
 			directReport = dr.Report
 			go dr.Run(ctx)
 		}
-		go h.Run(ctx)
+		rulesStopped := h.startRules(ctx)
+		defer func() {
+			cancel()
+			<-rulesStopped // 进程退出前等内核完成在途的规则回读。
+		}()
+		go h.poll(ctx)
 		go e.watchAI(ctx)
 		e.statusExtra = func() string {
 			ctl := e.controller()
@@ -207,8 +215,30 @@ func runBackground(cfg Config, once bool) {
 	e.Reset()
 }
 
+// Different builds of the same version may not support the same panel features.
+// Never skip the explicit rollback path, even when both files are identical.
+func installedBuildMatches(cfg Config, self string) bool {
+	if strings.HasSuffix(self, ".previous") || installedVersion(cfg) != Version {
+		return false
+	}
+	digest := func(path string) []byte {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			return nil
+		}
+		return h.Sum(nil)
+	}
+	src := digest(self)
+	return src != nil && bytes.Equal(src, digest(filepath.Join(cfg.DataDir, exeName)))
+}
+
 func interactive(cfg Config, self string) {
-	if instanceRunning() && installedVersion(cfg) == Version {
+	if instanceRunning() && installedBuildMatches(cfg, self) {
 		switch messageBox3(title, "后台助手正在运行。是：打开报告。否：卸载助手。取消：关闭。") {
 		case 1:
 			openStatus(cfg)

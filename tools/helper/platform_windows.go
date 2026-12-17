@@ -26,7 +26,6 @@ const (
 	mutexName             = `Local\RouteMindHelper`
 	runKey                = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 	runValue              = "RouteMind"
-	exeName               = "routemind-helper.exe"
 )
 
 var (
@@ -159,6 +158,25 @@ func acquireMutex(key string) (bool, func()) {
 	return true, func() { syscall.CloseHandle(syscall.Handle(h)) }
 }
 
+func signalOverrideReady() (func(), error) {
+	// The panel looks up the loopback listener's PID in this Windows session.
+	return holdReadyMarker(fmt.Sprintf("%sOverride47891-%d", mutexName, os.Getpid()))
+}
+
+func holdReadyMarker(key string) (func(), error) {
+	name, err := syscall.UTF16PtrFromString(key)
+	if err != nil {
+		return func() {}, err
+	}
+	h, _, err := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(name)))
+	if h == 0 {
+		return func() {}, err
+	}
+	// Unlike the single-instance lock, an observer may still hold a handle.
+	// ERROR_ALREADY_EXISTS also gives us a valid handle to keep until close.
+	return func() { syscall.CloseHandle(syscall.Handle(h)) }, nil
+}
+
 func instanceRunning() bool {
 	name, _ := syscall.UTF16PtrFromString(mutexName)
 	h, _, _ := procOpenMutexW.Call(0x00100000, 0, uintptr(unsafe.Pointer(name)))
@@ -209,26 +227,24 @@ func openStatus(cfg Config) {
 
 func installedPath() string { return filepath.Join(dataDir(), exeName) }
 
-func copyFile(src, dst string) error {
+// Keep each candidate on the destination volume for a single rename. A failed
+// recovery may leave its file for manual repair; never reuse that path.
+func stageHelper(src, dir string) (string, error) {
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer in.Close()
-	tmp := dst + ".new"
-	defer os.Remove(tmp)
-	out, err := os.Create(tmp)
+	out, err := os.CreateTemp(dir, ".helper-*.tmp")
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
+	_, err = io.Copy(out, in)
+	if err = errors.Join(err, out.Close()); err != nil {
+		_ = os.Remove(out.Name())
+		return "", err
 	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, dst)
+	return out.Name(), nil
 }
 
 func install(self string) error {
@@ -241,12 +257,10 @@ func install(self string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	if installedVersion(Config{DataDir: dataDir()}) == Version && !instanceRunning() && !strings.HasSuffix(self, ".previous") {
-		if _, err := os.Stat(dst); err == nil {
-			return startHelper(dst)
-		}
+	if !instanceRunning() && installedBuildMatches(Config{DataDir: filepath.Dir(dst)}, self) {
+		return startHelper(dst)
 	}
-	return replaceHelper(self, dst, instanceRunning(), startHelper, registerHelper)
+	return replaceHelper(self, dst, instanceRunning(), startHelper, registerHelper, stopRunning)
 }
 
 func registerHelper(dst string) error {
@@ -307,49 +321,97 @@ func uninstall(self string) error {
 	return err
 }
 
-func replaceHelper(src, dst string, live bool, start, register func(string) error) error {
-	staged, backup := dst+".staged", dst+".previous"
-	if err := copyFile(src, staged); err != nil {
+// Publish the rollback target before touching login settings. Save the previous
+// target separately so a failed registration can undo the rotation too.
+func rotateHelperBackup(candidate, previous string) (string, error) {
+	saved, err := stageHelper(previous, filepath.Dir(previous))
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := os.Rename(candidate, previous); err != nil {
+		if saved != "" {
+			_ = os.Remove(saved)
+		}
+		return "", err
+	}
+	return saved, nil
+}
+
+func replaceHelper(src, dst string, live bool, start, register func(string) error, stop func()) error {
+	dir := filepath.Dir(dst)
+	staged, err := stageHelper(src, dir)
+	if err != nil {
 		return fmt.Errorf("准备新版本失败：%w", err)
 	}
 	defer os.Remove(staged)
-	_, err := os.Stat(dst)
-	hadOld := !os.IsNotExist(err)
-	if hadOld {
-		if err := copyFile(dst, backup); err != nil {
-			return fmt.Errorf("备份失败：%w", err)
-		}
+
+	// Leave .previous intact through replacement and startup: it may also
+	// be the source of an explicit rollback.
+	backup, err := stageHelper(dst, dir)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("备份失败：%w", err)
 	}
+	replaced := false
+	defer func() {
+		// After replacement either rename the copy or keep it for manual recovery.
+		if !replaced && backup != "" {
+			_ = os.Remove(backup)
+		}
+	}()
 	if live {
-		stopRunning()
+		stop()
 		if instanceRunning() {
 			return errors.New("旧助手仍在运行，请退出后重试")
 		}
 	}
 	if err = os.Rename(staged, dst); err != nil {
-		if live && hadOld {
+		if live && backup != "" {
 			err = errors.Join(err, start(dst))
 		}
 		return fmt.Errorf("替换程序失败：%w", err)
 	}
-	versionPath := filepath.Join(filepath.Dir(dst), "version.txt")
+	replaced = true
+	versionPath := filepath.Join(dir, "version.txt")
 	oldVersion, _ := os.ReadFile(versionPath)
+	var saved string
 	if err = start(dst); err == nil {
-		if err = register(dst); err == nil {
-			return nil
+		if backup != "" {
+			previous := dst + ".previous"
+			if saved, err = rotateHelperBackup(backup, previous); err == nil {
+				backup = previous // Restore from here if registration fails.
+			} else {
+				err = fmt.Errorf("保存回退备份失败：%w", err)
+			}
 		}
-		stopRunning()
+		if err == nil {
+			if err = register(dst); err == nil {
+				if saved != "" {
+					_ = os.Remove(saved)
+				}
+				return nil
+			}
+		}
+		stop()
 	}
 	if len(oldVersion) > 0 {
 		_ = os.WriteFile(versionPath, oldVersion, 0644)
 	} else {
 		_ = os.Remove(versionPath)
 	}
-	if !hadOld {
+	if backup == "" {
 		return errors.Join(err, os.Remove(dst))
 	}
-	if recovery := copyFile(backup, dst); recovery != nil {
-		return fmt.Errorf("%v，恢复失败：%w，备份在 %s", err, recovery, backup)
+	if recovery := os.Rename(backup, dst); recovery != nil {
+		err = fmt.Errorf("%w，恢复失败：%w，备份在 %s", err, recovery, backup)
+		if saved != "" {
+			return fmt.Errorf("%w，原回退备份在 %s", err, saved)
+		}
+		return err
+	}
+	if saved != "" {
+		if recovery := os.Rename(saved, dst+".previous"); recovery != nil {
+			err = errors.Join(err, fmt.Errorf("恢复回退备份失败：%w，备份在 %s", recovery, saved))
+		}
 	}
 	if live {
 		err = errors.Join(err, start(dst))

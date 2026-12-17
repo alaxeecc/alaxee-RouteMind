@@ -436,6 +436,7 @@ rules:
 
 	// Exercise the helper's real controller path while the hidden marker is live.
 	helper := NewHeavy(DefaultHeavyConfig(), t.TempDir(), ctl, t.Logf)
+	mockBoundRules(t, helper) // This fixture serves the provider on its own loopback listener.
 	helper.pending[RuleSetHeavy] = true
 	fetchesBeforeNotify := providerFetches.Load()
 	if helper.notify() {

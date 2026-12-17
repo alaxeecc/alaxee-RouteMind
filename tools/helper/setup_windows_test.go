@@ -25,16 +25,33 @@ func TestUpgradeAndRollback(t *testing.T) {
 	}
 	ok := func(string) error { return nil }
 	failed := func(string) error { return errors.New("could not start") }
-	if err := replaceHelper(next, old, false, failed, ok); err == nil {
+	stop := func() { t.Fatal("unexpected stop") }
+	if err := replaceHelper(next, old, false, failed, ok, stop); err == nil {
 		t.Fatal("missing start error")
 	}
 	check("old")
-	if err := replaceHelper(next, old, false, ok, ok); err != nil {
+	if _, err := os.Stat(old + ".previous"); !os.IsNotExist(err) {
+		t.Fatal("failed start must not create a rollback target")
+	}
+	registerErr := errors.New("could not register")
+	failRegister := func(string) error { return registerErr }
+	stops := 0
+	if err := replaceHelper(next, old, false, ok, failRegister, func() { stops++ }); !errors.Is(err, registerErr) || stops != 1 {
+		t.Fatalf("expected failed registration and one stop, got %v and %d stops", err, stops)
+	}
+	check("old")
+	if _, err := os.Stat(old + ".previous"); !os.IsNotExist(err) {
+		t.Fatal("failed registration must not leave a new rollback target")
+	}
+	if err := replaceHelper(next, old, false, ok, ok, stop); err != nil {
 		t.Fatal(err)
 	}
 	check("new")
-	if err := replaceHelper(old+".previous", old, false, ok, ok); err != nil {
+	if err := replaceHelper(old+".previous", old, false, ok, ok, stop); err != nil {
 		t.Fatal(err)
 	}
 	check("old")
+	if data, err := os.ReadFile(old + ".previous"); err != nil || string(data) != "new" {
+		t.Fatalf("rollback must preserve the replaced build, got %q: %v", data, err)
+	}
 }

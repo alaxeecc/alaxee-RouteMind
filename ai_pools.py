@@ -129,28 +129,37 @@ def save_target(path, target, excluded=()):
         tmp.unlink(missing_ok=True)
 
 
-def probe_note(path, node):
+def _probe_state(path, node, config_mtime=0):
+    """Derive the note and its color from the same recent, matching observation."""
     try:
-        report = json.loads(path.read_text(encoding='utf-8'))
+        if not node or path.stat().st_mtime_ns < config_mtime:
+            return '', None
+        report = json.loads(path.read_text(encoding='utf-8'), parse_constant=_reject_constant)
         if not 0 <= time.time() - report['at'] < 150:
-            return ''
+            return '', None
         if report['route'] != hashlib.sha256(node.encode()).hexdigest():
-            return ''
+            return '', None
         reason, fails = report['reason'], report['fails']
-        if not isinstance(reason, str) or not isinstance(fails, int):
-            return ''
+        if not isinstance(reason, str) or type(fails) is not int or fails < 0:
+            return '', None
+        if not reason and (node == 'REJECT' or fails):
+            return '', None
         source = report.get('source')
         if source == 'bootstrap':
             if reason:
-                return '初始联网检测：' + reason
-            return '临时出口：HTTPS 可达，等待学习专线目标' if node != 'REJECT' else ''
+                return '初始联网检测：' + reason, False
+            return '临时出口：HTTPS 可达，等待学习专线目标', True
         label = {'learned': '实际目标', 'manual': '指定目标', 'default': '官方目标'}.get(source, '最近检测')
         if not reason:
-            return '' if node == 'REJECT' else label + '：HTTPS 可达'
+            return label + '：HTTPS 可达', True
         suffix = f'（连续 {fails} 次）' if fails else ''
-        return label + '：' + reason + suffix
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return ''
+        return label + '：' + reason + suffix, False
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return '', None
+
+
+def probe_note(path, node):
+    return _probe_state(path, node)[0]
 
 
 def attach(proxies, group, inventory, directory):
@@ -162,12 +171,13 @@ def attach(proxies, group, inventory, directory):
     outer['_excluded'] = []
     report = directory / (group + '.probe.json')
     node = proxies.get(group + AUTO, {}).get('now')
-    outer['_probe'] = probe_note(report, node)
+    outer['_probe'], outer['_healthy'] = '', None
+    config_mtime = 0
     try:
-        cfg = json.loads(path.read_text(encoding='utf-8'))
-        origin(cfg['target'])
-        if outer['_probe'] and path.stat().st_mtime_ns > report.stat().st_mtime_ns:
-            outer['_probe'] = ''
+        cfg = json.loads(path.read_text(encoding='utf-8'), parse_constant=_reject_constant)
+        config_mtime = path.stat().st_mtime_ns
+        if origin(cfg['target']) != cfg['target']:
+            raise ValueError
         if group + '-v3' in proxies:
             excluded = cfg.get('excluded', [])
             if not isinstance(excluded, list) or any(not isinstance(n, dict) or
@@ -183,8 +193,11 @@ def attach(proxies, group, inventory, directory):
     except FileNotFoundError:
         if group + '-v2' in proxies:
             outer['_pool'] = set()
+            return
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         outer['_pool'] = None
+        return
+    outer['_probe'], outer['_healthy'] = _probe_state(report, node, config_mtime)
 
 
 def status(proxies, group, listening, display):

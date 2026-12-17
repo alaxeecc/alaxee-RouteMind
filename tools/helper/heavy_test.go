@@ -216,6 +216,7 @@ func TestRuleProviderHandlerExpiryRefreshesEmptyHeavyList(t *testing.T) {
 	}))
 	defer ctlServer.Close()
 	h.ctl = newHTTPCtl(ctlServer.URL, "")
+	mockBoundRules(t, h)
 	if !h.notify() || h.pending[RuleSetHeavy] || refreshes != 1 {
 		t.Fatalf("refresh result: pending=%v requests=%d", h.pending, refreshes)
 	}
@@ -268,13 +269,23 @@ func TestTrialRestoresWithoutGoodSnapshot(t *testing.T) {
 			h.ctl = newHTTPCtl(srv.URL, "")
 			h.sites[host] = &heavySite{Class: ClassHeavy, Last: time.Now()}
 			h.trial = transferTrial{host: host, start: time.Now().Add(-transferTrialLimit + 200*time.Millisecond)}
-			h.Run(ctx)
+			mockBoundRules(t, h) // Exercise polling without listening on the production port.
+			h.poll(ctx)
 			if ctx.Err() == context.DeadlineExceeded || h.pending[RuleSetHeavy] || h.trial.host != "" || puts.Load() == 0 ||
 				(mode == "malformed" && puts.Load() != 2) || (mode == "stalled" && reads.Load() == 0) {
 				t.Fatalf("trial was not restored: reads=%d puts=%d pending=%v", reads.Load(), puts.Load(), h.pending)
 			}
 		})
 	}
+}
+
+// Provider tests emulate a bound rule server; constructing Heavy alone must not
+// authorize refreshes, even when configured for the default port.
+func newProviderTestHeavy(t *testing.T, url string, logf func(string, ...any)) *Heavy {
+	t.Helper()
+	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(url, ""), logf)
+	mockBoundRules(t, h)
+	return h
 }
 
 func TestNotifySkipsConflictedProviderAndResumesAfterMarkerRemoval(t *testing.T) {
@@ -307,7 +318,7 @@ func TestNotifySkipsConflictedProviderAndResumesAfterMarkerRemoval(t *testing.T)
 			defer server.Close()
 
 			now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
-			h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+			h := newProviderTestHeavy(t, server.URL, t.Logf)
 			h.now = func() time.Time { return now }
 			h.pending[RuleSetHeavy], h.pending[RuleSetMedium], h.pending[RuleSetDirect] = true, true, true
 			if h.notify() {
@@ -381,7 +392,7 @@ func TestNotifyRechecksConflictBeforeEachProviderPut(t *testing.T) {
 	}))
 	defer server.Close()
 
-	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h := newProviderTestHeavy(t, server.URL, t.Logf)
 	h.pending[RuleSetHeavy], h.pending[RuleSetMedium] = true, true
 	if h.notify() {
 		t.Fatal("a conflict appearing during a refresh batch must make the batch incomplete")
@@ -423,7 +434,7 @@ func TestNotifyStopsBatchIfProviderStateReadFailsBetweenPuts(t *testing.T) {
 	}))
 	defer server.Close()
 
-	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h := newProviderTestHeavy(t, server.URL, t.Logf)
 	h.pending[RuleSetHeavy], h.pending[RuleSetMedium] = true, true
 	if h.notify() {
 		t.Fatal("status read failure between provider PUTs must make the batch incomplete")
@@ -466,7 +477,7 @@ func TestNotifyRechecksDisabledProviderAfterConflictCacheExpires(t *testing.T) {
 	}))
 	defer server.Close()
 
-	h = NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h = newProviderTestHeavy(t, server.URL, t.Logf)
 	h.now = func() time.Time { return now }
 	h.sites["old.example.test"] = &heavySite{Class: ClassHeavy, First: now, Last: now, Hits: 1}
 	if !h.notify() || !h.providerDisabled[RuleSetHeavy] || h.pending[RuleSetHeavy] || proxyReads.Load() != 1 || refreshes.Load() != 0 {
@@ -523,7 +534,7 @@ func TestNotifySkipsAllProvidersWhenContainerMarkerIsPresent(t *testing.T) {
 	defer server.Close()
 
 	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
-	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h := newProviderTestHeavy(t, server.URL, t.Logf)
 	h.now = func() time.Time { return now }
 	h.pending[RuleSetHeavy], h.pending[RuleSetMedium], h.pending[RuleSetDirect] = true, true, true
 	notifyOK := h.notify()
@@ -595,7 +606,7 @@ func TestNotifyFailsClosedUntilConflictAwareOverrideIsLoaded(t *testing.T) {
 					warnings.Add(1)
 				}
 			}
-			h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), logf)
+			h := newProviderTestHeavy(t, server.URL, logf)
 			h.now = func() time.Time { return now }
 			h.pending[RuleSetHeavy] = true
 			if h.notify() || !h.pending[RuleSetHeavy] || proxyReads.Load() != 1 || refreshes.Load() != 0 || warnings.Load() != 1 {
@@ -646,7 +657,7 @@ func TestNotifyFailsClosedIfProviderStateBecomesUnavailableBeforeRefresh(t *test
 	}))
 	defer server.Close()
 
-	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h := newProviderTestHeavy(t, server.URL, t.Logf)
 	h.pending[RuleSetHeavy] = true
 	if !h.notify() || proxyReads.Load() != 2 || refreshes.Load() != 1 || h.pending[RuleSetHeavy] {
 		t.Fatalf("initial known state should allow the pending refresh: pending=%v reads=%d refreshes=%d", h.pending, proxyReads.Load(), refreshes.Load())
@@ -675,7 +686,7 @@ func TestNotifyFailsClosedWhenProviderMarkerStateIsUnavailable(t *testing.T) {
 	}))
 	defer server.Close()
 
-	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h := newProviderTestHeavy(t, server.URL, t.Logf)
 	h.pending[RuleSetHeavy] = true
 	if h.notify() || !h.pending[RuleSetHeavy] || refreshes.Load() != 0 {
 		t.Fatalf("provider status failure must fail closed: pending=%v refreshes=%d", h.pending, refreshes.Load())
@@ -698,7 +709,7 @@ func TestNotifyFailsClosedOnMalformedProviderStatusJSON(t *testing.T) {
 	}))
 	defer server.Close()
 
-	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h := newProviderTestHeavy(t, server.URL, t.Logf)
 	h.pending[RuleSetHeavy] = true
 	if h.notify() || !h.pending[RuleSetHeavy] || refreshes.Load() != 0 {
 		t.Fatalf("malformed status response containing a valid v24 prefix must fail closed: pending=%v refreshes=%d", h.pending, refreshes.Load())

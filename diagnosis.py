@@ -30,6 +30,11 @@ def core_listeners(pipe, ports):
     pid = core_pid(pipe)
     if not pid:
         return set()
+    return {port for port, owner in loopback_owners(ports).items() if owner == pid}
+
+
+def loopback_owners(ports):
+    """Map each unambiguous 127.0.0.1 listener to its PID; reject wildcard bindings."""
     table = ctypes.WinDLL('iphlpapi').GetExtendedTcpTable
     size = ctypes.c_ulong()
     # AF_INET, TCP_TABLE_OWNER_PID_LISTENER. No connection addresses or active probes.
@@ -39,22 +44,22 @@ def core_listeners(pipe, ports):
         if rc == 122 and 0 < size.value <= 8 * 1024 * 1024:
             continue  # ERROR_INSUFFICIENT_BUFFER, also possible if listeners changed
         if rc or not buf or len(buf) < 4:
-            return set()
+            return {}
         count, = struct.unpack_from('<I', buf)
         if count > (len(buf) - 4) // 24:
-            return set()
-        found, conflicts = set(), set()
+            return {}
+        found, conflicts = {}, set()
         for i in range(count):
             _, addr, raw, _, _, owner = struct.unpack_from('<I4sIIII', buf, 4 + i * 24)
             port = socket.ntohs(raw & 0xffff)
             if port not in ports or addr not in (b'\x7f\0\0\1', b'\0' * 4):
                 continue
-            if owner == pid and addr == b'\x7f\0\0\1' and port not in found:
-                found.add(port)
+            if owner and addr == b'\x7f\0\0\1' and port not in found:
+                found[port] = owner
             else:
                 conflicts.add(port)
-        return found - conflicts
-    return set()
+        return {port: owner for port, owner in found.items() if port not in conflicts}
+    return {}
 
 
 def party_directory(pipe):

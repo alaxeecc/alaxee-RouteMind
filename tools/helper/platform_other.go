@@ -46,4 +46,5 @@ func openStatus(cfg Config)       { fmt.Println(filepath.Join(cfg.DataDir, "stat
 func install(self string) error   { return fmt.Errorf("只支持 Windows") }
 func uninstall(self string) error { return fmt.Errorf("只支持 Windows") }
 
-func stopRunning() {}
+func signalOverrideReady() (func(), error) { return func() {}, nil }
+func stopRunning()                         {}

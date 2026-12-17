@@ -2,6 +2,7 @@
 from contextlib import closing
 import ctypes
 from datetime import datetime
+import hashlib
 import http.client
 import json
 import math
@@ -158,13 +159,49 @@ def magpie_status(proxies, service, ports, display):
     return f'{active}：{display(active)}{tip}', True
 
 
-def running():
+def route_color(proxies, group, usable):
+    if not usable:
+        return '#884420'
+    outer = proxies.get(group, {})
+    if outer.get('now') != group + ai_pools.AUTO:
+        return MUTED  # A manual selection is not a probe result.
+    health = outer.get('_healthy')
+    return TEAL if health is True else '#884420' if health is False else MUTED
+
+
+def _mutex_exists(name):
     kernel = ctypes.WinDLL('kernel32')
     kernel.OpenMutexW.restype = ctypes.c_void_p
-    handle = kernel.OpenMutexW(0x00100000, False, r'Local\RouteMindHelper')
+    handle = kernel.OpenMutexW(0x00100000, False, name)
     if handle:
         kernel.CloseHandle(ctypes.c_void_p(handle))
     return bool(handle)
+
+
+def running():
+    return _mutex_exists(r'Local\RouteMindHelper')
+
+
+def override_ready():
+    # A session-local process lock alone says nothing about who owns the TCP port.
+    try:
+        pid = diagnosis.loopback_owners((47891,)).get(47891)
+        return bool(pid) and _mutex_exists(rf'Local\RouteMindHelperOverride47891-{pid}')
+    except (OSError, AttributeError):
+        return False
+
+
+def can_copy_override():
+    return installed() == VERSION and running() and override_ready()
+
+
+def helper_build_matches():
+    # Compare once on opening management, not on every readiness poll.
+    try:
+        with HELPER.open('rb') as bundled, INSTALLED.open('rb') as current:
+            return hashlib.file_digest(bundled, 'sha256').digest() == hashlib.file_digest(current, 'sha256').digest()
+    except OSError:
+        return False
 
 
 def installed():
@@ -555,9 +592,12 @@ class Panel(tk.Tk):
         label(win, '3. 刷新状态，复制到 Magpie 对应供应商的「代理」，不要改 API 地址。').pack(fill='x', pady=(2, 10))
 
         def copy_url(url, what):
+            if url == MAGPIE_URL and not can_copy_override():
+                feedback.config(text='覆写服务未就绪，未复制', fg='#884420')
+                return
             win.clipboard_clear()
             win.clipboard_append(url)
-            feedback.config(text=f'已复制{what}')
+            feedback.config(text=f'已复制{what}', fg=TEAL)
 
         install = button(title, '复制覆写地址', lambda: copy_url(MAGPIE_URL, '覆写地址'), True)
         states = {}
@@ -580,18 +620,22 @@ class Panel(tk.Tk):
         bar = tk.Frame(win, bg=BG)
         bar.pack(fill='x', pady=(10, 0))
         refresh_btn = button(bar, '刷新状态', self.update_data)
-        button(bar, '助手管理', self.manage)
+        manage_btn = button(bar, '助手管理', self.manage)
         feedback = label(bar, fg=TEAL)
         feedback.pack(side='left')
 
         def refresh_routes():
             ready = installed() == VERSION and running()
-            install.config(state='normal' if ready else 'disabled')
+            serving = ready and override_ready()
+            install.config(state='normal' if serving else 'disabled')
+            manage_btn.config(state=self.manage_button['state'])
             refresh_btn.config(state='disabled' if self.busy else 'normal', text='刷新中…' if self.busy else '刷新状态')
             warnings = []
             if not ready:
                 warnings.append(f'请先在助手管理中升级并启动 {VERSION} 助手。')
-            elif PAUSE.exists():
+            elif not serving:
+                warnings.append('覆写服务未就绪，请检查核心连接和 47891 端口占用。')
+            if ready and PAUSE.exists():
                 warnings.append('测速已暂停，专线不自动切换。')
             if any('RM-AI-' + s + '-v1' in self.proxies for s in ('Claude', 'OpenAI', 'OpenCode')):
                 warnings.append('仅需 Magpie 时，请停用旧 AI 域名覆写，避免影响浏览器。')
@@ -606,7 +650,7 @@ class Panel(tk.Tk):
                     text = '旧版主备 · ' + text
                 elif group + '-v2' in self.proxies:
                     text = '旧版范围 · ' + text
-                state.config(text=text, fg=TEAL if usable else '#884420')
+                state.config(text=text, fg=route_color(self.proxies, group, usable))
                 btn.config(state='normal' if ready and usable and not self.busy else 'disabled')
 
         def refresh():
@@ -626,6 +670,9 @@ class Panel(tk.Tk):
         self.update_data()
 
     def manage(self):
+        # The AI window can receive a click before its next button-state refresh.
+        if self.manage_button['state'] == 'disabled':
+            return
         if self.manager and self.manager.winfo_exists():
             self.manager.lift()
             return
@@ -635,6 +682,7 @@ class Panel(tk.Tk):
         win.resizable(False, False)
         version = installed()
         live = running()
+        reinstall = version == VERSION and not helper_build_matches()
         state = '运行中' if live else '已停止' if version else '未安装'
         marker = f'v{self.marker}' if self.marker else '未检测到'
         label(win, f'助手 {version}  {state}      ·      覆写 {marker}', 14, TEAL, True).pack(fill='x')
@@ -654,26 +702,48 @@ class Panel(tk.Tk):
         label(line, OVERRIDE).pack(side='left')
 
         def copy(address, btn):
+            if not can_copy_override():
+                btn.config(state='disabled', text='服务未就绪')
+                return
             win.clipboard_clear()
             win.clipboard_append(address)
             btn.config(text='已复制')
 
         copy_btn = button(line, '复制地址', lambda: copy(OVERRIDE, copy_btn))
+        copy_btn.config(state='disabled')
         ttk.Separator(win).pack(fill='x', pady=6)
         label(win, 'DNS 自动开启', 11, TEAL, True).pack(fill='x')
         label(win, 'Clash Party 2.0.5 开 TUN 时会打开 DNS。先开 TUN，再关闭 DNS。\n如需持续关闭，可在「覆写」中导入下方地址，仅为当前本地配置启用并重载。\n解析将交给系统，可能影响域名分流。侧栏仍可能显示开启，停用该覆写即可恢复。').pack(fill='x', pady=5)
         line = tk.Frame(win, bg=BG)
         line.pack(fill='x', pady=(0, 10))
         if version == VERSION and live:
+            unavailable = ('覆写服务未就绪，请重装助手以匹配当前面板。' if reinstall else
+                           '覆写服务未就绪，请检查核心连接和 47891 端口占用。')
             label(line, DNS_OFF).pack(side='left')
             dns_btn = button(line, '复制 DNS 关闭地址', lambda: copy(DNS_OFF, dns_btn))
+            notice = label(win, fg='#884420')
+            notice.pack(fill='x')
+
+            def refresh_copy():
+                serving = can_copy_override()
+                for btn, title in ((copy_btn, '复制地址'), (dns_btn, '复制 DNS 关闭地址')):
+                    btn.config(state='normal' if serving else 'disabled')
+                    if not serving or btn['text'] == '服务未就绪':
+                        btn.config(text=title)
+                notice.config(text='' if serving else unavailable)
+                win.after(1000, refresh_copy)
+
+            refresh_copy()
         else:
             label(line, f'启动 {VERSION} 助手后可复制 DNS 关闭地址。', fg=MUTED).pack(side='left')
         label(win, '安装会开启登录自启，后台测速会消耗流量。关闭面板后助手继续运行。\n默认关闭助手直连竞速，回退旧版可能让网站看到真实 IP。', fg='#884420').pack(fill='x')
         actions = tk.Frame(win, bg=BG)
         actions.pack(fill='x', pady=(20, 0))
-        if version != VERSION or not live:
-            action = '安装并启动' if not version else '启动助手' if version == VERSION else f'升级至 {VERSION}'
+        if reinstall or version != VERSION or not live:
+            if version == VERSION:
+                action = '重装助手' if reinstall else '启动助手'
+            else:
+                action = f'升级至 {VERSION}' if version else '安装并启动'
             button(actions, action, lambda: self.execute('--install'), True)
         if version in PAUSE_VERSIONS and (DATA / 'routemind-helper.exe.previous').is_file():
             button(actions, '回退旧版', lambda: self.execute('--rollback'))
