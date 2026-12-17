@@ -50,8 +50,73 @@ def read_target(path):
         return ''
 
 
+_NODE_FIELDS = {'name', 'provider', 'type'}
+
+
+def _reject_constant(value):
+    raise ValueError('Non-JSON number: ' + value)
+
+
+def _pool_fields(pairs, names):
+    # Go matches struct fields case-insensitively, but ignores unknown fields and their contents.
+    if not isinstance(pairs, tuple):
+        raise ValueError('Expected pool object')
+    fields = {}
+    for key, value in pairs:
+        name = key.casefold()
+        if name in names:
+            if name in fields:
+                raise ValueError('Ambiguous pool fields')
+            fields[name] = value
+    return fields
+
+
+def _read_approvals(path):
+    # Preserve duplicate keys until we know the object's role. JSON arrays remain lists.
+    pairs = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=tuple,
+                       parse_constant=_reject_constant)
+    fields = _pool_fields(pairs, {'target', 'nodes', 'excluded'})
+    # Require the original spelling of v2 fields, not just a case-insensitive match.
+    old = dict(pairs)
+    target, nodes = old.get('target'), old.get('nodes')
+    if not isinstance(target, str) or target != origin(target) or not isinstance(nodes, list) or len(nodes) > 12:
+        return None
+
+    # poolConfig decodes excluded even for v2. Go accepts null but rejects incompatible types.
+    excluded = fields.get('excluded')
+    if excluded is not None and not isinstance(excluded, list):
+        return None
+    for item in excluded or ():
+        if item is None:
+            continue
+        values = _pool_fields(item, _NODE_FIELDS).values()
+        if any(v is not None and not isinstance(v, str) for v in values):
+            return None
+
+    # An exact key set and pair count also rule out duplicate approval fields.
+    approved = []
+    for item in nodes:
+        if not isinstance(item, tuple) or len(item) != len(_NODE_FIELDS):
+            return None
+        node = dict(item)
+        if (node.keys() != _NODE_FIELDS or not all(isinstance(v, str) for v in node.values())
+                or not node['name'] or not node['type']):
+            return None
+        # Escaped lone surrogates decode from JSON but cannot be written as UTF-8.
+        if not any(re.search(r'[\ud800-\udfff]', v) for v in node.values()):
+            approved.append(node)
+    return approved
+
+
 def save_target(path, target, excluded=()):
     config = dict(target=origin(target))
+    # v2 approvals and v3 exclusions share a file. Never derive approvals from v3 membership.
+    try:
+        approved = _read_approvals(path)
+    except (FileNotFoundError, ValueError, RecursionError):
+        approved = None
+    if approved is not None:
+        config['nodes'] = approved
     if excluded:
         config['excluded'] = list(excluded)
     data = json.dumps(config, ensure_ascii=False)

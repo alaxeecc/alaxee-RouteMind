@@ -119,6 +119,107 @@ class AIRouteTests(unittest.TestCase):
             self.assertFalse(status()[1])
             self.assertEqual(list(path.parent.iterdir()), [path])
 
+    def test_save_target_keeps_valid_v2_approvals_separate(self):
+        approved = dict(name='节点🌍', provider='', type='Http')
+        blocked = dict(name='other', provider='feed', type='Http')
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'pool.json'
+            path.write_text(json.dumps(dict(target='', nodes=[approved])), encoding='utf-8')
+            ai_pools.save_target(path, 'https://Relay.example', [blocked])
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8')),
+                             dict(target='https://relay.example/', nodes=[approved], excluded=[blocked]))
+            ai_pools.save_target(path, '')
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8')), dict(target='', nodes=[approved]))
+
+    def test_save_target_does_not_restore_ambiguous_v2_approvals(self):
+        node = dict(name='A', provider='feed', type='Http')
+        nodes = json.dumps([node])
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'pool.json'
+            # Go matches JSON struct fields case-insensitively; the last NODES wins.
+            for fields in (f'"nodes":{nodes},"NODES":[]', f'"nodes":{nodes},"nodeſ":[]',
+                           f'"nodes":[],"nodes":{nodes}', f'"nodes":{nodes},"Target":null',
+                           f'"nodes":{nodes},"excluded":[],"EXCLUDED":[]',
+                           f'"nodes":{nodes},"excluded":[{{"Name":"B","name":"C"}}]',
+                           '"nodes":[{"name":0,"name":"A","provider":"feed","type":"Http"}]'):
+                with self.subTest(fields=fields):
+                    path.write_text('{"target":"",' + fields + '}', encoding='utf-8')
+                    ai_pools.save_target(path, 'https://relay.example')
+                    self.assertEqual(json.loads(path.read_text(encoding='utf-8')),
+                                     dict(target='https://relay.example/'))
+
+    def test_save_target_only_inherits_canonical_v2_approvals(self):
+        node = dict(name='A', provider='', type='Http')
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'pool.json'
+            for old in [dict(Target='', nodes=[node]), dict(target='', NODES=[node]),
+                        dict(target='', nodes=[node] * 13), dict(target='', nodes=[None, node]),
+                        dict(target='', nodes=[node, dict(node, type=False)]),
+                        dict(target='', nodes=[node, dict(Name='B', provider='', type='Http')])]:
+                with self.subTest(old=old):
+                    path.write_text(json.dumps(old), encoding='utf-8')
+                    ai_pools.save_target(path, '')
+                    self.assertEqual(json.loads(path.read_text(encoding='utf-8')), dict(target=''))
+
+    def test_save_target_skips_unpaired_surrogates_in_v2_approvals(self):
+        approved = dict(name='A', provider='', type='Http')
+        blocked = dict(name='B', provider='feed', type='Http')
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'pool.json'
+            for field, value in [('name', '\ud800'), ('provider', '\udfff'), ('type', 'Http\ud800')]:
+                with self.subTest(field=field):
+                    bad = {**approved, field: value}
+                    path.write_text(json.dumps(dict(target='', nodes=[bad, approved])), encoding='utf-8')
+                    ai_pools.save_target(path, 'https://relay.example', [blocked])
+                    self.assertEqual(json.loads(path.read_text(encoding='utf-8')),
+                                     dict(target='https://relay.example/', nodes=[approved], excluded=[blocked]))
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_save_target_rejects_approvals_with_undecodable_exclusions(self):
+        approved = dict(name='A', provider='feed', type='Http')
+        bad = {**approved, 'name': '\ud800'}
+        blocked = dict(name='B', provider='feed', type='Http')
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'pool.json'
+            for key, value in [('excluded', {}), ('EXCLUDED', False), ('Excluded', 'B'),
+                               ('excluded', [0]), ('excluded', [None, []]),
+                               ('excluded', [{'Name': 1}]), ('EXCLUDED', [{'PROVIDER': False}]),
+                               ('excluded', [{'type': {}}])]:
+                with self.subTest(key=key, value=value):
+                    old = {'target': '', 'nodes': [approved, bad], key: value}
+                    path.write_text(json.dumps(old), encoding='utf-8')
+                    ai_pools.save_target(path, 'https://relay.example', [blocked])
+                    self.assertEqual(json.loads(path.read_text(encoding='utf-8')),
+                                     dict(target='https://relay.example/', excluded=[blocked]))
+
+    def test_save_target_rejects_approvals_with_non_json_numbers(self):
+        approved = dict(name='A', provider='feed', type='Http')
+        nodes = json.dumps([approved, {**approved, 'name': '\ud800'}])
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'pool.json'
+            for number in ('NaN', 'Infinity', '-Infinity'):
+                with self.subTest(number=number):
+                    path.write_text('{"target":"","nodes":' + nodes + ',"meta":[' + number + ']}', encoding='utf-8')
+                    ai_pools.save_target(path, 'https://relay.example')
+                    self.assertEqual(json.loads(path.read_text(encoding='utf-8')), dict(target='https://relay.example/'))
+
+    def test_save_target_ignores_unrelated_fields_when_preserving_approvals(self):
+        approved = dict(name='A', provider='feed', type='Http')
+        nodes = json.dumps([approved])
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'pool.json'
+            # Only fields decoded by the helper matter, and only at their own level.
+            for fields in ('"meta":{"Maße":1,"Masse":2}', '"name":1,"NAME":2,"extra":1,"extra":2',
+                           '"meta":{"nodes":[],"NODES":false,"name":0,"name":1}',
+                           '"excluded":[{"tag":1,"TAG":2,"info":{"type":1,"TYPE":0}}]',
+                           '"EXCLUDED":[null,{},{"Name":null,"TYPE":"","Provider":"p"}]',
+                           '"excluded":null', '"meta":["NaN","Infinity",1e9999]'):
+                with self.subTest(fields=fields):
+                    path.write_text('{"target":"","nodes":' + nodes + ',' + fields + '}', encoding='utf-8')
+                    ai_pools.save_target(path, 'https://relay.example')
+                    self.assertEqual(json.loads(path.read_text(encoding='utf-8')),
+                                     dict(target='https://relay.example/', nodes=[approved]))
+
     def test_exclusions_and_fresh_probe_only(self):
         group = 'RM-Magpie-Claude'
         node = 'demo'
