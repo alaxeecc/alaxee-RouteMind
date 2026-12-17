@@ -456,6 +456,31 @@ class ProbeStateTests(unittest.TestCase):
         attach()
         self.assertEqual(outer['_pool'], set())
 
+    def test_invalid_v3_config_never_activates_pool_or_fresh_probe(self):
+        group, auto = self.group, self.group + ai_pools.AUTO
+        outer = dict(all=[auto, 'node'], now=auto)
+        proxies = {group: outer, group + '-v3': {}, auto: dict(now='node')}
+        inventory = {'node': [('feed', dict(name='node', type='Http'))]}
+        absent = dict(name='absent', provider='', type='Http')
+
+        def check(config, editable):
+            with self.subTest(config=config):
+                self.path.write_text(json.dumps(config), encoding='utf-8')
+                self.probe()
+                ai_pools.attach(proxies, group, inventory, self.root)
+                self.assertEqual(outer['_excluded'], editable)
+                self.assertIsNone(outer['_pool'])
+                self.assertEqual((outer['_probe'], outer['_healthy']), ('', None))
+
+        for fields in [{}, dict(target=None), dict(target='https://relay.example'),
+                       dict(target='https://relay.example/path'), dict(target='', Target=None)]:
+            check(dict(fields, excluded=[absent]), [absent])
+        for invalid in [None, {}, [absent, {}], [dict(absent, name='')], [dict(absent, type=False)],
+                        [dict(absent, provider='\ud800')], [dict(absent, Name='node')]]:
+            check(dict(target='', excluded=invalid), [])
+        check(dict(target='', excluded=[absent], EXCLUDED=[]), [])
+        check(dict(target='', excluded=[absent], meta=float('nan')), [])
+
     def test_route_color_does_not_treat_selection_as_success(self):
         group = self.group
         outer = dict(now=group + ai_pools.AUTO)
@@ -510,6 +535,41 @@ class OverridePanelTests(unittest.TestCase):
         delay, refresh = self.win.after.call_args.args
         self.assertEqual(delay, 1000)
         refresh()
+
+    def test_edit_target_repairs_origin_without_losing_v3_exclusions(self):
+        group = 'RM-Magpie-OpenAI'
+        auto = group + ai_pools.AUTO
+        outer = dict(all=[auto, 'current', 'other'], now=auto)
+        self.panel.proxies = {group: outer, group + '-v3': {}}
+        self.panel.groups = {}
+        inventory = {name: [('feed', dict(name=name, type='Http'))] for name in ('current', 'other')}
+        current = dict(name='current', provider='feed', type='Http')
+        absent = dict(name='absent', provider='feed', type='Http')
+        path = desktop.DATA / (group + '.json')
+        config = dict(target='https://relay.example', excluded=[current, absent], nodes=[current])
+        path.write_text(json.dumps(config), encoding='utf-8')
+        ai_pools.attach(self.panel.proxies, group, inventory, desktop.DATA)
+        self.assertIsNone(outer['_pool'])
+
+        entry = desktop.ttk.Entry.return_value
+        box = desktop.tk.Listbox.return_value
+        desktop.Panel.edit_target(self.panel, 'OpenAI')
+        entry.insert.assert_called_once_with(0, 'https://relay.example/')
+        box.selection_set.assert_called_once_with(0)
+        entry.get.return_value = entry.insert.call_args.args[1]
+        box.curselection.return_value = (0,)
+        save, = self.matching('保存')
+        with patch.object(desktop.messagebox, 'showerror') as error:
+            save['command']()
+            error.assert_not_called()
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertCountEqual(saved.pop('excluded'), [current, absent])
+        # Repair must not turn a noncanonical v2 approval into a valid one.
+        self.assertEqual(saved, dict(target='https://relay.example/'))
+        outer['all'].append('absent')
+        inventory['absent'] = [('feed', dict(name='absent', type='Http'))]
+        ai_pools.attach(self.panel.proxies, group, inventory, desktop.DATA)
+        self.assertEqual(outer['_pool'], {'other'})
 
     def test_magpie_override_and_proxy_buttons_are_independent(self):
         for service in desktop.MAGPIE_PORTS:

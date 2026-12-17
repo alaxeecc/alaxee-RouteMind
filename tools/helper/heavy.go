@@ -144,13 +144,14 @@ func NewHeavy(cfg HeavyConfig, dir string, ctl *Ctl, logf func(string, ...any)) 
 		if h.sites == nil {
 			h.sites = map[string]*heavySite{}
 		}
-		// 本地文件可能损坏或含 null 条目，不能让读取列表或淘汰时解引用空指针。
+		// 试用冷却独立于分档有效期；磁盘上缺少命中时间的记录不能恢复。
 		for k, site := range h.sites {
-			if site == nil {
+			if site != nil {
+				h.rememberTrial(k, site.LastTrial)
+			}
+			if site == nil || site.Last.IsZero() {
 				delete(h.sites, k)
 				h.dirty = true
-			} else {
-				h.rememberTrial(k, site.LastTrial)
 			}
 		}
 	}
@@ -181,13 +182,42 @@ func (h *Heavy) save() {
 	}
 }
 
+func (s *heavySite) expired(now time.Time, ttl time.Duration) bool {
+	return !s.Last.IsZero() && now.Sub(s.Last) > ttl
+}
+
+// 只有轮询方清理记录、排队刷新。快照缺失不影响按最后命中时间淘汰。
+func (h *Heavy) expireSitesLocked(now time.Time) bool {
+	changed := false
+	for key, s := range h.sites {
+		if s.expired(now, h.cfg.TTL) {
+			delete(h.sites, key)
+			h.markChanged(s.class())
+			h.dirty, changed = true, true
+			if h.logf != nil {
+				h.logf("%s 已经 %d 天没大量下载了，移出列表", key, int(h.cfg.TTL.Hours()/24))
+			}
+		}
+	}
+	return changed
+}
+
 // List：某一档的规则集内容（一行一个，mihomo domain 格式：「+.example.com」= 它和所有子域名）。
 // class 为空时返回全部。
 func (h *Heavy) List(class ...string) []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	out := make([]string, 0, len(h.sites))
+	if len(h.sites) == 0 {
+		return out
+	}
+	// 启动后第一次快照前、两次轮询之间都可能回读。只过滤，不能抢先删除，
+	// 否则轮询方会漏掉应通知内核的列表变化。
+	now := h.now()
 	for k, s := range h.sites {
+		if s.expired(now, h.cfg.TTL) {
+			continue
+		}
 		if k == h.trial.host && s.class() == ClassHeavy {
 			continue // temporary original-path sample, not a permanent demotion
 		}
@@ -252,6 +282,8 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 	now := h.now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	// 先淘汰，再用本轮流量重新归档，不能让新命中续上已经过期的旧档位。
+	expired := h.expireSitesLocked(now)
 	h.shadow.observe(now, conns)
 	gChanged, bans, kill := h.guardObserve(conns, now)
 	if h.slowTransfers(now, conns) {
@@ -284,7 +316,7 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 	h.prev = next
 	h.heavyRebaseline = false
 
-	changed := gChanged
+	changed := gChanged || expired
 	for key, ss := range h.samples {
 		var sum int64
 		kept := ss[:0]
@@ -336,14 +368,6 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 				h.dirty = true
 				changed = true
 			}
-		}
-	}
-	for key, s := range h.sites {
-		if now.Sub(s.Last) > h.cfg.TTL {
-			delete(h.sites, key)
-			h.logf("%s 已经 %d 天没大量下载了，移出列表", key, int(h.cfg.TTL.Hours()/24))
-			h.markChanged(s.class())
-			changed = true
 		}
 	}
 	maxSites := h.cfg.Max

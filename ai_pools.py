@@ -43,13 +43,6 @@ def has_pool(proxies, group):
     return group + '-v2' in proxies or group + '-v3' in proxies
 
 
-def read_target(path):
-    try:
-        return origin(json.loads(path.read_text(encoding='utf-8'))['target'])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return ''
-
-
 _NODE_FIELDS = {'name', 'provider', 'type'}
 
 
@@ -57,7 +50,7 @@ def _reject_constant(value):
     raise ValueError('Non-JSON number: ' + value)
 
 
-def _pool_fields(pairs, names):
+def _pool_fields(pairs, names, *, exact=False):
     # Go matches struct fields case-insensitively, but ignores unknown fields and their contents.
     if not isinstance(pairs, tuple):
         raise ValueError('Expected pool object')
@@ -65,16 +58,42 @@ def _pool_fields(pairs, names):
     for key, value in pairs:
         name = key.casefold()
         if name in names:
-            if name in fields:
+            if name in fields or (exact and key != name):
                 raise ValueError('Ambiguous pool fields')
             fields[name] = value
     return fields
 
 
-def _read_approvals(path):
+def _read_pairs(path):
     # Preserve duplicate keys until we know the object's role. JSON arrays remain lists.
-    pairs = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=tuple,
-                       parse_constant=_reject_constant)
+    return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=tuple,
+                      parse_constant=_reject_constant)
+
+
+def read_target(path):
+    try:
+        return origin(_pool_fields(_read_pairs(path), {'target'}, exact=True)['target'])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return ''
+
+
+def _v3_exclusions(pairs):
+    items = _pool_fields(pairs, {'excluded'}, exact=True).get('excluded', [])
+    if not isinstance(items, list):
+        raise ValueError('Expected exclusion list')
+    excluded = []
+    for item in items:
+        # Compare the same three identity fields as the helper, not unrelated metadata.
+        node = _pool_fields(item, _NODE_FIELDS, exact=True)
+        if (node.keys() != _NODE_FIELDS or not node['name'] or not node['type']
+                or any(not isinstance(v, str) or re.search(r'[\ud800-\udfff]', v) for v in node.values())):
+            raise ValueError('Invalid excluded node')
+        excluded.append(node)
+    return excluded
+
+
+def _read_approvals(path):
+    pairs = _read_pairs(path)
     fields = _pool_fields(pairs, {'target', 'nodes', 'excluded'})
     # Require the original spelling of v2 fields, not just a case-insensitive match.
     old = dict(pairs)
@@ -173,18 +192,20 @@ def attach(proxies, group, inventory, directory):
     node = proxies.get(group + AUTO, {}).get('now')
     outer['_probe'], outer['_healthy'] = '', None
     config_mtime = 0
+    v3 = group + '-v3' in proxies
     try:
-        cfg = json.loads(path.read_text(encoding='utf-8'), parse_constant=_reject_constant)
-        config_mtime = path.stat().st_mtime_ns
+        if v3:
+            pairs = _read_pairs(path)
+            # The editor needs the full list, even while repairing an invalid target.
+            outer['_excluded'] = _v3_exclusions(pairs)
+            cfg = _pool_fields(pairs, {'target'}, exact=True)
+        else:
+            cfg = json.loads(path.read_text(encoding='utf-8'), parse_constant=_reject_constant)
         if origin(cfg['target']) != cfg['target']:
             raise ValueError
-        if group + '-v3' in proxies:
-            excluded = cfg.get('excluded', [])
-            if not isinstance(excluded, list) or any(not isinstance(n, dict) or
-                    not all(isinstance(n.get(k), str) for k in ('name', 'provider', 'type')) for n in excluded):
-                raise ValueError
-            outer['_excluded'] = excluded
-            outer['_pool'] = {name for name, item in available.items() if item not in excluded}
+        config_mtime = path.stat().st_mtime_ns
+        if v3:
+            outer['_pool'] = {name for name, item in available.items() if item not in outer['_excluded']}
         elif group + '-v2' in proxies:
             nodes = cfg.get('nodes', [])
             if not isinstance(nodes, list) or len(nodes) > 12:
@@ -194,7 +215,7 @@ def attach(proxies, group, inventory, directory):
         if group + '-v2' in proxies:
             outer['_pool'] = set()
             return
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         outer['_pool'] = None
         return
     outer['_probe'], outer['_healthy'] = _probe_state(report, node, config_mtime)

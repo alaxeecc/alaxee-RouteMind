@@ -216,9 +216,14 @@ func runBackground(cfg Config, once bool) {
 }
 
 // Different builds of the same version may not support the same panel features.
-// Never skip the explicit rollback path, even when both files are identical.
 func installedBuildMatches(cfg Config, self string) bool {
-	if strings.HasSuffix(self, ".previous") || installedVersion(cfg) != Version {
+	return installedVersion(cfg) == Version && sameHelperBuild(self, filepath.Join(cfg.DataDir, exeName))
+}
+
+// The version marker may be stale even after a successful start. Compare the
+// actual files, but never skip an explicit rollback.
+func sameHelperBuild(self, dst string) bool {
+	if strings.HasSuffix(self, ".previous") {
 		return false
 	}
 	digest := func(path string) []byte {
@@ -234,7 +239,7 @@ func installedBuildMatches(cfg Config, self string) bool {
 		return h.Sum(nil)
 	}
 	src := digest(self)
-	return src != nil && bytes.Equal(src, digest(filepath.Join(cfg.DataDir, exeName)))
+	return src != nil && bytes.Equal(src, digest(dst))
 }
 
 func interactive(cfg Config, self string) {

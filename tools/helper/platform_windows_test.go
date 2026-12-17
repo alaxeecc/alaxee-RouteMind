@@ -46,6 +46,57 @@ func TestInstalledBuildMatches(t *testing.T) {
 	}
 }
 
+func TestRepeatedInstallPreservesRunningBuildAndRollback(t *testing.T) {
+	for _, marker := range []string{Version, "stale"} {
+		t.Run(marker, func(t *testing.T) { checkRepeatedInstall(t, marker) })
+	}
+}
+
+func checkRepeatedInstall(t *testing.T, marker string) {
+	t.Helper()
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "bundled.exe"), filepath.Join(dir, exeName)
+	version := filepath.Join(dir, "version.txt")
+	for path, data := range map[string]string{
+		src: "new", dst: "old", dst + ".previous": "older", version: marker,
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if marker != Version {
+		lockForReading(t, version) // Startup could not update the version marker.
+	}
+	starts, registrations := 0, 0
+	start := func(string) error { starts++; return nil }
+	register := func(string) error { registrations++; return nil }
+	stop := func() { t.Fatal("unexpected interruption of the running helper") }
+	// Two panels saw the old build. By the time the second gets the setup
+	// mutex, the first has already installed and started the new build.
+	for _, live := range []bool{false, true, false} {
+		if err := replaceHelper(src, dst, live, start, register, stop); err != nil {
+			t.Fatal(err)
+		}
+		if data, err := os.ReadFile(dst + ".previous"); err != nil || string(data) != "old" {
+			t.Fatalf("lost rollback target: %q, %v", data, err)
+		}
+		if live && starts != 1 {
+			t.Fatalf("restarted a matching live build: %d starts", starts)
+		}
+	}
+	if starts != 2 || registrations != 1 {
+		t.Fatalf("expected one install and one plain restart; starts=%d registrations=%d", starts, registrations)
+	}
+	if err := replaceHelper(dst+".previous", dst, false, start, register, stop); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{dst: "old", dst + ".previous": "new"} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != want {
+			t.Fatalf("after rollback %s: got %q, %v; want %q", filepath.Base(path), data, err, want)
+		}
+	}
+}
+
 func lockForReading(t *testing.T, path string) {
 	t.Helper()
 	// Allow a backup read but deny replacement even if os.Open changes its share mode.
@@ -58,6 +109,45 @@ func lockForReading(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { syscall.CloseHandle(h) })
+}
+
+func TestLiveUpgradeChecksRollbackBeforeStop(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "bundled.exe"), filepath.Join(dir, exeName)
+	previous := dst + ".previous"
+	if err := checkRollbackTarget(previous); err != nil {
+		t.Fatalf("first upgrade blocked: %v", err)
+	}
+	files := map[string]string{src: "new", dst: "old", previous: "older", filepath.Join(dir, "version.txt"): Version}
+	for path, data := range files {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := checkRollbackTarget(previous); err != nil {
+		t.Fatalf("available rollback target blocked: %v", err)
+	}
+	lockForReading(t, previous)
+	unexpected := func(string) error {
+		t.Fatal("must not start or register a candidate")
+		return nil
+	}
+	for _, candidate := range []string{src, previous} {
+		err := replaceHelper(candidate, dst, true, unexpected, unexpected, func() {
+			t.Fatal("stopped the running helper despite a locked rollback target")
+		})
+		if !errors.Is(err, syscall.Errno(32)) { // ERROR_SHARING_VIOLATION
+			t.Fatalf("expected a sharing violation, got %v", err)
+		}
+	}
+	for path, want := range files {
+		if data, err := os.ReadFile(path); err != nil || string(data) != want {
+			t.Errorf("%s: got %q, %v; want %q", filepath.Base(path), data, err, want)
+		}
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != len(files) {
+		t.Fatalf("unexpected installation leftovers: %v, %v", entries, err)
+	}
 }
 
 func TestFailedReinstallPreservesRollback(t *testing.T) {

@@ -19,8 +19,11 @@ type aiLearning struct {
 	services  map[string]aiLearned
 	active    map[aiPath]time.Time
 	pending   map[aiPath]aiClue
+	deferred  map[string]aiDeferred // one suppressed vote result per service, including ties
 	last      time.Time
 }
+
+const aiClueTTL = 2 * time.Minute
 
 type aiMember struct{ service, name string }
 type aiPath struct {
@@ -36,6 +39,11 @@ type aiTraffic struct {
 	start               time.Time
 	down                int64
 	counted             bool
+}
+
+type aiDeferred struct {
+	target aiLearned
+	voters map[aiCandidate]bool // all winning exits, even for a host or exit tie
 }
 
 type aiLearned struct {
@@ -63,8 +71,8 @@ func (l *aiLearning) bind(ctl *Ctl, px map[string]ProxyInfo, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if ctl != l.ctl {
-		l.previous, l.services, l.active, l.pending = nil, nil, nil, nil
-		l.changed = nil
+		l.previous, l.pending, l.deferred = nil, nil, nil
+		l.services, l.active, l.changed = nil, nil, nil
 	}
 	if l.changed == nil {
 		l.changed = make(map[aiMember]time.Time)
@@ -81,6 +89,10 @@ func (l *aiLearning) bind(ctl *Ctl, px map[string]ProxyInfo, now time.Time) {
 		l.changed[key] = now
 		if l.services[key.service].exit == old {
 			delete(l.services, key.service)
+		}
+		// An exit tie depends on all its voters, not unrelated inventory.
+		if l.deferred[key.service].voters[old] {
+			delete(l.deferred, key.service)
 		}
 	}
 	for id, row := range l.previous {
@@ -155,11 +167,12 @@ func (l *aiLearning) observe(now time.Time, conns []ConnInfo) {
 		l.active = make(map[aiPath]time.Time)
 	}
 	if !now.After(l.last) || now.Sub(l.last) > 10*time.Second {
-		l.previous, l.pending = nil, nil
+		l.previous, l.pending, l.deferred = nil, nil, nil
 		clear(l.active)
 	}
 	if l.pending == nil {
 		l.pending = make(map[aiPath]aiClue)
+		l.deferred = make(map[string]aiDeferred)
 	}
 	l.last = now
 	for path, at := range l.active {
@@ -168,7 +181,7 @@ func (l *aiLearning) observe(now time.Time, conns []ConnInfo) {
 		}
 	}
 	for path, clue := range l.pending {
-		if now.Sub(clue.at) > 2*time.Minute {
+		if now.Sub(clue.at) > aiClueTTL {
 			delete(l.pending, path)
 		}
 	}
@@ -187,7 +200,7 @@ func (l *aiLearning) observe(now time.Time, conns []ConnInfo) {
 		}
 		if len(next) >= 512 {
 			// An incomplete snapshot cannot disambiguate competing hosts.
-			l.previous, l.pending = nil, nil
+			l.previous, l.pending, l.deferred = nil, nil, nil
 			for _, svc := range []string{"RM-Magpie-Claude", "RM-Magpie-OpenAI"} {
 				l.services[svc] = aiLearned{seen: now, ambiguous: true}
 			}
@@ -253,21 +266,45 @@ func (l *aiLearning) observe(now time.Time, conns []ConnInfo) {
 				}
 			}
 		}
-		// A just-confirmed but idle connection cannot replace a still flowing host.
-		if best > 0 && best < 3 {
-			prior := l.services[svc]
+		// A new result supersedes any older one. Retry only when no fresh
+		// votes arrived, without re-counting idle rows or advancing seen.
+		if best == 0 {
+			held, ok := l.deferred[svc]
+			if !ok {
+				continue
+			}
+			if now.Sub(held.target.seen) > aiClueTTL {
+				delete(l.deferred, svc)
+				continue
+			}
+			target = held.target
+		} else if target.ambiguous {
+			target = aiLearned{seen: now, ambiguous: true}
+		}
+		// Keep the whole result through the prior host's transfer window,
+		// even if the requests close before the next snapshot.
+		protected := false
+		if prior := l.services[svc]; best < 3 && prior.confirmed {
 			for path := range l.active {
-				if path.service == svc && path.host == prior.origin && prior.confirmed {
-					best = 0
-					target = aiLearned{}
+				if path.service == svc && path.host == prior.origin {
+					protected = true
 					break
 				}
 			}
 		}
-		if target.ambiguous {
-			l.services[svc] = aiLearned{seen: now, ambiguous: true}
-		} else if best > 0 {
+		if !protected {
 			l.services[svc] = target
+			delete(l.deferred, svc)
+		} else if best != 0 {
+			// Only weights below 3 can be deferred. Keep the original
+			// voters until promotion, even after their connections close.
+			voters := make(map[aiCandidate]bool)
+			for path, weight := range votes {
+				if path.service == svc && weight == best {
+					voters[path.exit] = true
+				}
+			}
+			l.deferred[svc] = aiDeferred{target: target, voters: voters}
 		}
 	}
 }

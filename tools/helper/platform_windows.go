@@ -257,9 +257,6 @@ func install(self string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	if !instanceRunning() && installedBuildMatches(Config{DataDir: filepath.Dir(dst)}, self) {
-		return startHelper(dst)
-	}
 	return replaceHelper(self, dst, instanceRunning(), startHelper, registerHelper, stopRunning)
 }
 
@@ -321,6 +318,34 @@ func uninstall(self string) error {
 	return err
 }
 
+// Opening for read alone cannot detect a handle that denies replacement.
+// Check without moving .previous: it must survive a failed stop or startup.
+func checkRollbackTarget(path string) error {
+	name, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	const deleteAccess = 0x00010000 // DELETE, required for replacement on Windows
+	h, err := syscall.CreateFile(name, syscall.GENERIC_READ|deleteAccess,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	if errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) {
+		return nil // First upgrade: there is no previous rollback target.
+	}
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(h)
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(h, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&syscall.FILE_ATTRIBUTE_READONLY != 0 {
+		return syscall.ERROR_ACCESS_DENIED
+	}
+	return nil
+}
+
 // Publish the rollback target before touching login settings. Save the previous
 // target separately so a failed registration can undo the rotation too.
 func rotateHelperBackup(candidate, previous string) (string, error) {
@@ -339,6 +364,14 @@ func rotateHelperBackup(candidate, previous string) (string, error) {
 
 func replaceHelper(src, dst string, live bool, start, register func(string) error, stop func()) error {
 	dir := filepath.Dir(dst)
+	// Recheck under the setup mutex. Another panel may have already installed
+	// this build; replacing it again would rotate away the real rollback target.
+	if sameHelperBuild(src, dst) {
+		if live {
+			return nil
+		}
+		return start(dst)
+	}
 	staged, err := stageHelper(src, dir)
 	if err != nil {
 		return fmt.Errorf("准备新版本失败：%w", err)
@@ -359,6 +392,11 @@ func replaceHelper(src, dst string, live bool, start, register func(string) erro
 		}
 	}()
 	if live {
+		if backup != "" {
+			if err := checkRollbackTarget(dst + ".previous"); err != nil {
+				return fmt.Errorf("无法替换回退备份：%w", err)
+			}
+		}
 		stop()
 		if instanceRunning() {
 			return errors.New("旧助手仍在运行，请退出后重试")

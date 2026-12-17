@@ -131,6 +131,7 @@ func (h *Heavy) observationGap() bool {
 	}
 	h.shadow.prev = nil
 	h.shadow.at = time.Time{}
+	h.expireSitesLocked(h.now())
 	return h.pending[RuleSetHeavy]
 }
 

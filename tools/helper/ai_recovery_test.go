@@ -66,6 +66,78 @@ func TestFailedRequestsGiveTargetNotSuccess(t *testing.T) {
 	}
 }
 
+func TestAITargetAfterTransferProtection(t *testing.T) {
+	const svc = "RM-Magpie-OpenAI"
+	for _, tc := range []struct {
+		name   string
+		down   int64
+		short  bool
+		source string
+		prefer string
+	}{
+		{"stalled", 0, false, "learning", ""},
+		{"two short requests", 512, true, "learning", ""},
+		{"idle response", 2048, false, "learned", "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Unix(1700000000, 0)
+			now := start
+			e := testEngine(t, now)
+			e.now = func() time.Time { return now }
+			px := testTargetInventory()
+			_, b := activeRelay(&e.learning, now, px)
+			b.Download = tc.down
+			observe := func(sec int, rows ...ConnInfo) aiPoolRoute {
+				now = start.Add(time.Duration(sec) * time.Second)
+				e.learning.observe(now, rows)
+				r, ok := e.effectivePool(px, svc)
+				if !ok {
+					t.Fatal("missing automatic route")
+				}
+				return r
+			}
+			observe(2, b)
+			if tc.short {
+				observe(3)
+				b.ID = "second"
+			}
+			protected := observe(4, b)
+			verified := now
+			rows := []ConnInfo{b}
+			if tc.short {
+				rows = nil
+			}
+			before := observe(14, rows...)
+			if protected.target != "https://relay.example.com/" || !protected.equal(before) || !e.recentAITransfer(svc, before) {
+				t.Fatal("new clue displaced the protected relay early")
+			}
+			r := observe(15, rows...)
+			if r.target != "https://new.example.com/" || r.source != tc.source || r.prefer != tc.prefer || e.recentAITransfer(svc, r) {
+				t.Fatalf("wrong target or transfer evidence after protection: %+v", r)
+			}
+			r.current = "other"
+			if e.recentAITransfer(svc, r) || e.observedExit(svc, r, "other") != (tc.prefer != "") || e.observedExit(svc, protected, "leaf") {
+				t.Fatal("wrong exit evidence after promotion")
+			}
+			observe(20, rows...)
+			if x := e.learning.get(svc, now); !x.seen.Equal(verified) {
+				t.Fatal("promotion or idle rows renewed evidence")
+			}
+			slot := px[svc+aiAuto]
+			slot.Now = "REJECT"
+			px[svc+aiAuto] = slot
+			closed, _ := e.effectivePool(px, svc)
+			if closed.bootstrap != (tc.prefer == "") || closed.prefer != tc.prefer {
+				t.Fatal("wrong trust level on a closed route")
+			}
+			now = verified.Add(5 * time.Minute)
+			if stale, _ := e.effectivePool(px, svc); !stale.bootstrap || e.observedExit(svc, r, "other") {
+				t.Fatal("promotion extended the five-minute exit exemption")
+			}
+		})
+	}
+}
+
 func TestIndependentTransferEvidence(t *testing.T) {
 	const svc = "RM-Magpie-OpenAI"
 	for _, reverse := range []bool{true, false} {
