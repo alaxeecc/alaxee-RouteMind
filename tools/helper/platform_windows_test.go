@@ -73,8 +73,17 @@ func checkRepeatedInstall(t *testing.T, marker string) {
 	stop := func() { t.Fatal("unexpected interruption of the running helper") }
 	// Two panels saw the old build. By the time the second gets the setup
 	// mutex, the first has already installed and started the new build.
-	for _, live := range []bool{false, true, false} {
-		if err := replaceHelper(src, dst, live, start, register, stop); err != nil {
+	for i, live := range []bool{false, true, false} {
+		err := replaceHelper(src, dst, live, start, register, stop)
+		if i > 0 && marker != Version {
+			// The identical build is already installed, but its marker is still locked.
+			if err == nil {
+				t.Fatal("reported a successful repair of a locked stale marker")
+			}
+			if data, readErr := os.ReadFile(version); readErr != nil || string(data) != marker {
+				t.Fatalf("damaged locked marker: %q, %v", data, readErr)
+			}
+		} else if err != nil {
 			t.Fatal(err)
 		}
 		if data, err := os.ReadFile(dst + ".previous"); err != nil || string(data) != "old" {
@@ -87,13 +96,87 @@ func checkRepeatedInstall(t *testing.T, marker string) {
 	if starts != 2 || registrations != 1 {
 		t.Fatalf("expected one install and one plain restart; starts=%d registrations=%d", starts, registrations)
 	}
-	if err := replaceHelper(dst+".previous", dst, false, start, register, stop); err != nil {
+	startOld := func(string) error {
+		if marker != Version {
+			return nil // Still locked; the old helper cannot write either.
+		}
+		return os.WriteFile(version, []byte("old"), 0o600)
+	}
+	if err := replaceHelper(dst+".previous", dst, false, startOld, register, stop); err != nil {
 		t.Fatal(err)
 	}
-	for path, want := range map[string]string{dst: "old", dst + ".previous": "new"} {
+	if marker == Version {
+		marker = "old"
+	}
+	for path, want := range map[string]string{dst: "old", dst + ".previous": "new", version: marker} {
 		if data, err := os.ReadFile(path); err != nil || string(data) != want {
 			t.Fatalf("after rollback %s: got %q, %v; want %q", filepath.Base(path), data, err, want)
 		}
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 4 {
+		t.Fatalf("unexpected installation leftovers: %v, %v", entries, err)
+	}
+}
+
+func TestMatchingHelperRepairsVersionMarker(t *testing.T) {
+	startFailure := errors.New("start failed")
+	for _, tc := range []struct {
+		name, marker      string
+		readOnly, stopped bool
+		startErr, wantErr error
+		repaired          bool
+	}{
+		{name: "missing", repaired: true},
+		{name: "stale", marker: "old", repaired: true},
+		{name: "read-only-stale", marker: "old", readOnly: true, wantErr: syscall.ERROR_ACCESS_DENIED},
+		{name: "read-only-current", marker: Version + "\r\n", readOnly: true},
+		{name: "restart", marker: "old", stopped: true, repaired: true},
+		{name: "failed-start", marker: "old", stopped: true, startErr: startFailure, wantErr: startFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src, dst := filepath.Join(dir, "bundled.exe"), filepath.Join(dir, exeName)
+			version := filepath.Join(dir, "version.txt")
+			files := map[string]string{src: "new", dst: "new", dst + ".previous": "old"}
+			if tc.marker != "" {
+				files[version] = tc.marker
+			}
+			for path, data := range files {
+				if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.readOnly {
+				if err := os.Chmod(version, 0o400); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(version, 0o600) })
+			}
+			starts := 0
+			start := func(string) error { starts++; return tc.startErr }
+			register := func(string) error {
+				t.Fatal("matching build must not register")
+				return nil
+			}
+			err := replaceHelper(src, dst, !tc.stopped, start, register, func() { t.Fatal("unexpected stop") })
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("repair error = %v, want %v", err, tc.wantErr)
+			}
+			if starts != 1 && tc.stopped || starts != 0 && !tc.stopped {
+				t.Fatalf("unexpected starts: %d", starts)
+			}
+			if tc.repaired {
+				files[version] = Version
+			}
+			for path, want := range files {
+				if data, err := os.ReadFile(path); err != nil || string(data) != want {
+					t.Errorf("%s: got %q, %v; want %q", filepath.Base(path), data, err, want)
+				}
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != len(files) {
+				t.Fatalf("unexpected installation leftovers: %v, %v", entries, err)
+			}
+		})
 	}
 }
 

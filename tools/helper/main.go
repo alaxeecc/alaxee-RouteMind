@@ -134,7 +134,9 @@ func runBackground(cfg Config, once bool) {
 	logger := newLogger(cfg, once)
 	logger.Printf("==== 测速助手第 %s 版启动（数据目录 %s）====", Version, cfg.DataDir)
 	if !once {
-		_ = os.WriteFile(filepath.Join(cfg.DataDir, "version.txt"), []byte(Version), 0o644)
+		if err := ensureVersionMarker(cfg.DataDir); err != nil {
+			logger.Print("更新助手版本标记失败，请检查 version.txt 后重试安装")
+		}
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -274,6 +276,41 @@ func doUninstall(cfg Config, self string) {
 		e.Reset()
 	}
 	messageBox(title, "已执行卸载，并尝试恢复助手调整过的分组；无法确认每个分组是否恢复成功。\n\n若网络出现异常，可在 Clash Party 的覆写页关闭 RouteMind 覆写。", false)
+}
+
+// Startup and a repeated install can overlap. Never truncate the old marker
+// in place or require write access when it already reports the right version.
+func ensureVersionMarker(dir string) error {
+	path := filepath.Join(dir, "version.txt")
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if strings.TrimSpace(string(data)) == Version {
+			return nil
+		}
+		tmp, err := os.CreateTemp(dir, ".version-*.tmp")
+		if err != nil {
+			return err
+		}
+		_, err = tmp.WriteString(Version)
+		if err = errors.Join(err, tmp.Close()); err == nil {
+			err = os.Rename(tmp.Name(), path)
+		}
+		if err == nil {
+			return nil
+		}
+		// A racing startup may have repaired the marker meanwhile, and a reader
+		// of the old file briefly blocks the rename on Windows. Recheck first.
+		_ = os.Remove(tmp.Name())
+		lastErr = err
+	}
+	return lastErr
 }
 
 func installedVersion(cfg Config) string {

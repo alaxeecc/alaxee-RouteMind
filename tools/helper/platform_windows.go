@@ -367,10 +367,17 @@ func replaceHelper(src, dst string, live bool, start, register func(string) erro
 	// Recheck under the setup mutex. Another panel may have already installed
 	// this build; replacing it again would rotate away the real rollback target.
 	if sameHelperBuild(src, dst) {
-		if live {
-			return nil
+		if !live {
+			if err := start(dst); err != nil {
+				return err
+			}
 		}
-		return start(dst)
+		// The matching executable, not the instance mutex, identifies the
+		// installed version. Explicit rollbacks must report their own version.
+		if err := ensureVersionMarker(dir); err != nil {
+			return fmt.Errorf("修复助手版本标记失败：%w", err)
+		}
+		return nil
 	}
 	staged, err := stageHelper(src, dir)
 	if err != nil {
