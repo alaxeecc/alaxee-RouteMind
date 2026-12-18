@@ -546,7 +546,7 @@ class OverridePanelTests(unittest.TestCase):
         self.live = self.enterContext(patch.object(desktop, 'running', return_value=True))
         self.busy = self.enterContext(patch.object(desktop, '_session_busy', return_value=False))
         self.ready = self.enterContext(patch.object(desktop, 'override_ready', return_value=False))
-        self.panel = Mock(ai_window=None, manager=None, busy=False, proxies={}, marker=0)
+        self.panel = Mock(ai_window=None, manager=None, busy=False, proxies={}, marker='')
         self.panel.group.get.return_value = 'Smart'
         self.widgets = []
 
@@ -642,6 +642,61 @@ class OverridePanelTests(unittest.TestCase):
             self.win.clipboard_clear.assert_not_called()
             self.win.clipboard_append.assert_not_called()
             self.assertEqual(self.matching('覆写服务未就绪，未复制')[0]['fg'], '#884420')
+
+    def test_override_revision_requires_a_single_exact_marker(self):
+        name = 'RM-覆写版本-24'
+        current = dict(type='Selector', hidden=True, all=['DIRECT', 'REJECT'])
+        for proxies, expected in [
+            ({}, ''), ({'RM-覆写版本-0': {}, 'RM-覆写版本-024': {}}, ''),
+            ({name: current, 'RM-覆写版本-custom': {}, 'RM-覆写版本-+24': {}}, 'v24.2'),
+            ({name: dict(current, all=['DIRECT'])}, 'v24'),
+            ({name: dict(current, all=['REJECT', 'DIRECT'])}, 'v24'),
+            ({name: dict(current, all=['DIRECT', 'REJECT', 'other'])}, 'v24'),
+            ({name: dict(current, hidden=False)}, 'v24'),
+            ({name: dict(current, type='Fallback')}, 'v24'), ({name: {}}, 'v24'), ({name: None}, 'v24'),
+            ({name: current, 'RM-覆写版本-23': {}}, 'v23'),
+            ({name: current, 'RM-覆写版本-25': {}}, 'v24'), ({'RM-覆写版本-25': {}}, 'v25'),
+        ]:
+            with self.subTest(proxies=proxies):
+                self.assertEqual(desktop.override_version(proxies), expected)
+
+    def test_management_guides_override_upgrade(self):
+        for marker, probe, message in [
+            ('', False, '先启动助手'), ('v24', True, '关闭旧卡片并从原始配置重载'),
+            ('v24.2', True, '已检测到 v24.2 覆写'), ('v24.2', False, '未检测到测速分组'),
+            ('v25', True, '请先更新面板和助手'),
+        ]:
+            with self.subTest(marker=marker, probe=probe):
+                self.widgets.clear()
+                self.panel.manager = None
+                self.panel.marker = marker
+                self.panel.proxies = {'RM-测速': {}} if probe else {}
+                desktop.Panel.manage(self.panel)
+                header, = self.matching('运行中')
+                self.assertEqual(header['text'].split('·')[-1].strip(), '覆写 ' + (marker or '未检测到'))
+                self.assertTrue(self.matching(message))
+                self.assertEqual(bool(self.matching(desktop.OVERRIDE_REFRESH)), marker == 'v24')
+
+    def test_diagnosis_requires_current_override_and_race_entry(self):
+        self.panel.snapshot = ('dns', {}, 0, 'rule')
+        self.panel.groups = {'Smart': []}
+        self.panel.hide_names.get.return_value = False
+        self.panel.updated = '12:00'
+        diag = Mock(panel=self.panel, testing=False)
+        for marker, entry, message, ready in [
+            ('v24.2', True, '卡顿时运行', True), ('v24', True, desktop.OVERRIDE_REFRESH, False),
+            ('', True, '网页竞速未启用', False), ('v24.2', False, '网页竞速未启用', False),
+            ('v25', True, '请先更新面板和助手', False),
+        ]:
+            with self.subTest(marker=marker, entry=entry):
+                self.panel.marker = marker
+                self.panel.proxies = {'网页竞速': {'now': 'RM-竞速入口'}}
+                if entry:
+                    self.panel.proxies['RM-竞速入口'] = {}
+                desktop.Diagnostic.render(diag)
+                self.assertIn(message, diag.guide.config.call_args.kwargs['text'])
+                self.assertIs(diag.ready, ready)
+                diag.start.config.assert_called_with(state='normal' if ready else 'disabled')
 
     def test_management_rechecks_both_addresses_at_click_and_refresh(self):
         desktop.Panel.manage(self.panel)

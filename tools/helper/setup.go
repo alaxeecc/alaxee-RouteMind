@@ -8,6 +8,7 @@ package main
 import (
 	_ "embed"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,9 +64,14 @@ func providerConflictNames(px map[string]ProxyInfo) []string {
 	return names
 }
 
-// overrideVersionIn：只识别规范十进制隐藏标记；多标记时返回最低版本以避免旧覆写被掩盖。
+// Provider 冲突检查只依赖主版本，v24.1 和 v24.2 都支持。
 func overrideVersionIn(px map[string]ProxyInfo) int {
-	version, found := 0, false
+	version, _ := overrideMarkersIn(px)
+	return version
+}
+
+// 只识别规范十进制标记；保留最低版本，避免新标记掩盖旧覆写。
+func overrideMarkersIn(px map[string]ProxyInfo) (version, count int) {
 	const prefix = "RM-覆写版本-"
 	for name := range px {
 		if !strings.HasPrefix(name, prefix) {
@@ -76,14 +82,22 @@ func overrideVersionIn(px map[string]ProxyInfo) int {
 		if err != nil || n < 0 || strconv.Itoa(n) != raw {
 			continue
 		}
-		// Multiple distinct version markers indicate stacked/stale overrides.
-		// Use the oldest recognized version so a newer marker cannot mask an
-		// older active override that lacks the provider-conflict safeguards.
-		if !found || n < version {
-			version, found = n, true
+		if count == 0 || n < version {
+			version = n
 		}
+		count++
 	}
-	return version
+	return version, count
+}
+
+// 当前 v24.2 修订：唯一 v24 标记，且形状为新版（DIRECT+REJECT 备选，隐藏 Selector）。
+func overrideRevisionCurrent(px map[string]ProxyInfo) bool {
+	version, count := overrideMarkersIn(px)
+	if version != OverrideVersion || count != 1 {
+		return false
+	}
+	info, ok := px[fmt.Sprintf("RM-覆写版本-%d", OverrideVersion)]
+	return ok && info.Type == "Selector" && info.Hidden && slices.Equal(info.All, []string{"DIRECT", "REJECT"})
 }
 
 // Advice：status.txt 最上面「需要你做的事」。
@@ -99,6 +113,11 @@ func Advice(px map[string]ProxyInfo, pxErr error) string {
 				"     点「导入」，在新出现的 RouteMind.js 卡片上打开「全局启用」，再把原来那个覆写的「全局启用」关掉。")
 		case v < OverrideVersion:
 			todo = append(todo, fmt.Sprintf("覆写需要更新（现在是 v%d，最新 v%d）：Clash Party「覆写」页，在 RouteMind.js 卡片右上角点一下刷新按钮（圆形箭头）。", v, OverrideVersion))
+		case v > OverrideVersion:
+			todo = append(todo, fmt.Sprintf("覆写 v%d 比当前助手支持的版本新，请先更新面板和助手。", v))
+		case !overrideRevisionCurrent(px):
+			todo = append(todo, "未确认 v24.2 覆写：请在 Clash Party「覆写」页刷新 RouteMind.js 卡片（右上角圆形箭头）。"+
+				"旧修订可能让宽泛的网页竞速规则覆盖自定义直连规则。如有重复的 RouteMind.js 卡片，请关闭旧卡片并从原始配置重载。")
 		}
 	}
 	if providerContainerInvalidIn(px) {

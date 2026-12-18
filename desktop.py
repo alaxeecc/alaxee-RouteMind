@@ -78,13 +78,38 @@ def helper_status():
     return f'助手报告 {stamp}    ·    暂无网页握手对比'
 
 
+OVERRIDE_MAJOR = 24
+OVERRIDE_REVISION = f'v{OVERRIDE_MAJOR}.2'
+OVERRIDE_REFRESH = '覆写需要更新：请在 Clash Party「覆写」页刷新 RouteMind.js 卡片（右上角圆形箭头）。'
+
+
+def override_version(proxies):
+    versions = [int(key.split('-')[-1]) for key in proxies if re.fullmatch('RM-覆写版本-[1-9][0-9]*', key)]
+    # v24.1 only exposed DIRECT. Multiple versions cannot confirm a clean upgrade.
+    group = proxies.get(f'RM-覆写版本-{OVERRIDE_MAJOR}')
+    if (versions == [OVERRIDE_MAJOR] and isinstance(group, dict) and group.get('type') == 'Selector'
+            and group.get('hidden') is True and group.get('all') == ['DIRECT', 'REJECT']):
+        return OVERRIDE_REVISION
+    return f'v{min(versions)}' if versions else ''
+
+
+def override_warning(marker, *, management=False):
+    if not marker or marker == OVERRIDE_REVISION:
+        return ''
+    if int(marker[1:]) > OVERRIDE_MAJOR:
+        return f'覆写 {marker} 比当前助手支持的版本新，请先更新面板和助手。'
+    if management:
+        return OVERRIDE_REFRESH + '\n如有重复的 RouteMind.js 卡片，请关闭旧卡片并从原始配置重载。'
+    return OVERRIDE_REFRESH
+
+
 def load(diagnose=False, inspect_ai=False):
     version, proxies, providers = rm.read_core()
     nodes = rm.inventory(proxies, providers)
     groups = {}
     DATA.mkdir(exist_ok=True, parents=True)
     now = time.time_ns() // 1000
-    marker = min((int(key.split('-')[-1]) for key in proxies if re.fullmatch('RM-覆写版本-[1-9][0-9]*', key)), default=0)
+    marker = override_version(proxies)
     download = speeds(DATA / 'state.json', now / 1e6) if marker else {}
     with closing(sqlite3.connect(DATA / 'history.sqlite3')) as db, db:
         salt = rm.initialize(db)
@@ -266,7 +291,7 @@ class Panel(tk.Tk):
         self.option_add('*Font', (FONT, 10))
         self.groups = {}
         self.proxies = {}
-        self.marker = 0
+        self.marker = ''
         self.rows = {}
         self.manager = None
         self.ai_window = None
@@ -429,7 +454,7 @@ class Panel(tk.Tk):
         if isinstance(result, Exception):
             self.groups = {}
             self.proxies = {}
-            self.marker = 0
+            self.marker = ''
             self.connection.config(text='连接中断 · 30 秒后重试')
             self.head.config(text=str(result) if isinstance(result, RuntimeError) else '暂时无法读取本机数据')
             self.detail.config(text='请检查 Clash Party 是否正在运行，并确认仅启动一个核心。')
@@ -714,17 +739,20 @@ class Panel(tk.Tk):
         live = running()
         reinstall = version == VERSION and not helper_build_matches()
         state = helper_state(version, live)
-        marker = f'v{self.marker}' if self.marker else '未检测到'
+        marker = self.marker or '未检测到'
         label(win, f'{state}      ·      覆写 {marker}', 14, TEAL, True).pack(fill='x')
         group = self.proxies.get(self.group.get(), {})
         flags = {True: '开启', False: '关闭'}
         if group:
             label(win, '当前核心    LightGBM ' + flags.get(group.get('useLightGBM'), '未知') +
                   '    数据采集 ' + flags.get(group.get('collectData'), '未知'), fg=MUTED).pack(fill='x', pady=8)
-        if self.marker == 24 and 'RM-测速' in self.proxies:
-            guide = '已检测到兼容的 v24 覆写，升级助手后可以直接使用。'
-        else:
+        if not self.marker:
             guide = '先启动助手，在 Clash Party 的「覆写」页导入下方地址，\n全局启用 RouteMind.js。已有旧版请刷新原卡片。'
+        elif self.marker == OVERRIDE_REVISION:
+            guide = (f'已检测到 {OVERRIDE_REVISION} 覆写和测速分组。' if 'RM-测速' in self.proxies
+                     else '未检测到测速分组，请检查基础配置是否包含 Smart 组并重载。')
+        else:
+            guide = override_warning(self.marker, management=True)
         label(win, guide).pack(fill='x', pady=8)
         label(win, '内核选择 Smart，关闭「使用自动 Smart 规则覆写」，避免重复覆写。\n面板显示核心实际值，可能与设置页的保存值不同。', fg=MUTED).pack(fill='x')
         line = tk.Frame(win, bg=BG)
@@ -881,8 +909,8 @@ class Diagnostic(tk.Toplevel):
         race = panel.proxies.get('网页竞速', {})
         if not running() or installed() != VERSION:
             guide = f'请在助手管理中升级并启动 {VERSION}，以便将对照请求排除在日常统计之外。'
-        elif panel.marker != 24 or 'RM-竞速入口' not in panel.proxies or not race:
-            guide = '网页竞速未启用。请检查 v24 覆写和原兜底组。'
+        elif panel.marker != OVERRIDE_REVISION or 'RM-竞速入口' not in panel.proxies or not race:
+            guide = override_warning(panel.marker) or f'网页竞速未启用。请检查 {OVERRIDE_REVISION} 覆写和原兜底组。'
         elif mode != 'rule' or race.get('now') != 'RM-竞速入口':
             guide = '当前未处于规则模式或网页竞速已回退，无法代表正常竞速路径。'
         else:

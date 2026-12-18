@@ -127,7 +127,7 @@ func TestMagpieCore(t *testing.T) {
 		nodes[name] = n
 		ports[name] = srv.Listener.Addr().(*net.TCPAddr).Port
 	}
-	input, err := json.Marshal(map[string]any{"nodes": ports, "cert": string(cert), "script": magpieJS})
+	input, err := json.Marshal(map[string]any{"nodes": ports, "cert": string(cert), "script": magpieJS, "override": overrideJS})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,6 +166,14 @@ func TestMagpieCore(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	base, err := ctl.BaseProxies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !overrideRevisionCurrent(base) {
+		t.Fatal("Smart did not expose the v24.2 marker to the helper")
+	}
+	t.Log("Smart returned the embedded RouteMind.js v24.2 marker")
 	e := testEngine(t, time.Now())
 	e.logf = t.Logf
 	e.cfg.aiBootstrapURL = origin.URL + "/probe" // isolated bootstrap, never a public endpoint

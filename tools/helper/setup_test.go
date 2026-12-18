@@ -48,10 +48,34 @@ func TestOverrideVersionOnlyAcceptsCanonicalNumericMarkers(t *testing.T) {
 }
 
 func TestAdvice(t *testing.T) {
-	if a := Advice(map[string]ProxyInfo{"RM-覆写版本-24": {}}, nil); !strings.Contains(a, "没有") {
+	current := map[string]ProxyInfo{"RM-覆写版本-24": {Type: "Selector", Hidden: true, All: []string{"DIRECT", "REJECT"}}}
+	if !overrideRevisionCurrent(current) {
+		t.Fatal("v24.2 marker not recognized")
+	}
+	if a := Advice(current, nil); !strings.Contains(a, "没有") {
 		t.Fatal(a)
 	}
-	if a := Advice(map[string]ProxyInfo{"RM-覆写版本-23": {}}, nil); !strings.Contains(a, "刷新") {
+	for _, px := range []map[string]ProxyInfo{
+		{"RM-覆写版本-24": {Type: "Selector", Hidden: true, All: []string{"DIRECT"}}},
+		{"RM-覆写版本-24": {}},
+		{"RM-覆写版本-24": {Type: "Selector", All: []string{"DIRECT", "REJECT"}}},
+		{"RM-覆写版本-24": {Type: "Fallback", Hidden: true, All: []string{"DIRECT", "REJECT"}}},
+		{"RM-覆写版本-24": {Type: "Selector", Hidden: true, All: []string{"REJECT", "DIRECT"}}},
+		{"RM-覆写版本-24": {Type: "Selector", Hidden: true, All: []string{"DIRECT", "REJECT", "other"}}},
+		{"RM-覆写版本-24": current["RM-覆写版本-24"], "RM-覆写版本-25": {}},
+	} {
+		if overrideRevisionCurrent(px) {
+			t.Fatalf("incorrectly accepted v24.2: %v", px)
+		}
+		a := Advice(px, nil)
+		if !strings.Contains(a, "刷新 RouteMind.js") || !strings.Contains(a, "v24.2") || !strings.Contains(a, "从原始配置重载") {
+			t.Fatalf("unconfirmed revision %v: %s", px, a)
+		}
+	}
+	if a := Advice(map[string]ProxyInfo{"RM-覆写版本-23": {}}, nil); !strings.Contains(a, "刷新") || !strings.Contains(a, "现在是 v23") {
+		t.Fatal(a)
+	}
+	if a := Advice(map[string]ProxyInfo{"RM-覆写版本-25": {}}, nil); !strings.Contains(a, "更新面板和助手") || strings.Contains(a, "刷新") {
 		t.Fatal(a)
 	}
 	if a := Advice(map[string]ProxyInfo{}, nil); !strings.Contains(a, OverrideURL) {

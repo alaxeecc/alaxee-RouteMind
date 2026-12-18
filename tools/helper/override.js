@@ -114,11 +114,23 @@ function main(config) {
   const OVERRIDE_VERSION = 24
   const PROVIDER_CONFLICT_PREFIX = 'RM-RouteMind-ProviderConflict-'
   const ROUTEMIND_CONFLICT_MARKERS = ['all', 'rm-heavy', 'rm-medium', 'rm-direct'].map(name => PROVIDER_CONFLICT_PREFIX + name)
+  // v24.1 的标记只有 DIRECT。沿用组名，让旧卡片后执行时也能覆盖新标记。
+  const versionName = 'RM-覆写版本-' + OVERRIDE_VERSION
+  const revision = ['DIRECT', 'REJECT']
+  let legacyMarker = false
   for (let i = groups.length - 1; i >= 0; i--) {
-    const name = groups[i] && groups[i].name
-    if (typeof name === 'string' && (/^RM-覆写版本-\d+$/.test(name) || ROUTEMIND_CONFLICT_MARKERS.includes(name))) groups.splice(i, 1)
+    const g = groups[i]
+    if (!g || typeof g.name !== 'string') continue
+    if (/^RM-覆写版本-\d+$/.test(g.name)) {
+      if (g.name !== versionName || !Array.isArray(g.proxies) || g.proxies.length !== revision.length ||
+          revision.some((name, j) => g.proxies[j] !== name)) legacyMarker = true
+    } else if (!ROUTEMIND_CONFLICT_MARKERS.includes(g.name)) continue
+    groups.splice(i, 1)
   }
-  groups.push({ name: 'RM-覆写版本-' + OVERRIDE_VERSION, type: 'select', proxies: ['DIRECT'], hidden: true })
+  // 已有的竞速规则不会重排；旧卡片先执行时不能把旧规则误报为已升级。
+  const staleRace = legacyMarker && rules.some(r => typeof r === 'string' && /,网页竞速$/.test(r))
+  groups.push({ name: versionName, type: 'select', proxies: staleRace ? ['DIRECT'] : revision, hidden: true })
+  if (staleRace) log('检测到旧覆写生成的竞速规则，请关闭重复的 RouteMind.js 卡片，从原始配置重载')
   const markProviderConflict = (name) => {
     const marker = PROVIDER_CONFLICT_PREFIX + name
     if (!hasGroup(marker)) groups.push({ name: marker, type: 'select', proxies: ['DIRECT'], hidden: true })
