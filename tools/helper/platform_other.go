@@ -32,8 +32,9 @@ func dataDir() string {
 	return filepath.Join(h, ".routemind")
 }
 
-func acquireSingleInstance() (bool, func()) { return true, func() {} }
-func instanceRunning() bool                 { return false }
+func acquireSingleInstance() (bool, func())             { return true, func() {} }
+func installedRunning(string) bool                      { return false }
+func signalInstalledRun(string, string) (func(), error) { return nil, nil }
 func messageBox(title, text string, yesNo bool) bool {
 	fmt.Printf("[%s]\n%s\n", title, text)
 	return false
@@ -47,4 +48,3 @@ func install(self string) error   { return fmt.Errorf("只支持 Windows") }
 func uninstall(self string) error { return fmt.Errorf("只支持 Windows") }
 
 func signalOverrideReady() (func(), error) { return func() {}, nil }
-func stopRunning()                         {}

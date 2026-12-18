@@ -21,6 +21,8 @@ const (
 	createNoWindow        = 0x08000000
 	detachedProcess       = 0x00000008
 	createNewProcessGroup = 0x00000200
+	synchronizeAccess     = 0x00100000 // SYNCHRONIZE
+	waitTimeout           = 0x00000102 // WAIT_TIMEOUT
 	errorPipeBusy         = syscall.Errno(231)
 	errorAlreadyExists    = syscall.Errno(183)
 	mutexName             = `Local\RouteMindHelper`
@@ -177,9 +179,89 @@ func holdReadyMarker(key string) (func(), error) {
 	return func() { syscall.CloseHandle(syscall.Handle(h)) }, nil
 }
 
-func instanceRunning() bool {
-	name, _ := syscall.UTF16PtrFromString(mutexName)
-	h, _, _ := procOpenMutexW.Call(0x00100000, 0, uintptr(unsafe.Pointer(name)))
+// The session lock is shared by --once, standalone copies and older helpers.
+// Bind --run to both file identities; desktop._run_marker uses the same format.
+func helperRunMarker(dst string) (string, error) {
+	identity := func(path string) (string, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		var info syscall.ByHandleFileInformation
+		if err := syscall.GetFileInformationByHandle(syscall.Handle(f.Fd()), &info); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%08x-%08x%08x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), nil
+	}
+	dir, err := identity(filepath.Dir(dst))
+	if err != nil {
+		return "", err
+	}
+	image, err := identity(dst)
+	if err != nil {
+		return "", err
+	}
+	return mutexName + "Run-" + dir + "-" + image, nil
+}
+
+func signalInstalledRun(dir, self string) (func(), error) {
+	if !strings.EqualFold(filepath.Base(self), exeName) {
+		return nil, nil
+	}
+	data, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	parent, err := os.Stat(filepath.Dir(self))
+	if err != nil || !os.SameFile(data, parent) {
+		return nil, err
+	}
+	key, err := helperRunMarker(self)
+	if err != nil {
+		return nil, err
+	}
+	return holdReadyMarker(key)
+}
+
+func installedRunning(dst string) bool {
+	return waitForInstalledRun(dst, mutexName, 0) == nil
+}
+
+var (
+	errHelperConflict     = errors.New("其他助手或单次测速正在占用，请退出后重试")
+	errHelperStartTimeout = errors.New("启动助手超时")
+)
+
+// The session lock precedes the run marker. Give a concurrent startup time to
+// publish it, without waiting for the core or the override listener.
+func waitForInstalledRun(dst, session string, timeout time.Duration) error {
+	key, err := helperRunMarker(dst)
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		live := mutexExists(session)
+		if live && mutexExists(key) {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			if live {
+				return errHelperConflict
+			}
+			return errHelperStartTimeout
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func mutexExists(key string) bool {
+	name, err := syscall.UTF16PtrFromString(key)
+	if err != nil {
+		return false
+	}
+	h, _, _ := procOpenMutexW.Call(synchronizeAccess, 0, uintptr(unsafe.Pointer(name)))
 	if h != 0 {
 		syscall.CloseHandle(syscall.Handle(h))
 		return true
@@ -257,7 +339,7 @@ func install(self string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	return replaceHelper(self, dst, instanceRunning(), startHelper, registerHelper, stopRunning)
+	return replaceHelper(self, dst, mutexName, startHelper, registerHelper, stopRunning)
 }
 
 func registerHelper(dst string) error {
@@ -268,29 +350,98 @@ func registerHelper(dst string) error {
 	return nil
 }
 
-func startHelper(dst string) error {
+// A rollback or failure recovery can start a build predating the run marker.
+// Require the actual child to stay alive across two observations of the lock.
+func waitForPreviousRun(pid int, session string, timeout time.Duration) error {
+	h, err := syscall.OpenProcess(synchronizeAccess, false, uint32(pid))
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(h)
+	deadline := time.Now().Add(timeout)
+	for {
+		live := mutexExists(session)
+		result, err := syscall.WaitForSingleObject(h, 150)
+		if err != nil {
+			return err
+		}
+		if result != waitTimeout {
+			if mutexExists(session) {
+				return errHelperConflict
+			}
+			return errors.New("原助手启动后已退出")
+		}
+		if live && mutexExists(session) {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return errors.New("启动原助手超时")
+		}
+	}
+}
+
+func startHelper(dst string, previous bool) error {
+	if previous && mutexExists(mutexName) {
+		return errHelperConflict
+	}
 	cmd := exec.Command(dst, "--run")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: detachedProcess | createNewProcessGroup}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("启动后台程序失败：%w", err)
 	}
-	defer cmd.Process.Release()
-	for i := 0; i < 50; i++ {
-		time.Sleep(100 * time.Millisecond)
-		if instanceRunning() {
-			return nil
-		}
+	var err error
+	if previous {
+		err = waitForPreviousRun(cmd.Process.Pid, mutexName, 5*time.Second)
+	} else {
+		err = waitForInstalledRun(dst, mutexName, 5*time.Second)
 	}
-	_ = cmd.Process.Kill()
-	return errors.New("启动助手超时")
+	if err != nil && cmd.Process.Kill() == nil {
+		_ = cmd.Wait() // Release the executable before restoring the backup.
+	} else {
+		_ = cmd.Process.Release()
+	}
+	return err
 }
 
-// 仅停止安装目录里的助手，保留用户数据与历史。
-func stopRunning() {
-	cmd := hidden(exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-		`Get-Process -Name routemind-helper -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:RM_INSTALLED -and $_.Id -ne [int]$env:RM_SELF } | Stop-Process -Force`))
+// Older builds have no run marker. Match the installed background process, not
+// an unrelated holder of the session lock, before stopping it for an upgrade.
+func stopRunning() error {
+	cmd := hidden(exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `
+		$ErrorActionPreference = 'Stop'
+		$session = (Get-Process -Id $PID).SessionId
+		foreach ($p in (Get-Process -Name routemind-helper -ErrorAction SilentlyContinue)) {
+			if ($p.Id -eq [int]$env:RM_SELF -or $p.SessionId -ne $session) { continue }
+			try { $path = $p.Path } catch { continue }
+			if ($path -ne $env:RM_INSTALLED) { continue }
+			$info = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)"
+			if ($p.HasExited) { continue }
+			# Only the background invocation used by setup and login is ours to stop.
+			if ($info.CommandLine -notmatch '^\s*(?:"[^"]+"|\S+)\s+--?run\s*$') { exit 1 }
+			try { $p.Kill() } catch { if (-not $p.HasExited) { throw } }
+			if (-not $p.WaitForExit(2000)) { exit 1 }
+		}
+		exit 0`))
 	cmd.Env = append(os.Environ(), "RM_INSTALLED="+installedPath(), fmt.Sprintf("RM_SELF=%d", os.Getpid()))
-	_ = cmd.Run()
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("无法停止安装目录中的后台助手，请退出后重试：%w", err)
+	}
+	return nil
+}
+
+// A successful process lookup does not guarantee the session lock is free.
+// Allow observers to close their handles, but never stop another copy.
+func stopAndWait(session string, stop func() error) error {
+	if err := stop(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for mutexExists(session) {
+		if !time.Now().Before(deadline) {
+			return errHelperConflict
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return nil
 }
 
 func uninstall(self string) error {
@@ -299,9 +450,8 @@ func uninstall(self string) error {
 		return errors.New("另一个安装操作正在进行")
 	}
 	defer release()
-	stopRunning()
-	if instanceRunning() {
-		return errors.New("后台助手仍在运行")
+	if err := stopAndWait(mutexName, stopRunning); err != nil {
+		return err
 	}
 	if err := hidden(exec.Command("reg.exe", "delete", runKey, "/v", runValue, "/f")).Run(); err != nil && hidden(exec.Command("reg.exe", "query", runKey, "/v", runValue)).Run() == nil {
 		return errors.New("移除登录自启失败")
@@ -362,18 +512,26 @@ func rotateHelperBackup(candidate, previous string) (string, error) {
 	return saved, nil
 }
 
-func replaceHelper(src, dst string, live bool, start, register func(string) error, stop func()) error {
+func replaceHelper(src, dst, session string, start func(string, bool) error, register func(string) error, stop func() error) error {
 	dir := filepath.Dir(dst)
 	// Recheck under the setup mutex. Another panel may have already installed
 	// this build; replacing it again would rotate away the real rollback target.
 	if sameHelperBuild(src, dst) {
+		// Matching bytes identify the file, not the holder of the session lock.
+		// Never repair version.txt for a foreign copy or a one-shot probe.
+		live := mutexExists(session)
+		if live {
+			err := waitForInstalledRun(dst, session, 250*time.Millisecond)
+			if err != nil && !errors.Is(err, errHelperStartTimeout) {
+				return err
+			}
+			live = err == nil // The shared lock may have disappeared while waiting.
+		}
 		if !live {
-			if err := start(dst); err != nil {
+			if err := start(dst, false); err != nil {
 				return err
 			}
 		}
-		// The matching executable, not the instance mutex, identifies the
-		// installed version. Explicit rollbacks must report their own version.
 		if err := ensureVersionMarker(dir); err != nil {
 			return fmt.Errorf("修复助手版本标记失败：%w", err)
 		}
@@ -398,20 +556,20 @@ func replaceHelper(src, dst string, live bool, start, register func(string) erro
 			_ = os.Remove(backup)
 		}
 	}()
+	live := mutexExists(session)
 	if live {
 		if backup != "" {
 			if err := checkRollbackTarget(dst + ".previous"); err != nil {
 				return fmt.Errorf("无法替换回退备份：%w", err)
 			}
 		}
-		stop()
-		if instanceRunning() {
-			return errors.New("旧助手仍在运行，请退出后重试")
+		if err := stopAndWait(session, stop); err != nil {
+			return err
 		}
 	}
 	if err = os.Rename(staged, dst); err != nil {
 		if live && backup != "" {
-			err = errors.Join(err, start(dst))
+			err = errors.Join(err, start(dst, true))
 		}
 		return fmt.Errorf("替换程序失败：%w", err)
 	}
@@ -419,7 +577,7 @@ func replaceHelper(src, dst string, live bool, start, register func(string) erro
 	versionPath := filepath.Join(dir, "version.txt")
 	oldVersion, _ := os.ReadFile(versionPath)
 	var saved string
-	if err = start(dst); err == nil {
+	if err = start(dst, src == dst+".previous"); err == nil {
 		if backup != "" {
 			previous := dst + ".previous"
 			if saved, err = rotateHelperBackup(backup, previous); err == nil {
@@ -436,7 +594,17 @@ func replaceHelper(src, dst string, live bool, start, register func(string) erro
 				return nil
 			}
 		}
-		stop()
+		if stopErr := stopAndWait(session, stop); stopErr != nil {
+			// Don't stamp the old version onto a candidate that is still running.
+			err = errors.Join(err, stopErr)
+			if backup != "" {
+				err = fmt.Errorf("%w，备份在 %s", err, backup)
+			}
+			if saved != "" {
+				err = fmt.Errorf("%w，原回退备份在 %s", err, saved)
+			}
+			return err
+		}
 	}
 	if len(oldVersion) > 0 {
 		_ = os.WriteFile(versionPath, oldVersion, 0644)
@@ -459,7 +627,7 @@ func replaceHelper(src, dst string, live bool, start, register func(string) erro
 		}
 	}
 	if live {
-		err = errors.Join(err, start(dst))
+		err = errors.Join(err, start(dst, true))
 	}
 	return fmt.Errorf("安装失败，已恢复原程序：%w", err)
 }

@@ -178,8 +178,38 @@ def _mutex_exists(name):
     return bool(handle)
 
 
+def _run_marker():
+    # Match the Windows volume serial and file index in helperRunMarker.
+    def identity(path):
+        info = path.stat()
+        return f'{info.st_dev & 0xffffffff:08x}-{info.st_ino & 0xffffffffffffffff:016x}'
+
+    return rf'Local\RouteMindHelperRun-{identity(DATA)}-{identity(INSTALLED)}'
+
+
+def _session_busy():
+    # The session lock is shared with other copies, older builds and --once.
+    try:
+        return _mutex_exists(r'Local\RouteMindHelper')
+    except (OSError, AttributeError):
+        return False
+
+
 def running():
-    return _mutex_exists(r'Local\RouteMindHelper')
+    try:
+        return _session_busy() and _mutex_exists(_run_marker())
+    except (OSError, AttributeError):
+        return False
+
+
+def helper_state(version, live):
+    if not version:
+        return '助手未安装'
+    if live:
+        return f'助手 {version} 运行中'
+    if _session_busy():
+        return f'助手 {version} 会话占用，实例未确认'
+    return f'助手 {version} 已停止'
 
 
 def override_ready():
@@ -464,7 +494,7 @@ class Panel(tk.Tk):
         elif mode == 3:
             rows = [n for n in rows if n.status != '达标']
         version = installed()
-        state = f'助手 {version} 运行中' if running() else ('助手已停止' if version else '助手未安装')
+        state = helper_state(version, running())
         if version in PAUSE_VERSIONS and PAUSE.exists():
             state += ' · 测速已暂停'
         if version and version != VERSION:
@@ -683,9 +713,9 @@ class Panel(tk.Tk):
         version = installed()
         live = running()
         reinstall = version == VERSION and not helper_build_matches()
-        state = '运行中' if live else '已停止' if version else '未安装'
+        state = helper_state(version, live)
         marker = f'v{self.marker}' if self.marker else '未检测到'
-        label(win, f'助手 {version}  {state}      ·      覆写 {marker}', 14, TEAL, True).pack(fill='x')
+        label(win, f'{state}      ·      覆写 {marker}', 14, TEAL, True).pack(fill='x')
         group = self.proxies.get(self.group.get(), {})
         flags = {True: '开启', False: '关闭'}
         if group:

@@ -90,7 +90,7 @@ func main() {
 
 	switch {
 	case *run || *once:
-		runBackground(cfg, *once)
+		runBackground(cfg, self, *once)
 	case *doUninst:
 		doUninstall(cfg, self)
 	case *doInstall || *rollback:
@@ -122,7 +122,21 @@ func newLogger(cfg Config, alsoStdout bool) *log.Logger {
 	return log.New(w, "", log.LstdFlags)
 }
 
-func runBackground(cfg Config, once bool) {
+// Called only after taking the session lock. Neither a one-shot probe nor a
+// standalone copy may advertise the installed build or change its version.
+func markBackgroundRun(dir, self string, once bool) (func(), error) {
+	if once {
+		return func() {}, nil
+	}
+	release, err := signalInstalledRun(dir, self)
+	if err != nil || release == nil {
+		return func() {}, err
+	}
+	// Keep the identity visible even if a locked version.txt needs later repair.
+	return release, ensureVersionMarker(dir)
+}
+
+func runBackground(cfg Config, self string, once bool) {
 	ok, release := acquireSingleInstance()
 	if !ok {
 		if once {
@@ -133,10 +147,10 @@ func runBackground(cfg Config, once bool) {
 	defer release()
 	logger := newLogger(cfg, once)
 	logger.Printf("==== 测速助手第 %s 版启动（数据目录 %s）====", Version, cfg.DataDir)
-	if !once {
-		if err := ensureVersionMarker(cfg.DataDir); err != nil {
-			logger.Print("更新助手版本标记失败，请检查 version.txt 后重试安装")
-		}
+	clearRun, err := markBackgroundRun(cfg.DataDir, self, once)
+	defer clearRun()
+	if err != nil {
+		logger.Print("更新助手运行或版本标记失败，请检查安装目录后重试安装")
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -245,7 +259,7 @@ func sameHelperBuild(self, dst string) bool {
 }
 
 func interactive(cfg Config, self string) {
-	if instanceRunning() && installedBuildMatches(cfg, self) {
+	if installedRunning(filepath.Join(cfg.DataDir, exeName)) && installedBuildMatches(cfg, self) {
 		switch messageBox3(title, "后台助手正在运行。是：打开报告。否：卸载助手。取消：关闭。") {
 		case 1:
 			openStatus(cfg)

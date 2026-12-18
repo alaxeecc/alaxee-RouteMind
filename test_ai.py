@@ -328,16 +328,54 @@ class AIRouteTests(unittest.TestCase):
             with patch.object(diagnosis, 'core_pid', return_value=0):
                 self.assertEqual(diagnosis.core_listeners(None, (47891,)), set())
 
+    def test_run_marker_binds_directory_and_installed_image(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        image = root / 'routemind-helper.exe'
+        with patch.multiple(desktop, DATA=root, INSTALLED=image), patch.object(desktop, '_mutex_exists', return_value=True):
+            self.assertFalse(desktop.running())  # Missing image, even if the session is busy.
+            image.write_bytes(b'first')
+            key = desktop._run_marker()
+            self.assertRegex(key, r'^Local\\RouteMindHelperRun-[0-9a-f]{8}-[0-9a-f]{16}-[0-9a-f]{8}-[0-9a-f]{16}$')
+            image.rename(root / 'old.exe')
+            image.write_bytes(b'second')
+            second = desktop._run_marker()
+            self.assertNotEqual(second, key)
+            other = root / 'other'
+            other.mkdir()
+            with patch.object(desktop, 'DATA', other):
+                self.assertNotEqual(desktop._run_marker(), second)
+
+    def test_helper_state_distinguishes_foreign_sessions(self):
+        with patch.object(desktop, '_session_busy', return_value=True) as busy:
+            self.assertEqual(desktop.helper_state('', False), '助手未安装')
+            self.assertEqual(desktop.helper_state('24', True), '助手 24 运行中')
+            busy.assert_not_called()
+            self.assertEqual(desktop.helper_state('24', False), '助手 24 会话占用，实例未确认')
+            busy.return_value = False
+            self.assertEqual(desktop.helper_state('24', False), '助手 24 已停止')
+
     def test_helper_lock_and_listener_marker_are_distinct(self):
-        with patch.object(desktop.ctypes, 'WinDLL', create=True) as dll:
+        session = r'Local\RouteMindHelper'
+        marker = r'Local\TestInstalledRun'
+        with patch.object(desktop.ctypes, 'WinDLL', create=True) as dll, \
+                patch.object(desktop, '_run_marker', return_value=marker) as identity:
             kernel = dll.return_value
-            kernel.OpenMutexW.return_value = 555
+            kernel.OpenMutexW.side_effect = [555, 556]
             self.assertTrue(desktop.running())
-            kernel.OpenMutexW.assert_called_once_with(0x00100000, False, r'Local\RouteMindHelper')
-            self.assertEqual(kernel.CloseHandle.call_args.args[0].value, 555)
-            kernel.OpenMutexW.return_value = 0
+            self.assertEqual([c.args for c in kernel.OpenMutexW.call_args_list],
+                             [(0x00100000, False, session), (0x00100000, False, marker)])
+            self.assertEqual([c.args[0].value for c in kernel.CloseHandle.call_args_list], [555, 556])
+            identity.reset_mock()
+            kernel.OpenMutexW.side_effect = [0]
             self.assertFalse(desktop.running())
-            kernel.CloseHandle.assert_called_once()
+            identity.assert_not_called()
+            self.assertEqual(kernel.CloseHandle.call_count, 2)
+            kernel.OpenMutexW.side_effect = [557, 0]
+            self.assertFalse(desktop.running())
+            self.assertEqual(kernel.CloseHandle.call_args.args[0].value, 557)
+            kernel.OpenMutexW.side_effect = [OSError, AttributeError]
+            self.assertFalse(desktop.running())
+            self.assertFalse(desktop.running())
         with patch.object(diagnosis, 'loopback_owners') as owners, patch.object(desktop, '_mutex_exists') as exists:
             for ports in [{}, {47891: 0}, {47898: 43}]:
                 owners.return_value = ports
@@ -506,6 +544,7 @@ class OverridePanelTests(unittest.TestCase):
         desktop.INSTALLED.write_bytes(b'new')
         self.installed = self.enterContext(patch.object(desktop, 'installed', return_value=desktop.VERSION))
         self.live = self.enterContext(patch.object(desktop, 'running', return_value=True))
+        self.busy = self.enterContext(patch.object(desktop, '_session_busy', return_value=False))
         self.ready = self.enterContext(patch.object(desktop, 'override_ready', return_value=False))
         self.panel = Mock(ai_window=None, manager=None, busy=False, proxies={}, marker=0)
         self.panel.group.get.return_value = 'Smart'
@@ -676,12 +715,15 @@ class OverridePanelTests(unittest.TestCase):
 
     def test_management_does_not_offer_addresses_when_stopped(self):
         self.live.return_value = False
-        for version, text in [(desktop.VERSION, '已停止'), ('', '未安装')]:
+        for version, busy, text in [(desktop.VERSION, False, '已停止'), ('', False, '助手未安装'),
+                                    (desktop.VERSION, True, '会话占用，实例未确认')]:
             self.installed.return_value = version
+            self.busy.return_value = busy
             self.panel.manager = None
             self.widgets.clear()
             desktop.Panel.manage(self.panel)
-            self.assertTrue(self.matching(text))
+            header, = self.matching(text)
+            self.assertEqual(header['text'].split('·')[0].strip(), f'助手 {version} {text}' if version else text)
             self.assertTrue(self.matching('启动助手' if version else '安装并启动'))
             self.assertFalse(self.matching('重装助手'))
             self.assertEqual(self.matching('复制地址')[0]['state'], 'disabled')
