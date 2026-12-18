@@ -227,6 +227,7 @@ func TestGuardDoesNotCloseWhenRuleRefreshFails(t *testing.T) {
 			}))
 			defer srv.Close()
 			h, now := guardHeavy(t)
+			mockBoundRules(t, h)
 			h.ctl = newHTTPCtl(srv.URL, "")
 			h.pending[RuleSetMedium] = true
 			h.toKill = []string{"test"}
@@ -285,6 +286,7 @@ func TestGuardDoesNotCloseWhenConflictedProviderCannotBeRefreshed(t *testing.T) 
 			defer srv.Close()
 
 			h, now := guardHeavy(t)
+			mockBoundRules(t, h)
 			h.ctl = newHTTPCtl(srv.URL, "")
 			h.pending[tc.provider] = true
 			if h.notify() || !h.providerDisabled[tc.provider] || !h.pending[tc.provider] {

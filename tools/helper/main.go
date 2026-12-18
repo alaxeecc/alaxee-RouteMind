@@ -22,7 +22,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"io"
@@ -37,11 +39,12 @@ import (
 )
 
 const title = "RouteMind 测速助手"
+const exeName = "routemind-helper.exe"
 
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "24.10"
+const Version = "24.11"
 
 func main() {
 	var (
@@ -87,12 +90,12 @@ func main() {
 
 	switch {
 	case *run || *once:
-		runBackground(cfg, *once)
+		runBackground(cfg, self, *once)
 	case *doUninst:
 		doUninstall(cfg, self)
 	case *doInstall || *rollback:
 		if *rollback {
-			self = filepath.Join(cfg.DataDir, "routemind-helper.exe.previous")
+			self = filepath.Join(cfg.DataDir, exeName+".previous")
 		}
 		if err := install(self); err != nil {
 			messageBox(title, err.Error(), false)
@@ -119,7 +122,21 @@ func newLogger(cfg Config, alsoStdout bool) *log.Logger {
 	return log.New(w, "", log.LstdFlags)
 }
 
-func runBackground(cfg Config, once bool) {
+// Called only after taking the session lock. Neither a one-shot probe nor a
+// standalone copy may advertise the installed build or change its version.
+func markBackgroundRun(dir, self string, once bool) (func(), error) {
+	if once {
+		return func() {}, nil
+	}
+	release, err := signalInstalledRun(dir, self)
+	if err != nil || release == nil {
+		return func() {}, err
+	}
+	// Keep the identity visible even if a locked version.txt needs later repair.
+	return release, ensureVersionMarker(dir)
+}
+
+func runBackground(cfg Config, self string, once bool) {
 	ok, release := acquireSingleInstance()
 	if !ok {
 		if once {
@@ -130,8 +147,10 @@ func runBackground(cfg Config, once bool) {
 	defer release()
 	logger := newLogger(cfg, once)
 	logger.Printf("==== 测速助手第 %s 版启动（数据目录 %s）====", Version, cfg.DataDir)
-	if !once {
-		_ = os.WriteFile(filepath.Join(cfg.DataDir, "version.txt"), []byte(Version), 0o644)
+	clearRun, err := markBackgroundRun(cfg.DataDir, self, once)
+	defer clearRun()
+	if err != nil {
+		logger.Print("更新助手运行或版本标记失败，请检查安装目录后重试安装")
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -179,7 +198,12 @@ func runBackground(cfg Config, once bool) {
 			directReport = dr.Report
 			go dr.Run(ctx)
 		}
-		go h.Run(ctx)
+		rulesStopped := h.startRules(ctx)
+		defer func() {
+			cancel()
+			<-rulesStopped // 进程退出前等内核完成在途的规则回读。
+		}()
+		go h.poll(ctx)
 		go e.watchAI(ctx)
 		e.statusExtra = func() string {
 			ctl := e.controller()
@@ -207,8 +231,35 @@ func runBackground(cfg Config, once bool) {
 	e.Reset()
 }
 
+// Different builds of the same version may not support the same panel features.
+func installedBuildMatches(cfg Config, self string) bool {
+	return installedVersion(cfg) == Version && sameHelperBuild(self, filepath.Join(cfg.DataDir, exeName))
+}
+
+// The version marker may be stale even after a successful start. Compare the
+// actual files, but never skip an explicit rollback.
+func sameHelperBuild(self, dst string) bool {
+	if strings.HasSuffix(self, ".previous") {
+		return false
+	}
+	digest := func(path string) []byte {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			return nil
+		}
+		return h.Sum(nil)
+	}
+	src := digest(self)
+	return src != nil && bytes.Equal(src, digest(dst))
+}
+
 func interactive(cfg Config, self string) {
-	if instanceRunning() && installedVersion(cfg) == Version {
+	if installedRunning(filepath.Join(cfg.DataDir, exeName)) && installedBuildMatches(cfg, self) {
 		switch messageBox3(title, "后台助手正在运行。是：打开报告。否：卸载助手。取消：关闭。") {
 		case 1:
 			openStatus(cfg)
@@ -239,6 +290,41 @@ func doUninstall(cfg Config, self string) {
 		e.Reset()
 	}
 	messageBox(title, "已执行卸载，并尝试恢复助手调整过的分组；无法确认每个分组是否恢复成功。\n\n若网络出现异常，可在 Clash Party 的覆写页关闭 RouteMind 覆写。", false)
+}
+
+// Startup and a repeated install can overlap. Never truncate the old marker
+// in place or require write access when it already reports the right version.
+func ensureVersionMarker(dir string) error {
+	path := filepath.Join(dir, "version.txt")
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if strings.TrimSpace(string(data)) == Version {
+			return nil
+		}
+		tmp, err := os.CreateTemp(dir, ".version-*.tmp")
+		if err != nil {
+			return err
+		}
+		_, err = tmp.WriteString(Version)
+		if err = errors.Join(err, tmp.Close()); err == nil {
+			err = os.Rename(tmp.Name(), path)
+		}
+		if err == nil {
+			return nil
+		}
+		// A racing startup may have repaired the marker meanwhile, and a reader
+		// of the old file briefly blocks the rename on Windows. Recheck first.
+		_ = os.Remove(tmp.Name())
+		lastErr = err
+	}
+	return lastErr
 }
 
 func installedVersion(cfg Config) string {

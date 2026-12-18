@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -13,6 +14,18 @@ func relayConnection(now time.Time) ConnInfo {
 	c.Metadata.DestinationPort = json.RawMessage(`"443"`)
 	c.Metadata.InboundName = "rm-magpie-openai"
 	return c
+}
+
+// The old relay last received bytes at now. The new request has not voted yet.
+func activeRelay(l *aiLearning, now time.Time, px map[string]ProxyInfo) (ConnInfo, ConnInfo) {
+	a := relayConnection(now.Add(-time.Second))
+	l.bind(nil, px, now.Add(-time.Second))
+	l.observe(now.Add(-time.Second), []ConnInfo{a})
+	a.Download++
+	l.observe(now, []ConnInfo{a})
+	b := relayConnection(now)
+	b.ID, b.Metadata.Host, b.Chains[0], b.Download = "new", "new.example.com", "other", 0
+	return a, b
 }
 
 func TestAITargetBoundaries(t *testing.T) {
@@ -29,7 +42,7 @@ func TestAITargetBoundaries(t *testing.T) {
 		func(x *ConnInfo) { x.Metadata.DestinationIP = "10.1.1.1" },
 		func(x *ConnInfo) { x.Metadata.DestinationPort = json.RawMessage(`80`) },
 		func(x *ConnInfo) { x.Metadata.Network = "udp" },
-		func(x *ConnInfo) { x.Download = 0 },
+		func(x *ConnInfo) { x.Upload = 0 },
 	} {
 		x := c
 		change(&x)
@@ -52,9 +65,10 @@ func TestAITargetLearning(t *testing.T) {
 		"leaf":    {Name: "leaf", Type: "Http"},
 	}
 	c := relayConnection(now)
+	e.learning.bind(nil, px, now)
 	e.learning.observe(now, []ConnInfo{c})
 	r, ok := e.effectivePool(px, g)
-	if !ok || !r.bootstrap || r.target != e.cfg.LatencyURL || r.target == aiTargets[g] {
+	if !ok || !r.bootstrap || r.target != e.cfg.aiBootstrapURL || r.target == aiTargets[g] {
 		t.Fatal("failed to break the first-use dependency")
 	}
 	now = now.Add(2 * time.Second)
@@ -88,9 +102,128 @@ func TestAITargetLearning(t *testing.T) {
 	}
 }
 
+func TestAITargetDeferredTies(t *testing.T) {
+	const svc = "RM-Magpie-OpenAI"
+	for _, sameHost := range []bool{false, true} {
+		var l aiLearning
+		now := time.Unix(1700000000, 0)
+		px := testTargetInventory()
+		outer := px[svc]
+		outer.All = append(outer.All, "spare")
+		px[svc] = outer
+		px["spare"] = ProxyInfo{Name: "spare", Provider: "feed", Type: "Http"}
+		_, b := activeRelay(&l, now, px)
+		c := relayConnection(now)
+		c.ID, c.Metadata.Host = "third", "third.example.com"
+		b.Download = c.Download
+		if sameHost {
+			c.Metadata.Host = b.Metadata.Host
+		}
+		l.observe(now.Add(2*time.Second), []ConnInfo{b, c})
+		l.observe(now.Add(4*time.Second), []ConnInfo{c, b})
+		// Refreshing an unrelated subscription must not erase either kind of tie.
+		px["spare"] = ProxyInfo{Name: "spare", Provider: "replacement", Type: "Http"}
+		l.bind(nil, px, now.Add(6*time.Second))
+		l.observe(now.Add(10*time.Second), []ConnInfo{b})
+		now = now.Add(15 * time.Second)
+		l.observe(now, []ConnInfo{b})
+		x := l.get(svc, now)
+		if sameHost {
+			if x.origin != "https://new.example.com/" || !x.confirmed || x.exit.Name != "" {
+				t.Fatal("idle survivor broke an exit tie")
+			}
+		} else if !x.ambiguous || x.origin != "" || x.confirmed {
+			t.Fatal("idle survivor broke a host tie")
+		}
+	}
+}
+
+func TestAITargetDeferredExitTieInvalidation(t *testing.T) {
+	const svc = "RM-Magpie-OpenAI"
+	var l aiLearning
+	now := time.Unix(1700000000, 0)
+	px := testTargetInventory()
+	_, b := activeRelay(&l, now, px)
+	c := relayConnection(now)
+	c.ID, c.Metadata.Host = "third", b.Metadata.Host
+	b.Download = c.Download
+	l.observe(now.Add(2*time.Second), []ConnInfo{b, c})
+	l.observe(now.Add(4*time.Second), []ConnInfo{b, c})
+	delete(px, "other") // one of the two winning exits disappears
+	l.bind(nil, px, now.Add(6*time.Second))
+	l.observe(now.Add(10*time.Second), []ConnInfo{c})
+	l.observe(now.Add(15*time.Second), []ConnInfo{c})
+	if x := l.get(svc, now.Add(15*time.Second)); x.origin != "https://relay.example.com/" {
+		t.Fatal("a tie survived removal of one of its voters")
+	}
+}
+
+func TestAITargetDeferredInvalidation(t *testing.T) {
+	const svc = "RM-Magpie-OpenAI"
+	for _, change := range []string{"flow", "provider", "type", "controller", "gap", "rollback", "overflow"} {
+		t.Run(change, func(t *testing.T) {
+			var l aiLearning
+			now := time.Unix(1700000000, 0)
+			px := testTargetInventory()
+			a, b := activeRelay(&l, now, px)
+			l.observe(now.Add(2*time.Second), []ConnInfo{a, b})
+			l.observe(now.Add(4*time.Second), []ConnInfo{a, b})
+			now = now.Add(6 * time.Second)
+			switch change {
+			case "flow":
+				a.Download++
+				l.observe(now, []ConnInfo{a})
+			case "provider", "type":
+				p := px["other"]
+				if change == "provider" {
+					p.Provider = "replacement"
+				} else {
+					p.Type = "Vmess"
+				}
+				px["other"] = p
+				l.bind(nil, px, now)
+			case "controller":
+				l.bind(new(Ctl), px, now)
+			case "gap":
+				now = now.Add(11 * time.Second)
+			case "rollback":
+				now = now.Add(-4 * time.Second)
+				l.observe(now, nil)
+			case "overflow":
+				rows := make([]ConnInfo, 513)
+				for i := range rows {
+					rows[i] = b
+					rows[i].ID = strconv.Itoa(i)
+				}
+				l.observe(now, rows)
+			}
+			for range 4 {
+				now = now.Add(5 * time.Second)
+				l.observe(now, nil)
+			}
+			x := l.get(svc, now)
+			switch change {
+			case "controller", "rollback":
+				if x != (aiLearned{}) {
+					t.Fatal("old evidence survived a reset")
+				}
+			case "overflow":
+				if !x.ambiguous {
+					t.Fatal("incomplete snapshot selected a host")
+				}
+			default:
+				if x.origin != "https://relay.example.com/" {
+					t.Fatal("stale clue replaced the last confirmed target")
+				}
+			}
+		})
+	}
+}
+
 func TestAITargetAmbiguityAndGaps(t *testing.T) {
 	var l aiLearning
 	now := time.Now()
+	l.bind(nil, testTargetInventory(), now)
 	a, b := relayConnection(now), relayConnection(now)
 	b.ID, b.Metadata.Host = "other", "other.example.com"
 	l.observe(now, []ConnInfo{a, b})

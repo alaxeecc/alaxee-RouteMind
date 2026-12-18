@@ -202,8 +202,39 @@ repairedContainer['rule-providers'] = copy(expectedProviders)
 const repairedOut = main(repairedContainer)
 assert(!repairedOut['proxy-groups'].some(x => x.name === 'RM-RouteMind-ProviderConflict-all'), 'provider 容器修复后应清除全局冲突标记')
 assert(repairedOut.rules.some(x => /^RULE-SET,rm-heavy,/i.test(x)), 'provider 容器修复后重新启用动态规则')
-assert.strictEqual(result['proxy-groups'].filter(x => /^RM-覆写版本-/.test(x.name)).length, 1)
-assert(result['proxy-groups'].some(x => x.name === 'RM-覆写版本-24'))
+
+const versionGroups = profile => profile['proxy-groups'].filter(g => /^RM-覆写版本-\d+$/.test(g.name))
+const currentMarker = { name: 'RM-覆写版本-24', type: 'select', hidden: true, proxies: ['DIRECT', 'REJECT'] }
+const legacyMarker = { ...currentMarker, proxies: ['DIRECT'] }
+for (const profile of [result, again, reservedLikeOut]) {
+  assert.deepStrictEqual(versionGroups(profile), [currentMarker], 'v24.2 只保留一个新版隐藏标记')
+}
+const cleanUpgrade = copy(base)
+cleanUpgrade['proxy-groups'].push(copy(legacyMarker))
+assert.deepStrictEqual(versionGroups(main(cleanUpgrade)), [currentMarker], '没有旧竞速规则时可直接升级')
+
+// 模拟 v24.1 卡片先执行：通用 443 规则排在用户直连例外之前。
+const stacked = copy(result)
+versionGroups(stacked)[0].proxies = ['DIRECT']
+const broadRace = 'AND,((NETWORK,TCP),(DST-PORT,443)),网页竞速'
+assert(stacked.rules.includes(broadRace))
+stacked.rules.splice(stacked.rules.indexOf(broadRace) + 1, 0, 'DOMAIN,personal.example,DIRECT')
+const upgradeLogs = []
+console.log = message => upgradeLogs.push(String(message))
+try {
+  const stale = main(copy(stacked))
+  assert.deepStrictEqual(stale.rules, stacked.rules, '不能擅自重排已存在的规则')
+  assert.deepStrictEqual(versionGroups(stale), [legacyMarker], '不能把旧卡片生成的规则误报为新版')
+  stale['proxy-groups'].push(copy(currentMarker))
+  assert.deepStrictEqual(versionGroups(main(stale)), [legacyMarker], '混合标记不能掩盖旧规则')
+} finally {
+  console.log = originalConsoleLog
+}
+assert(upgradeLogs.some(message => message.includes('关闭重复的 RouteMind.js 卡片') && message.includes('从原始配置重载')))
+const customRace = copy(base)
+customRace.rules.unshift('DST-PORT,443,网页竞速')
+assert.deepStrictEqual(versionGroups(main(customRace)), [currentMarker], '无旧标记时不猜测用户规则来源')
+
 const direct = result.rules.findIndex(x => /^RULE-SET,rm-direct,/i.test(x))
 const heavy = result.rules.findIndex(x => /^RULE-SET,rm-heavy,/i.test(x))
 const fixed = result.rules.findIndex(x => /^DOMAIN-SUFFIX,googlevideo\.com,/i.test(x))
@@ -230,6 +261,18 @@ const genericOut = main(genericFallback)
 const genericIndex = genericOut.rules.findIndex(x => /^GEOSITE,geolocation-!cn,/i.test(x))
 const genericHeavy = genericOut.rules.findIndex(x => /^RULE-SET,rm-heavy,/i.test(x))
 assert(genericHeavy >= 0 && genericHeavy < genericIndex, '动态规则须在识别出的通用兜底规则之前')
+for (const geo of ['GEOSITE,geolocation-!cn,Overseas', 'GEOSITE,geolocation-!cn,PROXY']) {
+  const profile = copy(base)
+  profile['proxy-groups'].push({ name: 'Overseas', type: 'select', proxies: ['node'] })
+  const prior = [geo, 'GEOIP,CN,DIRECT', 'DOMAIN,personal.example,DIRECT']
+  profile.rules = [...prior, 'MATCH,PROXY']
+  const next = main(profile)
+  assert.deepStrictEqual(next.rules.slice(0, prior.length), prior, 'user routes must win before broad HTTPS matches')
+  assert.deepStrictEqual(main(copy(next)).rules, next.rules)
+}
+const dedicated = copy(base)
+dedicated.rules = ['GEOSITE,geolocation-!cn,Overseas', 'MATCH,PROXY']
+assert.strictEqual(main(dedicated).rules[0], 'GEOSITE,geolocation-!cn,Overseas')
 const finalFallback = copy(base)
 finalFallback['proxy-groups'].push({ name: 'ALT-FALLBACK', type: 'select', proxies: ['SMART-NEXUS'] })
 finalFallback.rules = ['DOMAIN,custom.example,DIRECT', 'FINAL,ALT-FALLBACK', 'DOMAIN,after-final.example,DIRECT']

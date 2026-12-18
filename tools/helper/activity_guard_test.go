@@ -307,7 +307,7 @@ func TestMissingConnectionsDoesNotSimulateClosedConnections(t *testing.T) {
 	h.Observe([]ConnInfo{gconn("a", "img.cf-site.test", 600, 0, *now, viaMedium...), gconn("b", "img.cf-site.test", 600, 0, *now, viaMedium...)})
 	*now = now.Add(2 * time.Second)
 	ctl := activityCtl(func(int32) (string, error) { return `{}`, nil })
-	// Heavy.Run 的约定：只有读取成功才调用 Observe。
+	// Heavy.poll 的约定：只有读取成功才调用 Observe。
 	if conns, err := ctl.Connections(); err == nil {
 		h.Observe(conns)
 	}

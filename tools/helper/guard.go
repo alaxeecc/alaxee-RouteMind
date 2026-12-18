@@ -75,8 +75,9 @@ func guardEventInWindow(now, at time.Time, window time.Duration) bool {
 }
 
 type avoidRec struct {
-	Until   time.Time `json:"until"`
-	Strikes int       `json:"strikes"`
+	Until     time.Time `json:"until"`
+	Strikes   int       `json:"strikes"`
+	LastTrial time.Time `json:"last_trial,omitempty"`
 }
 
 func tierChain(chains []string) bool {
@@ -112,8 +113,8 @@ func (h *Heavy) avoided(key string, now time.Time) bool {
 }
 
 // observationGap：连接快照中断，不把观测盲区推断为连接关闭或本窗口下载量。
-// 不撤销已经执行或保存的保护决定，也不触碰正在使用的连接。
-func (h *Heavy) observationGap() {
+// 不撤销已经执行或保存的保护决定，也不触碰正在使用的连接。返回大流量列表是否待刷新。
+func (h *Heavy) observationGap() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.tracks = map[string]*connTrack{}
@@ -126,11 +127,12 @@ func (h *Heavy) observationGap() {
 	h.heavyRebaseline = true
 	h.web = nil
 	if h.trial.host != "" {
-		h.trial = transferTrial{}
-		h.markChanged(ClassHeavy)
+		h.endTrial()
 	}
 	h.shadow.prev = nil
 	h.shadow.at = time.Time{}
+	h.expireSitesLocked(h.now())
+	return h.pending[RuleSetHeavy]
 }
 
 // guardObserve：在 h.mu 里调用。返回列表有没有变、要拉黑的节点、要关掉的连接。
@@ -349,7 +351,7 @@ func (h *Heavy) guardObserve(conns []ConnInfo, now time.Time) (changed bool, ban
 		}
 	}
 	for k, a := range h.avoid {
-		if now.After(a.Until.Add(30 * 24 * time.Hour)) { // 很久没再犯：忘掉
+		if a == nil || (now.After(a.Until.Add(30*24*time.Hour)) && now.Sub(a.LastTrial) >= 24*time.Hour) { // 很久没再犯：忘掉
 			delete(h.avoid, k)
 			h.guardDirty = true
 		}

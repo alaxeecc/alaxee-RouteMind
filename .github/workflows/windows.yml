@@ -29,6 +29,22 @@ jobs:
       - run: python -m pip install pyinstaller pyyaml
       - run: python -X utf8 -m unittest -v
       - run: ./build.ps1
+      - name: Check out the pre-marker helper (v24.10)
+        uses: actions/checkout@v6
+        with:
+          ref: aac00216d1a58e9d421013ec022f567f3c94acb8
+          path: build/legacy
+          sparse-checkout: tools/helper
+          persist-credentials: false
+      - name: Check Windows helper process locks, reinstall and upgrade recovery
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          $env:RM_TEST_HELPER = Join-Path $env:GITHUB_WORKSPACE 'build/routemind-helper.exe'
+          $env:RM_TEST_LEGACY = Join-Path $env:RUNNER_TEMP 'helper-24.10.exe'
+          go -C build/legacy/tools/helper build -trimpath -ldflags '-s -w -H=windowsgui' -o $env:RM_TEST_LEGACY .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go -C tools/helper test -run '^TestHelperProcesses$' -count=1 -timeout=120s -v .
       - uses: actions/upload-artifact@v6
         with:
           name: RouteMind-Windows
@@ -62,7 +78,7 @@ jobs:
       - name: Pin Alaxee Proxy for the browser route test
         run: |
           $proxySrc = Join-Path $env:RUNNER_TEMP 'alaxee-proxy'
-          $proxyRev = 'd1c5932462ced03a996e255016bc92672b4ff15c'
+          $proxyRev = '5e04d265af0aaeef72d69ef7b5bf16513089b627'
           git init -q $proxySrc
           git -C $proxySrc fetch --depth=1 https://github.com/alaxeecc/alaxee-Proxy.git $proxyRev
           git -C $proxySrc switch --detach $proxyRev

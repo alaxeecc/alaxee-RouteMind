@@ -2,6 +2,7 @@
 from contextlib import closing
 import ctypes
 from datetime import datetime
+import hashlib
 import http.client
 import json
 import math
@@ -25,8 +26,8 @@ import updater
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
 FONT = 'Microsoft YaHei UI'
-VERSION = '24.10'
-AB_VERSIONS = ('24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', VERSION)
+VERSION = '24.11'
+AB_VERSIONS = ('24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', '24.10', VERSION)
 PAUSE_VERSIONS = ('24.1', *AB_VERSIONS)
 
 
@@ -77,13 +78,38 @@ def helper_status():
     return f'助手报告 {stamp}    ·    暂无网页握手对比'
 
 
+OVERRIDE_MAJOR = 24
+OVERRIDE_REVISION = f'v{OVERRIDE_MAJOR}.2'
+OVERRIDE_REFRESH = '覆写需要更新：请在 Clash Party「覆写」页刷新 RouteMind.js 卡片（右上角圆形箭头）。'
+
+
+def override_version(proxies):
+    versions = [int(key.split('-')[-1]) for key in proxies if re.fullmatch('RM-覆写版本-[1-9][0-9]*', key)]
+    # v24.1 only exposed DIRECT. Multiple versions cannot confirm a clean upgrade.
+    group = proxies.get(f'RM-覆写版本-{OVERRIDE_MAJOR}')
+    if (versions == [OVERRIDE_MAJOR] and isinstance(group, dict) and group.get('type') == 'Selector'
+            and group.get('hidden') is True and group.get('all') == ['DIRECT', 'REJECT']):
+        return OVERRIDE_REVISION
+    return f'v{min(versions)}' if versions else ''
+
+
+def override_warning(marker, *, management=False):
+    if not marker or marker == OVERRIDE_REVISION:
+        return ''
+    if int(marker[1:]) > OVERRIDE_MAJOR:
+        return f'覆写 {marker} 比当前助手支持的版本新，请先更新面板和助手。'
+    if management:
+        return OVERRIDE_REFRESH + '\n如有重复的 RouteMind.js 卡片，请关闭旧卡片并从原始配置重载。'
+    return OVERRIDE_REFRESH
+
+
 def load(diagnose=False, inspect_ai=False):
     version, proxies, providers = rm.read_core()
     nodes = rm.inventory(proxies, providers)
     groups = {}
     DATA.mkdir(exist_ok=True, parents=True)
     now = time.time_ns() // 1000
-    marker = min((int(key.split('-')[-1]) for key in proxies if re.fullmatch('RM-覆写版本-[1-9][0-9]*', key)), default=0)
+    marker = override_version(proxies)
     download = speeds(DATA / 'state.json', now / 1e6) if marker else {}
     with closing(sqlite3.connect(DATA / 'history.sqlite3')) as db, db:
         salt = rm.initialize(db)
@@ -158,13 +184,79 @@ def magpie_status(proxies, service, ports, display):
     return f'{active}：{display(active)}{tip}', True
 
 
-def running():
+def route_color(proxies, group, usable):
+    if not usable:
+        return '#884420'
+    outer = proxies.get(group, {})
+    if outer.get('now') != group + ai_pools.AUTO:
+        return MUTED  # A manual selection is not a probe result.
+    health = outer.get('_healthy')
+    return TEAL if health is True else '#884420' if health is False else MUTED
+
+
+def _mutex_exists(name):
     kernel = ctypes.WinDLL('kernel32')
     kernel.OpenMutexW.restype = ctypes.c_void_p
-    handle = kernel.OpenMutexW(0x00100000, False, r'Local\RouteMindHelper')
+    handle = kernel.OpenMutexW(0x00100000, False, name)
     if handle:
         kernel.CloseHandle(ctypes.c_void_p(handle))
     return bool(handle)
+
+
+def _run_marker():
+    # Match the Windows volume serial and file index in helperRunMarker.
+    def identity(path):
+        info = path.stat()
+        return f'{info.st_dev & 0xffffffff:08x}-{info.st_ino & 0xffffffffffffffff:016x}'
+
+    return rf'Local\RouteMindHelperRun-{identity(DATA)}-{identity(INSTALLED)}'
+
+
+def _session_busy():
+    # The session lock is shared with other copies, older builds and --once.
+    try:
+        return _mutex_exists(r'Local\RouteMindHelper')
+    except (OSError, AttributeError):
+        return False
+
+
+def running():
+    try:
+        return _session_busy() and _mutex_exists(_run_marker())
+    except (OSError, AttributeError):
+        return False
+
+
+def helper_state(version, live):
+    if not version:
+        return '助手未安装'
+    if live:
+        return f'助手 {version} 运行中'
+    if _session_busy():
+        return f'助手 {version} 会话占用，实例未确认'
+    return f'助手 {version} 已停止'
+
+
+def override_ready():
+    # A session-local process lock alone says nothing about who owns the TCP port.
+    try:
+        pid = diagnosis.loopback_owners((47891,)).get(47891)
+        return bool(pid) and _mutex_exists(rf'Local\RouteMindHelperOverride47891-{pid}')
+    except (OSError, AttributeError):
+        return False
+
+
+def can_copy_override():
+    return installed() == VERSION and running() and override_ready()
+
+
+def helper_build_matches():
+    # Compare once on opening management, not on every readiness poll.
+    try:
+        with HELPER.open('rb') as bundled, INSTALLED.open('rb') as current:
+            return hashlib.file_digest(bundled, 'sha256').digest() == hashlib.file_digest(current, 'sha256').digest()
+    except OSError:
+        return False
 
 
 def installed():
@@ -199,7 +291,7 @@ class Panel(tk.Tk):
         self.option_add('*Font', (FONT, 10))
         self.groups = {}
         self.proxies = {}
-        self.marker = 0
+        self.marker = ''
         self.rows = {}
         self.manager = None
         self.ai_window = None
@@ -362,7 +454,7 @@ class Panel(tk.Tk):
         if isinstance(result, Exception):
             self.groups = {}
             self.proxies = {}
-            self.marker = 0
+            self.marker = ''
             self.connection.config(text='连接中断 · 30 秒后重试')
             self.head.config(text=str(result) if isinstance(result, RuntimeError) else '暂时无法读取本机数据')
             self.detail.config(text='请检查 Clash Party 是否正在运行，并确认仅启动一个核心。')
@@ -427,7 +519,7 @@ class Panel(tk.Tk):
         elif mode == 3:
             rows = [n for n in rows if n.status != '达标']
         version = installed()
-        state = f'助手 {version} 运行中' if running() else ('助手已停止' if version else '助手未安装')
+        state = helper_state(version, running())
         if version in PAUSE_VERSIONS and PAUSE.exists():
             state += ' · 测速已暂停'
         if version and version != VERSION:
@@ -555,9 +647,12 @@ class Panel(tk.Tk):
         label(win, '3. 刷新状态，复制到 Magpie 对应供应商的「代理」，不要改 API 地址。').pack(fill='x', pady=(2, 10))
 
         def copy_url(url, what):
+            if url == MAGPIE_URL and not can_copy_override():
+                feedback.config(text='覆写服务未就绪，未复制', fg='#884420')
+                return
             win.clipboard_clear()
             win.clipboard_append(url)
-            feedback.config(text=f'已复制{what}')
+            feedback.config(text=f'已复制{what}', fg=TEAL)
 
         install = button(title, '复制覆写地址', lambda: copy_url(MAGPIE_URL, '覆写地址'), True)
         states = {}
@@ -580,18 +675,22 @@ class Panel(tk.Tk):
         bar = tk.Frame(win, bg=BG)
         bar.pack(fill='x', pady=(10, 0))
         refresh_btn = button(bar, '刷新状态', self.update_data)
-        button(bar, '助手管理', self.manage)
+        manage_btn = button(bar, '助手管理', self.manage)
         feedback = label(bar, fg=TEAL)
         feedback.pack(side='left')
 
         def refresh_routes():
             ready = installed() == VERSION and running()
-            install.config(state='normal' if ready else 'disabled')
+            serving = ready and override_ready()
+            install.config(state='normal' if serving else 'disabled')
+            manage_btn.config(state=self.manage_button['state'])
             refresh_btn.config(state='disabled' if self.busy else 'normal', text='刷新中…' if self.busy else '刷新状态')
             warnings = []
             if not ready:
                 warnings.append(f'请先在助手管理中升级并启动 {VERSION} 助手。')
-            elif PAUSE.exists():
+            elif not serving:
+                warnings.append('覆写服务未就绪，请检查核心连接和 47891 端口占用。')
+            if ready and PAUSE.exists():
                 warnings.append('测速已暂停，专线不自动切换。')
             if any('RM-AI-' + s + '-v1' in self.proxies for s in ('Claude', 'OpenAI', 'OpenCode')):
                 warnings.append('仅需 Magpie 时，请停用旧 AI 域名覆写，避免影响浏览器。')
@@ -606,7 +705,7 @@ class Panel(tk.Tk):
                     text = '旧版主备 · ' + text
                 elif group + '-v2' in self.proxies:
                     text = '旧版范围 · ' + text
-                state.config(text=text, fg=TEAL if usable else '#884420')
+                state.config(text=text, fg=route_color(self.proxies, group, usable))
                 btn.config(state='normal' if ready and usable and not self.busy else 'disabled')
 
         def refresh():
@@ -626,6 +725,9 @@ class Panel(tk.Tk):
         self.update_data()
 
     def manage(self):
+        # The AI window can receive a click before its next button-state refresh.
+        if self.manage_button['state'] == 'disabled':
+            return
         if self.manager and self.manager.winfo_exists():
             self.manager.lift()
             return
@@ -635,18 +737,22 @@ class Panel(tk.Tk):
         win.resizable(False, False)
         version = installed()
         live = running()
-        state = '运行中' if live else '已停止' if version else '未安装'
-        marker = f'v{self.marker}' if self.marker else '未检测到'
-        label(win, f'助手 {version}  {state}      ·      覆写 {marker}', 14, TEAL, True).pack(fill='x')
+        reinstall = version == VERSION and not helper_build_matches()
+        state = helper_state(version, live)
+        marker = self.marker or '未检测到'
+        label(win, f'{state}      ·      覆写 {marker}', 14, TEAL, True).pack(fill='x')
         group = self.proxies.get(self.group.get(), {})
         flags = {True: '开启', False: '关闭'}
         if group:
             label(win, '当前核心    LightGBM ' + flags.get(group.get('useLightGBM'), '未知') +
                   '    数据采集 ' + flags.get(group.get('collectData'), '未知'), fg=MUTED).pack(fill='x', pady=8)
-        if self.marker == 24 and 'RM-测速' in self.proxies:
-            guide = '已检测到兼容的 v24 覆写，升级助手后可以直接使用。'
-        else:
+        if not self.marker:
             guide = '先启动助手，在 Clash Party 的「覆写」页导入下方地址，\n全局启用 RouteMind.js。已有旧版请刷新原卡片。'
+        elif self.marker == OVERRIDE_REVISION:
+            guide = (f'已检测到 {OVERRIDE_REVISION} 覆写和测速分组。' if 'RM-测速' in self.proxies
+                     else '未检测到测速分组，请检查基础配置是否包含 Smart 组并重载。')
+        else:
+            guide = override_warning(self.marker, management=True)
         label(win, guide).pack(fill='x', pady=8)
         label(win, '内核选择 Smart，关闭「使用自动 Smart 规则覆写」，避免重复覆写。\n面板显示核心实际值，可能与设置页的保存值不同。', fg=MUTED).pack(fill='x')
         line = tk.Frame(win, bg=BG)
@@ -654,26 +760,48 @@ class Panel(tk.Tk):
         label(line, OVERRIDE).pack(side='left')
 
         def copy(address, btn):
+            if not can_copy_override():
+                btn.config(state='disabled', text='服务未就绪')
+                return
             win.clipboard_clear()
             win.clipboard_append(address)
             btn.config(text='已复制')
 
         copy_btn = button(line, '复制地址', lambda: copy(OVERRIDE, copy_btn))
+        copy_btn.config(state='disabled')
         ttk.Separator(win).pack(fill='x', pady=6)
         label(win, 'DNS 自动开启', 11, TEAL, True).pack(fill='x')
         label(win, 'Clash Party 2.0.5 开 TUN 时会打开 DNS。先开 TUN，再关闭 DNS。\n如需持续关闭，可在「覆写」中导入下方地址，仅为当前本地配置启用并重载。\n解析将交给系统，可能影响域名分流。侧栏仍可能显示开启，停用该覆写即可恢复。').pack(fill='x', pady=5)
         line = tk.Frame(win, bg=BG)
         line.pack(fill='x', pady=(0, 10))
         if version == VERSION and live:
+            unavailable = ('覆写服务未就绪，请重装助手以匹配当前面板。' if reinstall else
+                           '覆写服务未就绪，请检查核心连接和 47891 端口占用。')
             label(line, DNS_OFF).pack(side='left')
             dns_btn = button(line, '复制 DNS 关闭地址', lambda: copy(DNS_OFF, dns_btn))
+            notice = label(win, fg='#884420')
+            notice.pack(fill='x')
+
+            def refresh_copy():
+                serving = can_copy_override()
+                for btn, title in ((copy_btn, '复制地址'), (dns_btn, '复制 DNS 关闭地址')):
+                    btn.config(state='normal' if serving else 'disabled')
+                    if not serving or btn['text'] == '服务未就绪':
+                        btn.config(text=title)
+                notice.config(text='' if serving else unavailable)
+                win.after(1000, refresh_copy)
+
+            refresh_copy()
         else:
             label(line, f'启动 {VERSION} 助手后可复制 DNS 关闭地址。', fg=MUTED).pack(side='left')
         label(win, '安装会开启登录自启，后台测速会消耗流量。关闭面板后助手继续运行。\n默认关闭助手直连竞速，回退旧版可能让网站看到真实 IP。', fg='#884420').pack(fill='x')
         actions = tk.Frame(win, bg=BG)
         actions.pack(fill='x', pady=(20, 0))
-        if version != VERSION or not live:
-            action = '安装并启动' if not version else '启动助手' if version == VERSION else f'升级至 {VERSION}'
+        if reinstall or version != VERSION or not live:
+            if version == VERSION:
+                action = '重装助手' if reinstall else '启动助手'
+            else:
+                action = f'升级至 {VERSION}' if version else '安装并启动'
             button(actions, action, lambda: self.execute('--install'), True)
         if version in PAUSE_VERSIONS and (DATA / 'routemind-helper.exe.previous').is_file():
             button(actions, '回退旧版', lambda: self.execute('--rollback'))
@@ -781,8 +909,8 @@ class Diagnostic(tk.Toplevel):
         race = panel.proxies.get('网页竞速', {})
         if not running() or installed() != VERSION:
             guide = f'请在助手管理中升级并启动 {VERSION}，以便将对照请求排除在日常统计之外。'
-        elif panel.marker != 24 or 'RM-竞速入口' not in panel.proxies or not race:
-            guide = '网页竞速未启用。请检查 v24 覆写和原兜底组。'
+        elif panel.marker != OVERRIDE_REVISION or 'RM-竞速入口' not in panel.proxies or not race:
+            guide = override_warning(panel.marker) or f'网页竞速未启用。请检查 {OVERRIDE_REVISION} 覆写和原兜底组。'
         elif mode != 'rule' or race.get('now') != 'RM-竞速入口':
             guide = '当前未处于规则模式或网页竞速已回退，无法代表正常竞速路径。'
         else:

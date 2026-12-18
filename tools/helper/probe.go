@@ -68,9 +68,11 @@ func Probe(ctx context.Context, s ProbeSpec) ProbeResult {
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr}
 
-	ctx, cancel := context.WithTimeout(ctx, s.Timeout+s.MaxDur)
+	parent := ctx
+	ctx, cancel := context.WithTimeout(parent, s.Timeout+s.MaxDur)
 	defer cancel()
 
+	var completed atomic.Bool
 	var total atomic.Int64
 	var firstByte atomic.Int64 // unix nano
 	var warmAt atomic.Int64    // unix nano
@@ -113,6 +115,7 @@ func Probe(ctx context.Context, s ProbeSpec) ProbeResult {
 						warmBytes.Store(t)
 					}
 					if t >= s.MaxBytes || now >= deadline.Load() {
+						completed.Store(true)
 						cancel()
 						return
 					}
@@ -134,12 +137,25 @@ func Probe(ctx context.Context, s ProbeSpec) ProbeResult {
 	if fb := firstByte.Load(); fb > 0 {
 		res.TTFB = time.Unix(0, fb).Sub(start)
 	}
+	// A partial burst ending in unexpected EOF is not a throughput sample.
+	// Only ignore cancellations we issued after meeting the measurement budget.
+	if err := parent.Err(); err != nil {
+		res.Err = err
+		return res
+	}
+	for err := range errs {
+		if completed.Load() && errors.Is(err, context.Canceled) {
+			continue
+		}
+		res.Err = err
+		return res
+	}
+	if ctx.Err() != nil && !completed.Load() {
+		res.Err = ctx.Err()
+		return res
+	}
 	if res.Bytes < 64<<10 {
 		res.Err = errors.New("几乎没下载到数据")
-		for e := range errs {
-			res.Err = e
-			break
-		}
 		return res
 	}
 	// 吞吐量：优先用跳过慢启动之后的那一段；那一段太短（< 0.3 秒）就用整体

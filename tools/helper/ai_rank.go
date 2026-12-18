@@ -27,6 +27,7 @@ type aiPoolHealth struct {
 	fails   int
 	last    time.Time
 	hinted  time.Time
+	started time.Time
 }
 
 func (h *aiPoolHealth) record(name string, now time.Time, delay int) {
@@ -137,7 +138,7 @@ func (h *aiPoolHealth) coldStart(ctx context.Context, r aiPoolRoute, probe aiPro
 // then successful samples and latency jitter, only when replacing a failed exit.
 func (h *aiPoolHealth) choose(ctx context.Context, r aiPoolRoute, now time.Time, probe aiProbeFunc) (string, aiResult) {
 	if !r.equal(h.route) || now.Before(h.last) || now.Sub(h.last) > 2*time.Minute {
-		*h = aiPoolHealth{route: r, history: make(map[string][]aiSample)}
+		*h = aiPoolHealth{route: r, history: make(map[string][]aiSample), started: now}
 	}
 	h.last = now
 	if r.current == "REJECT" {

@@ -20,23 +20,111 @@ import sys
 import threading
 import time
 
+if os.name == 'nt':
+    import _winapi
+    from ctypes import WinError
+    import msvcrt
+
+
+_CORE_TIMEOUT = '读取本地核心超时，请稍后刷新。'
+
+
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError(_CORE_TIMEOUT)
+    return remaining
+
+
+class _TimedPipe(io.RawIOBase):
+    """Cancel the exact pending pipe operation, not the thread running it."""
+
+    def __init__(self, path, deadline):
+        self._deadline = deadline
+        self._fd = None
+        self._handle = _winapi.CreateFile(
+            path, _winapi.GENERIC_READ | _winapi.GENERIC_WRITE, 0, _winapi.NULL,
+            _winapi.OPEN_EXISTING, _winapi.FILE_FLAG_OVERLAPPED, _winapi.NULL)
+        try:
+            # diagnosis.core_pid needs a descriptor; it takes ownership only on success.
+            self._fd = msvcrt.open_osfhandle(self._handle, os.O_BINARY | os.O_RDWR)
+        except BaseException:
+            # An audit hook can reject the transfer with a non-OSError.
+            _winapi.CloseHandle(self._handle)
+            raise
+
+    def fileno(self):
+        self._checkClosed()
+        return self._fd
+
+    def close(self):
+        if not self.closed:
+            super().close()
+            if self._fd is not None:
+                os.close(self._fd)
+
+    def readable(self):
+        return True
+
+    def writable(self):
+        return True
+
+    def _transfer(self, operation, arg):
+        self._checkClosed()
+        _remaining(self._deadline)
+        pending, error = operation(self._handle, arg, overlapped=True)
+        if error == _winapi.ERROR_IO_PENDING:
+            ms = max(0, math.ceil((self._deadline - time.monotonic()) * 1000))
+            if _winapi.WaitForSingleObject(pending.event, ms) == _winapi.WAIT_TIMEOUT:
+                pending.cancel()
+                # Finish cancellation before releasing the buffer and handle.
+                pending.GetOverlappedResult(True)
+                raise RuntimeError(_CORE_TIMEOUT)
+        size, error = pending.GetOverlappedResult(True)
+        if error:
+            raise WinError(error)
+        return size, pending
+
+    def readinto(self, buf):
+        try:
+            size, pending = self._transfer(_winapi.ReadFile, len(buf))
+        except BrokenPipeError:
+            return 0  # As with FileIO, a disconnected writer signals EOF.
+        buf[:size] = pending.getbuffer()
+        return size
+
+    def write(self, buf):
+        view = memoryview(buf)
+        while view:
+            size, _ = self._transfer(_winapi.WriteFile, view)
+            if not size:
+                raise BrokenPipeError('核心管道写入中断。')
+            view = view[size:]
+        return len(buf)
+
 
 class Pipe:
-    def __init__(self, name):
+    def __init__(self, name, *, deadline=None):
         self.path = '\\\\.\\pipe\\' + name
+        self.deadline = deadline
 
     def makefile(self, mode):
         # Back-to-back opens can hit ERROR_PIPE_BUSY, surfaced as EINVAL by
         # the Windows CRT. Retry only the open, never replay a request.
         for attempt in range(10):
+            if self.deadline is not None:
+                _remaining(self.deadline)
             try:
+                if self.deadline is not None and os.name == 'nt':
+                    return _TimedPipe(self.path, self.deadline)
                 return open(self.path, 'r+b', buffering=0)
             except OSError as error:
                 code = getattr(error, 'winerror', None)
                 busy = code == 231 or (code is None and error.errno == errno.EINVAL)
                 if not busy or attempt == 9:
                     raise
-                time.sleep(0.05)
+                delay = 0.05 if self.deadline is None else min(0.05, _remaining(self.deadline))
+                time.sleep(delay)
 
     def get(self, path):
         with http.client.HTTPResponse(self) as response:
@@ -65,12 +153,12 @@ class Pipe:
             return json.loads(body)
 
 
-def snapshot(inspect=None):
+def snapshot(inspect=None, *, deadline=None):
     names = [name for name in os.listdir(r'\\.\pipe')
              if name.startswith('MihomoParty\\mihomo-')]
     if len(names) != 1:
         raise RuntimeError('请确认本机恰有一个 Clash Party 核心正在运行。')
-    pipe = Pipe(names[0])
+    pipe = Pipe(names[0], deadline=deadline)
     if inspect is not None:
         return inspect(pipe)
     version = pipe.get('/version')['version']
@@ -80,31 +168,53 @@ def snapshot(inspect=None):
 
 
 _pending = threading.Lock()
+# Allow one replacement if inspection stalls outside cancellable pipe I/O.
+_read_slots = threading.BoundedSemaphore(2)
 
 
-def read_core(inspect=None):
-    # Windows synchronous pipe reads have no socket timeout. Exit on a stalled core.
+def read_core(inspect=None, *, timeout=10):
     if not _pending.acquire(blocking=False):
         raise RuntimeError('上次读取仍在等待核心响应，请稍后刷新。')
-    result = queue.Queue()
-
-    def fetch():
-        try:
-            value = snapshot(inspect)
-        except Exception as error:
-            value = error
-        finally:
-            _pending.release()
-        result.put(value)
-
-    threading.Thread(target=fetch, daemon=True).start()
     try:
-        data = result.get(timeout=10)
-    except queue.Empty:
-        raise RuntimeError('读取本地核心超时。') from None
-    if isinstance(data, Exception):
-        raise data
-    return data
+        # All requests in a snapshot share one budget and a private result queue.
+        deadline = time.monotonic() + timeout
+        result = queue.Queue(maxsize=1)
+
+        def fetch():
+            try:
+                value = snapshot(inspect, deadline=deadline)
+            except Exception as error:
+                value = error
+            finally:
+                _read_slots.release()
+            if time.monotonic() < deadline:
+                result.put(value)
+            # Don't let a traceback cycle retain the cancelled I/O event and buffers.
+            del value
+
+        if not _read_slots.acquire(blocking=False):
+            raise RuntimeError('先前的核心读取尚未结束，请稍后刷新。')
+        try:
+            worker = threading.Thread(target=fetch, daemon=True)
+            worker.start()
+        except Exception:
+            _read_slots.release()
+            raise
+        try:
+            data = result.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            # Let the worker drain cancelled I/O, but never wait on a stuck callback.
+            worker.join(timeout=0.05)
+            raise RuntimeError(_CORE_TIMEOUT) from None
+        if isinstance(data, Exception):
+            try:
+                raise data
+            finally:
+                # The traceback now also points at this frame, not just fetch().
+                del data
+        return data
+    finally:
+        _pending.release()
 
 
 def inventory(proxies, providers):

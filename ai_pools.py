@@ -43,15 +43,99 @@ def has_pool(proxies, group):
     return group + '-v2' in proxies or group + '-v3' in proxies
 
 
+_NODE_FIELDS = {'name', 'provider', 'type'}
+
+
+def _reject_constant(value):
+    raise ValueError('Non-JSON number: ' + value)
+
+
+def _pool_fields(pairs, names, *, exact=False):
+    # Go matches struct fields case-insensitively, but ignores unknown fields and their contents.
+    if not isinstance(pairs, tuple):
+        raise ValueError('Expected pool object')
+    fields = {}
+    for key, value in pairs:
+        name = key.casefold()
+        if name in names:
+            if name in fields or (exact and key != name):
+                raise ValueError('Ambiguous pool fields')
+            fields[name] = value
+    return fields
+
+
+def _read_pairs(path):
+    # Preserve duplicate keys until we know the object's role. JSON arrays remain lists.
+    return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=tuple,
+                      parse_constant=_reject_constant)
+
+
 def read_target(path):
     try:
-        return origin(json.loads(path.read_text(encoding='utf-8'))['target'])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return origin(_pool_fields(_read_pairs(path), {'target'}, exact=True)['target'])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return ''
+
+
+def _v3_exclusions(pairs):
+    items = _pool_fields(pairs, {'excluded'}, exact=True).get('excluded', [])
+    if not isinstance(items, list):
+        raise ValueError('Expected exclusion list')
+    excluded = []
+    for item in items:
+        # Compare the same three identity fields as the helper, not unrelated metadata.
+        node = _pool_fields(item, _NODE_FIELDS, exact=True)
+        if (node.keys() != _NODE_FIELDS or not node['name'] or not node['type']
+                or any(not isinstance(v, str) or re.search(r'[\ud800-\udfff]', v) for v in node.values())):
+            raise ValueError('Invalid excluded node')
+        excluded.append(node)
+    return excluded
+
+
+def _read_approvals(path):
+    pairs = _read_pairs(path)
+    fields = _pool_fields(pairs, {'target', 'nodes', 'excluded'})
+    # Require the original spelling of v2 fields, not just a case-insensitive match.
+    old = dict(pairs)
+    target, nodes = old.get('target'), old.get('nodes')
+    if not isinstance(target, str) or target != origin(target) or not isinstance(nodes, list) or len(nodes) > 12:
+        return None
+
+    # poolConfig decodes excluded even for v2. Go accepts null but rejects incompatible types.
+    excluded = fields.get('excluded')
+    if excluded is not None and not isinstance(excluded, list):
+        return None
+    for item in excluded or ():
+        if item is None:
+            continue
+        values = _pool_fields(item, _NODE_FIELDS).values()
+        if any(v is not None and not isinstance(v, str) for v in values):
+            return None
+
+    # An exact key set and pair count also rule out duplicate approval fields.
+    approved = []
+    for item in nodes:
+        if not isinstance(item, tuple) or len(item) != len(_NODE_FIELDS):
+            return None
+        node = dict(item)
+        if (node.keys() != _NODE_FIELDS or not all(isinstance(v, str) for v in node.values())
+                or not node['name'] or not node['type']):
+            return None
+        # Escaped lone surrogates decode from JSON but cannot be written as UTF-8.
+        if not any(re.search(r'[\ud800-\udfff]', v) for v in node.values()):
+            approved.append(node)
+    return approved
 
 
 def save_target(path, target, excluded=()):
     config = dict(target=origin(target))
+    # v2 approvals and v3 exclusions share a file. Never derive approvals from v3 membership.
+    try:
+        approved = _read_approvals(path)
+    except (FileNotFoundError, ValueError, RecursionError):
+        approved = None
+    if approved is not None:
+        config['nodes'] = approved
     if excluded:
         config['excluded'] = list(excluded)
     data = json.dumps(config, ensure_ascii=False)
@@ -64,28 +148,37 @@ def save_target(path, target, excluded=()):
         tmp.unlink(missing_ok=True)
 
 
-def probe_note(path, node):
+def _probe_state(path, node, config_mtime=0):
+    """Derive the note and its color from the same recent, matching observation."""
     try:
-        report = json.loads(path.read_text(encoding='utf-8'))
+        if not node or path.stat().st_mtime_ns < config_mtime:
+            return '', None
+        report = json.loads(path.read_text(encoding='utf-8'), parse_constant=_reject_constant)
         if not 0 <= time.time() - report['at'] < 150:
-            return ''
+            return '', None
         if report['route'] != hashlib.sha256(node.encode()).hexdigest():
-            return ''
+            return '', None
         reason, fails = report['reason'], report['fails']
-        if not isinstance(reason, str) or not isinstance(fails, int):
-            return ''
+        if not isinstance(reason, str) or type(fails) is not int or fails < 0:
+            return '', None
+        if not reason and (node == 'REJECT' or fails):
+            return '', None
         source = report.get('source')
         if source == 'bootstrap':
             if reason:
-                return '初始联网检测：' + reason
-            return '临时出口：HTTPS 可达，等待学习专线目标' if node != 'REJECT' else ''
+                return '初始联网检测：' + reason, False
+            return '临时出口：HTTPS 可达，等待学习专线目标', True
         label = {'learned': '实际目标', 'manual': '指定目标', 'default': '官方目标'}.get(source, '最近检测')
         if not reason:
-            return '' if node == 'REJECT' else label + '：HTTPS 可达'
+            return label + '：HTTPS 可达', True
         suffix = f'（连续 {fails} 次）' if fails else ''
-        return label + '：' + reason + suffix
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return ''
+        return label + '：' + reason + suffix, False
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return '', None
+
+
+def probe_note(path, node):
+    return _probe_state(path, node)[0]
 
 
 def attach(proxies, group, inventory, directory):
@@ -97,19 +190,22 @@ def attach(proxies, group, inventory, directory):
     outer['_excluded'] = []
     report = directory / (group + '.probe.json')
     node = proxies.get(group + AUTO, {}).get('now')
-    outer['_probe'] = probe_note(report, node)
+    outer['_probe'], outer['_healthy'] = '', None
+    config_mtime = 0
+    v3 = group + '-v3' in proxies
     try:
-        cfg = json.loads(path.read_text(encoding='utf-8'))
-        origin(cfg['target'])
-        if outer['_probe'] and path.stat().st_mtime_ns > report.stat().st_mtime_ns:
-            outer['_probe'] = ''
-        if group + '-v3' in proxies:
-            excluded = cfg.get('excluded', [])
-            if not isinstance(excluded, list) or any(not isinstance(n, dict) or
-                    not all(isinstance(n.get(k), str) for k in ('name', 'provider', 'type')) for n in excluded):
-                raise ValueError
-            outer['_excluded'] = excluded
-            outer['_pool'] = {name for name, item in available.items() if item not in excluded}
+        if v3:
+            pairs = _read_pairs(path)
+            # The editor needs the full list, even while repairing an invalid target.
+            outer['_excluded'] = _v3_exclusions(pairs)
+            cfg = _pool_fields(pairs, {'target'}, exact=True)
+        else:
+            cfg = json.loads(path.read_text(encoding='utf-8'), parse_constant=_reject_constant)
+        if origin(cfg['target']) != cfg['target']:
+            raise ValueError
+        config_mtime = path.stat().st_mtime_ns
+        if v3:
+            outer['_pool'] = {name for name, item in available.items() if item not in outer['_excluded']}
         elif group + '-v2' in proxies:
             nodes = cfg.get('nodes', [])
             if not isinstance(nodes, list) or len(nodes) > 12:
@@ -118,8 +214,11 @@ def attach(proxies, group, inventory, directory):
     except FileNotFoundError:
         if group + '-v2' in proxies:
             outer['_pool'] = set()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         outer['_pool'] = None
+        return
+    outer['_probe'], outer['_healthy'] = _probe_state(report, node, config_mtime)
 
 
 def status(proxies, group, listening, display):

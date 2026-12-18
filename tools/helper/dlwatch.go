@@ -454,7 +454,16 @@ func (w *DLWatch) Observe(conns []ConnInfo, topHas func(string) bool) (bans map[
 			delete(w.keys, id)
 			continue
 		}
-		k.samples = append(k.samples, dlSample{at: now, cum: k.cum, active: len(k.active), activeSet: activeIDSetHash(k.active)})
+		set := activeIDSetHash(k.active)
+		if n := len(k.samples); n > 0 {
+			prev := k.samples[n-1]
+			// Stable counts alone do not identify a download. A replacement
+			// file must earn its own fast peak before we can call it a drop.
+			if prev.active != len(k.active) || prev.activeSet != set || now.Sub(prev.at) > 10*time.Second {
+				k.first, k.peak, k.samples = now, 0, nil
+			}
+		}
+		k.samples = append(k.samples, dlSample{at: now, cum: k.cum, active: len(k.active), activeSet: set})
 		for len(k.samples) > 0 && now.Sub(k.samples[0].at) > 2*w.cfg.Window {
 			k.samples = k.samples[1:]
 		}

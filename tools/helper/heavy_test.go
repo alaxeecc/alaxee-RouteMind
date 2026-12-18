@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -166,7 +167,7 @@ func TestRuleProviderHandlerExpiryRefreshesEmptyHeavyList(t *testing.T) {
 	cfg.TTL = time.Hour
 	h := NewHeavy(cfg, t.TempDir(), nil, t.Logf)
 	h.now = func() time.Time { return now }
-	h.sites["video.example"] = &heavySite{Class: ClassHeavy, Last: now.Add(-2 * time.Hour)}
+	h.sites["video.example"] = &heavySite{Class: ClassHeavy, Last: now.Add(-cfg.TTL)}
 	h.sites["image.example"] = &heavySite{Class: ClassMedium, Last: now}
 	h.pending = map[string]bool{}
 	handler := h.ruleHandler()
@@ -189,6 +190,9 @@ func TestRuleProviderHandlerExpiryRefreshesEmptyHeavyList(t *testing.T) {
 	check("/medium.txt", "image.example\n")
 	check("/direct.txt", "")
 
+	// A callback between polls must not serve an expired entry or consume its refresh.
+	now = now.Add(time.Nanosecond)
+	check("/heavy.txt", "")
 	if !h.Observe(nil) || len(h.List(ClassHeavy)) != 0 || len(h.List(ClassMedium)) != 1 {
 		t.Fatalf("expired heavy site not removed: heavy=%v medium=%v", h.List(ClassHeavy), h.List(ClassMedium))
 	}
@@ -215,9 +219,167 @@ func TestRuleProviderHandlerExpiryRefreshesEmptyHeavyList(t *testing.T) {
 	}))
 	defer ctlServer.Close()
 	h.ctl = newHTTPCtl(ctlServer.URL, "")
+	mockBoundRules(t, h)
 	if !h.notify() || h.pending[RuleSetHeavy] || refreshes != 1 {
 		t.Fatalf("refresh result: pending=%v requests=%d", h.pending, refreshes)
 	}
+}
+
+func TestHeavyExpiryAcrossFailedSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	const saved = `{
+		"old.example.com":{"last":"2026-01-01T10:00:00Z","last_trial":"2026-01-01T10:00:00Z"},
+		"video.example.com":{"class":"heavy","last":"2026-01-01T11:30:00Z"},
+		"old-image.example.com":{"class":"medium","last":"2026-01-01T10:00:00Z"},
+		"image.example.com":{"class":"medium","last":"2026-01-01T12:00:00Z"}
+	}`
+	if err := os.WriteFile(filepath.Join(dir, "heavy.json"), []byte(saved), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	cfg := DefaultHeavyConfig()
+	cfg.TTL, cfg.Poll = time.Hour, time.Millisecond
+	h := NewHeavy(cfg, dir, nil, t.Logf)
+	h.now = func() time.Time { return now }
+	handler := h.ruleHandler()
+	get := func(path string) string {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK {
+			t.Errorf("GET %s: status=%d", path, w.Code)
+		}
+		return w.Body.String()
+	}
+	// The listener can be read before poll starts or any snapshot succeeds.
+	if get("/heavy.txt") != "video.example.com\n" || get("/medium.txt") != "image.example.com\n" {
+		t.Fatalf("unexpected restored lists: %v", h.List())
+	}
+	mockBoundRules(t, h)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reads, puts := 0, 0
+	h.ctl = &Ctl{base: "http://controller.example.com", rt: func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		switch r.Method + " " + r.URL.Path {
+		case "GET /connections":
+			reads++
+			if reads == 2 {
+				now = now.Add(31 * time.Minute) // first PUT succeeded; a new expiry must requeue it
+			}
+			if reads == 4 {
+				cancel() // stop before rediscovery
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "GET /proxies":
+			fmt.Fprintf(w, `{"proxies":{"RM-覆写版本-%d":{}}}`, OverrideVersion)
+		case "PUT /providers/rules/rm-heavy":
+			puts++
+			want := ""
+			if reads == 1 {
+				want = "video.example.com\n"
+			}
+			if got := get("/heavy.txt"); got != want || puts != reads {
+				t.Errorf("gap %d PUT %d: callback=%q, want %q", reads, puts, got, want)
+			}
+			if puts == 2 {
+				w.WriteHeader(http.StatusServiceUnavailable) // retry the empty list on the next gap
+			} else {
+				w.WriteHeader(http.StatusNoContent)
+			}
+		default:
+			t.Errorf("unexpected request during gap: %s %s", r.Method, r.URL.Path)
+			cancel()
+			w.WriteHeader(http.StatusForbidden)
+		}
+		return w.Result(), nil
+	}}
+	h.poll(ctx)
+	if puts != 3 || h.pending[RuleSetHeavy] || !h.pending[RuleSetMedium] || !h.pending[RuleSetDirect] {
+		t.Fatalf("puts=%d pending=%v", puts, h.pending)
+	}
+	restored := NewHeavy(cfg, dir, nil, t.Logf)
+	if len(restored.sites) != 1 || restored.sites["image.example.com"] == nil || restored.trialDue("old.example.com", now) {
+		t.Fatal("expiry did not persist the remaining site and independent trial cooldown")
+	}
+}
+
+func TestHeavyExpiresBeforeRelearning(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), nil, t.Logf)
+	h.now = func() time.Time { return now }
+	h.Observe(nil) // establish baseline
+	const host = "media.example.com"
+	h.sites[host] = &heavySite{Class: ClassHeavy, Last: now.Add(-h.cfg.TTL - time.Second)}
+	if !h.Observe([]ConnInfo{conn("new", host, h.cfg.Medium, "node", "SMART-NEXUS")}) ||
+		len(h.List(ClassMedium)) != 1 || !h.pending[RuleSetHeavy] || !h.pending[RuleSetMedium] {
+		t.Fatalf("fresh medium traffic must not renew expired heavy status: heavy=%v medium=%v pending=%v", h.List(ClassHeavy), h.List(ClassMedium), h.pending)
+	}
+}
+
+func TestTrialRestoresWithoutGoodSnapshot(t *testing.T) {
+	for _, mode := range []string{"malformed", "stalled", "no tick"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			cfg := DefaultHeavyConfig()
+			cfg.Port, cfg.Poll = 0, 10*time.Millisecond
+			if mode == "no tick" {
+				cfg.Poll = time.Hour
+			}
+			h := NewHeavy(cfg, t.TempDir(), nil, t.Logf)
+			const host = "images.example.com"
+			var reads, puts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method + " " + req.URL.Path {
+				case "GET /connections":
+					if reads.Add(1) >= 4 { // stop before controller rediscovery even on failure
+						cancel()
+					}
+					if mode == "stalled" {
+						select {
+						case <-req.Context().Done():
+						case <-ctx.Done():
+						}
+					}
+					fmt.Fprint(w, `{}`)
+				case "GET /proxies":
+					fmt.Fprint(w, `{"proxies":{"RM-覆写版本-24":{}}}`)
+				case "PUT /providers/rules/rm-heavy":
+					if list := h.List(ClassHeavy); len(list) != 1 || list[0] != host {
+						t.Errorf("refresh still excludes the trial host: %v", list)
+					}
+					if puts.Add(1) == 1 && mode == "malformed" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+					cancel()
+				default:
+					t.Errorf("unexpected action: %s %s", req.Method, req.URL.Path)
+					cancel()
+				}
+			}))
+			defer srv.Close()
+			h.ctl = newHTTPCtl(srv.URL, "")
+			h.sites[host] = &heavySite{Class: ClassHeavy, Last: time.Now()}
+			h.trial = transferTrial{host: host, start: time.Now().Add(-transferTrialLimit + 200*time.Millisecond)}
+			mockBoundRules(t, h) // Exercise polling without listening on the production port.
+			h.poll(ctx)
+			if ctx.Err() == context.DeadlineExceeded || h.pending[RuleSetHeavy] || h.trial.host != "" || puts.Load() == 0 ||
+				(mode == "malformed" && puts.Load() != 2) || (mode == "stalled" && reads.Load() == 0) {
+				t.Fatalf("trial was not restored: reads=%d puts=%d pending=%v", reads.Load(), puts.Load(), h.pending)
+			}
+		})
+	}
+}
+
+// Provider tests emulate a bound rule server; constructing Heavy alone must not
+// authorize refreshes, even when configured for the default port.
+func newProviderTestHeavy(t *testing.T, url string, logf func(string, ...any)) *Heavy {
+	t.Helper()
+	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(url, ""), logf)
+	mockBoundRules(t, h)
+	return h
 }
 
 func TestNotifySkipsConflictedProviderAndResumesAfterMarkerRemoval(t *testing.T) {
@@ -250,7 +412,7 @@ func TestNotifySkipsConflictedProviderAndResumesAfterMarkerRemoval(t *testing.T)
 			defer server.Close()
 
 			now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
-			h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+			h := newProviderTestHeavy(t, server.URL, t.Logf)
 			h.now = func() time.Time { return now }
 			h.pending[RuleSetHeavy], h.pending[RuleSetMedium], h.pending[RuleSetDirect] = true, true, true
 			if h.notify() {
@@ -324,7 +486,7 @@ func TestNotifyRechecksConflictBeforeEachProviderPut(t *testing.T) {
 	}))
 	defer server.Close()
 
-	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h := newProviderTestHeavy(t, server.URL, t.Logf)
 	h.pending[RuleSetHeavy], h.pending[RuleSetMedium] = true, true
 	if h.notify() {
 		t.Fatal("a conflict appearing during a refresh batch must make the batch incomplete")
@@ -366,7 +528,7 @@ func TestNotifyStopsBatchIfProviderStateReadFailsBetweenPuts(t *testing.T) {
 	}))
 	defer server.Close()
 
-	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h := newProviderTestHeavy(t, server.URL, t.Logf)
 	h.pending[RuleSetHeavy], h.pending[RuleSetMedium] = true, true
 	if h.notify() {
 		t.Fatal("status read failure between provider PUTs must make the batch incomplete")
@@ -409,7 +571,7 @@ func TestNotifyRechecksDisabledProviderAfterConflictCacheExpires(t *testing.T) {
 	}))
 	defer server.Close()
 
-	h = NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h = newProviderTestHeavy(t, server.URL, t.Logf)
 	h.now = func() time.Time { return now }
 	h.sites["old.example.test"] = &heavySite{Class: ClassHeavy, First: now, Last: now, Hits: 1}
 	if !h.notify() || !h.providerDisabled[RuleSetHeavy] || h.pending[RuleSetHeavy] || proxyReads.Load() != 1 || refreshes.Load() != 0 {
@@ -466,7 +628,7 @@ func TestNotifySkipsAllProvidersWhenContainerMarkerIsPresent(t *testing.T) {
 	defer server.Close()
 
 	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
-	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h := newProviderTestHeavy(t, server.URL, t.Logf)
 	h.now = func() time.Time { return now }
 	h.pending[RuleSetHeavy], h.pending[RuleSetMedium], h.pending[RuleSetDirect] = true, true, true
 	notifyOK := h.notify()
@@ -538,7 +700,7 @@ func TestNotifyFailsClosedUntilConflictAwareOverrideIsLoaded(t *testing.T) {
 					warnings.Add(1)
 				}
 			}
-			h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), logf)
+			h := newProviderTestHeavy(t, server.URL, logf)
 			h.now = func() time.Time { return now }
 			h.pending[RuleSetHeavy] = true
 			if h.notify() || !h.pending[RuleSetHeavy] || proxyReads.Load() != 1 || refreshes.Load() != 0 || warnings.Load() != 1 {
@@ -589,7 +751,7 @@ func TestNotifyFailsClosedIfProviderStateBecomesUnavailableBeforeRefresh(t *test
 	}))
 	defer server.Close()
 
-	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h := newProviderTestHeavy(t, server.URL, t.Logf)
 	h.pending[RuleSetHeavy] = true
 	if !h.notify() || proxyReads.Load() != 2 || refreshes.Load() != 1 || h.pending[RuleSetHeavy] {
 		t.Fatalf("initial known state should allow the pending refresh: pending=%v reads=%d refreshes=%d", h.pending, proxyReads.Load(), refreshes.Load())
@@ -618,7 +780,7 @@ func TestNotifyFailsClosedWhenProviderMarkerStateIsUnavailable(t *testing.T) {
 	}))
 	defer server.Close()
 
-	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h := newProviderTestHeavy(t, server.URL, t.Logf)
 	h.pending[RuleSetHeavy] = true
 	if h.notify() || !h.pending[RuleSetHeavy] || refreshes.Load() != 0 {
 		t.Fatalf("provider status failure must fail closed: pending=%v refreshes=%d", h.pending, refreshes.Load())
@@ -641,7 +803,7 @@ func TestNotifyFailsClosedOnMalformedProviderStatusJSON(t *testing.T) {
 	}))
 	defer server.Close()
 
-	h := NewHeavy(DefaultHeavyConfig(), t.TempDir(), newHTTPCtl(server.URL, ""), t.Logf)
+	h := newProviderTestHeavy(t, server.URL, t.Logf)
 	h.pending[RuleSetHeavy] = true
 	if h.notify() || !h.pending[RuleSetHeavy] || refreshes.Load() != 0 {
 		t.Fatalf("malformed status response containing a valid v24 prefix must fail closed: pending=%v refreshes=%d", h.pending, refreshes.Load())
@@ -715,7 +877,7 @@ func TestHeavyCapacityWithFutureAndEqualTimes(t *testing.T) {
 
 func TestHeavyLoadNullSite(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "heavy.json"), []byte(`{"bad.example":null}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "heavy.json"), []byte(`{"bad.example":null,"missing.example":{"class":"heavy"}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	h := NewHeavy(DefaultHeavyConfig(), dir, nil, t.Logf)

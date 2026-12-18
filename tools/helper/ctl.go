@@ -403,10 +403,14 @@ func (c ConnInfo) Start() time.Time {
 
 // Connections：当前所有连接。缺失或损坏的快照不是“所有连接都已关闭”。
 func (c *Ctl) Connections() ([]ConnInfo, error) {
+	return c.connectionsContext(context.Background())
+}
+
+func (c *Ctl) connectionsContext(ctx context.Context) ([]ConnInfo, error) {
 	var v struct {
 		Connections json.RawMessage `json:"connections"`
 	}
-	if err := c.do("GET", "/connections", nil, &v); err != nil {
+	if err := c.doContext(ctx, "GET", "/connections", nil, &v); err != nil {
 		return nil, err
 	}
 	if len(v.Connections) == 0 {
@@ -447,7 +451,11 @@ func (c *Ctl) TunEnabled() (bool, error) {
 
 // CloseConnection：关掉一条连接（DELETE /connections/<id>）。
 func (c *Ctl) CloseConnection(id string) error {
-	return c.do("DELETE", "/connections/"+url.PathEscape(id), nil, nil)
+	return c.closeConnectionContext(context.Background(), id)
+}
+
+func (c *Ctl) closeConnectionContext(ctx context.Context, id string) error {
+	return c.doContext(ctx, "DELETE", "/connections/"+url.PathEscape(id), nil, nil)
 }
 
 // CheckProxy：让内核马上测一次这个代理（GET /proxies/<name>/delay），成功后它会被标成可用。

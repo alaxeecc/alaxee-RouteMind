@@ -16,7 +16,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -28,6 +27,9 @@ import (
 	"sync"
 	"time"
 )
+
+// The embedded override always fetches its three lists from this port.
+const overridePort = 47891
 
 const (
 	RuleSetHeavy  = "rm-heavy"
@@ -55,7 +57,7 @@ type HeavyConfig struct {
 }
 
 func DefaultHeavyConfig() HeavyConfig {
-	return HeavyConfig{Port: 47891, Window: 2 * time.Minute, Bytes: 20 << 20, Medium: 3 << 20, Poll: 2 * time.Second, TTL: 14 * 24 * time.Hour, Max: 300, Guard: DefaultGuardConfig()}
+	return HeavyConfig{Port: overridePort, Window: 2 * time.Minute, Bytes: 20 << 20, Medium: 3 << 20, Poll: 2 * time.Second, TTL: 14 * 24 * time.Hour, Max: 300, Guard: DefaultGuardConfig()}
 }
 
 type heavySite struct {
@@ -79,6 +81,7 @@ type Heavy struct {
 	ctl  *Ctl
 
 	mu                  sync.Mutex
+	rules               *ruleListener // 只有本实例绑定了覆写的固定端口才设置，由 mu 保护
 	web                 map[string]webTrend
 	webReturns          int
 	trial               transferTrial
@@ -141,9 +144,12 @@ func NewHeavy(cfg HeavyConfig, dir string, ctl *Ctl, logf func(string, ...any)) 
 		if h.sites == nil {
 			h.sites = map[string]*heavySite{}
 		}
-		// 本地文件可能损坏或含 null 条目，不能让读取列表或淘汰时解引用空指针。
+		// 试用冷却独立于分档有效期；磁盘上缺少命中时间的记录不能恢复。
 		for k, site := range h.sites {
-			if site == nil {
+			if site != nil {
+				h.rememberTrial(k, site.LastTrial)
+			}
+			if site == nil || site.Last.IsZero() {
 				delete(h.sites, k)
 				h.dirty = true
 			}
@@ -176,13 +182,42 @@ func (h *Heavy) save() {
 	}
 }
 
+func (s *heavySite) expired(now time.Time, ttl time.Duration) bool {
+	return !s.Last.IsZero() && now.Sub(s.Last) > ttl
+}
+
+// 只有轮询方清理记录、排队刷新。快照缺失不影响按最后命中时间淘汰。
+func (h *Heavy) expireSitesLocked(now time.Time) bool {
+	changed := false
+	for key, s := range h.sites {
+		if s.expired(now, h.cfg.TTL) {
+			delete(h.sites, key)
+			h.markChanged(s.class())
+			h.dirty, changed = true, true
+			if h.logf != nil {
+				h.logf("%s 已经 %d 天没大量下载了，移出列表", key, int(h.cfg.TTL.Hours()/24))
+			}
+		}
+	}
+	return changed
+}
+
 // List：某一档的规则集内容（一行一个，mihomo domain 格式：「+.example.com」= 它和所有子域名）。
 // class 为空时返回全部。
 func (h *Heavy) List(class ...string) []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	out := make([]string, 0, len(h.sites))
+	if len(h.sites) == 0 {
+		return out
+	}
+	// 启动后第一次快照前、两次轮询之间都可能回读。只过滤，不能抢先删除，
+	// 否则轮询方会漏掉应通知内核的列表变化。
+	now := h.now()
 	for k, s := range h.sites {
+		if s.expired(now, h.cfg.TTL) {
+			continue
+		}
 		if k == h.trial.host && s.class() == ClassHeavy {
 			continue // temporary original-path sample, not a permanent demotion
 		}
@@ -247,6 +282,8 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 	now := h.now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	// 先淘汰，再用本轮流量重新归档，不能让新命中续上已经过期的旧档位。
+	expired := h.expireSitesLocked(now)
 	h.shadow.observe(now, conns)
 	gChanged, bans, kill := h.guardObserve(conns, now)
 	if h.slowTransfers(now, conns) {
@@ -279,7 +316,7 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 	h.prev = next
 	h.heavyRebaseline = false
 
-	changed := gChanged
+	changed := gChanged || expired
 	for key, ss := range h.samples {
 		var sum int64
 		kept := ss[:0]
@@ -314,6 +351,9 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 				h.markChanged(ClassHeavy)
 				changed = true
 			}
+			if a := h.avoid[key]; a != nil && a.LastTrial.After(h.sites[key].LastTrial) {
+				h.sites[key].LastTrial = a.LastTrial
+			}
 			h.dirty = true
 		case h.cfg.Medium > 0 && sum >= h.cfg.Medium:
 			if s, ok := h.sites[key]; ok {
@@ -328,14 +368,6 @@ func (h *Heavy) Observe(conns []ConnInfo) bool {
 				h.dirty = true
 				changed = true
 			}
-		}
-	}
-	for key, s := range h.sites {
-		if now.Sub(s.Last) > h.cfg.TTL {
-			delete(h.sites, key)
-			h.logf("%s 已经 %d 天没大量下载了，移出列表", key, int(h.cfg.TTL.Hours()/24))
-			h.markChanged(s.class())
-			changed = true
 		}
 	}
 	maxSites := h.cfg.Max
@@ -389,6 +421,7 @@ func guardClosable(ids []string, conns []ConnInfo) []string {
 func (h *Heavy) act(conns []ConnInfo, refreshed bool) {
 	h.mu.Lock()
 	kill, bans := h.toKill, h.toBan
+	rules, ctl := h.rules, h.ctl
 	h.toKill, h.toBan = nil, nil
 	until := map[string]time.Time{}
 	for _, n := range bans {
@@ -401,10 +434,15 @@ func (h *Heavy) act(conns []ConnInfo, refreshed bool) {
 		}
 	}
 	// 列表刷新失败时不要为了让连接重试而关闭它；不延后执行，避免对旧连接做迟到的操作。
-	if refreshed {
-		for _, id := range guardClosable(kill, conns) {
-			_ = h.ctl.CloseConnection(id)
+	if !refreshed || rules == nil || ctl == nil || len(kill) == 0 {
+		return
+	}
+	for _, id := range guardClosable(kill, conns) {
+		// 监听可能在上一次 DELETE 期间失效。取消在途请求，丢弃同批剩余 ID。
+		if rules.ctx.Err() != nil {
+			return
 		}
+		_ = ctl.closeConnectionContext(rules.ctx, id)
 	}
 }
 
@@ -514,7 +552,22 @@ func (h *Heavy) syncProviderConflicts(now time.Time) (known bool, blockedPending
 }
 
 // notify：通知内核重读变了的规则集；返回本轮所有通知是否成功（成功也不证明目标一定改路）。
-func (h *Heavy) notify() bool {
+func (h *Heavy) notify() bool { return h.notifyRules("") }
+
+func (h *Heavy) activeRules() *ruleListener {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.rules == nil || h.rules.ctx.Err() != nil {
+		return nil
+	}
+	return h.rules
+}
+
+func (h *Heavy) notifyRules(only string) bool {
+	rules := h.activeRules()
+	if rules == nil {
+		return false
+	}
 	known, blockedPending := h.syncProviderConflicts(h.now())
 	if !known {
 		return false
@@ -523,7 +576,7 @@ func (h *Heavy) notify() bool {
 	h.mu.Lock()
 	var names []string
 	for n, p := range h.pending {
-		if !p {
+		if !p || (only != "" && n != only) {
 			continue
 		}
 		if h.providerDisabled[n] {
@@ -534,13 +587,12 @@ func (h *Heavy) notify() bool {
 		}
 		names = append(names, n)
 	}
-	ctl := h.ctl
 	h.mu.Unlock()
 	sort.Strings(names)
-	if ctl == nil && len(names) > 0 {
-		return false
-	}
 	for _, name := range names {
+		if rules.ctx.Err() != nil {
+			return false
+		}
 		// A controller reload can race a multi-provider refresh batch. Re-read the
 		// active override immediately before each PUT, not just once at batch start.
 		known, blocked := h.syncProviderConflicts(h.now())
@@ -551,21 +603,33 @@ func (h *Heavy) notify() bool {
 			allOK = false
 		}
 		h.mu.Lock()
+		if h.rules != rules || rules.ctx.Err() != nil {
+			h.mu.Unlock()
+			return false
+		}
 		if !h.pending[name] || h.providerDisabled[name] {
 			h.mu.Unlock()
 			continue
 		}
-		ctl = h.ctl
-		h.mu.Unlock()
+		ctl := h.ctl
 		if ctl == nil {
-			allOK = false
-			continue
+			h.mu.Unlock()
+			return false
 		}
+		// Register before Close can detach the listener. The core needs a live
+		// socket and an unlocked mu to read the list before it answers the PUT.
+		rules.refreshes.Add(1)
+		h.mu.Unlock()
 		err := ctl.RefreshRuleProvider(name)
+		rules.refreshes.Done()
+		h.mu.Lock()
+		if h.rules != rules || rules.ctx.Err() != nil {
+			h.mu.Unlock()
+			return false // A late response must not clear the requeued lists.
+		}
 		if err != nil {
 			allOK = false
 		}
-		h.mu.Lock()
 		switch {
 		case err == nil:
 			h.pending[name] = false
@@ -584,7 +648,7 @@ func (h *Heavy) notify() bool {
 		}
 		h.mu.Unlock()
 	}
-	return allOK
+	return allOK && h.activeRules() == rules
 }
 
 func writeRuleList(w http.ResponseWriter, list []string) {
@@ -624,30 +688,123 @@ func (h *Heavy) ruleHandler() http.Handler {
 	return mux
 }
 
-func (h *Heavy) serve(ctx context.Context) {
+type ruleListener struct {
+	net.Listener
+	h         *Heavy
+	ctx       context.Context // lifetime of Guard requests, not in-flight provider reads
+	cancel    context.CancelFunc
+	release   func()
+	refreshes sync.WaitGroup
+}
+
+func (h *Heavy) bindRules(ctx context.Context, ln net.Listener, release func()) *ruleListener {
+	ctx, cancel := context.WithCancel(ctx)
+	rules := &ruleListener{Listener: ln, h: h, ctx: ctx, cancel: cancel, release: release}
+	h.mu.Lock()
+	h.rules = rules
+	h.mu.Unlock()
+	return rules
+}
+
+// Both cancellation and Serve's deferred Close (including accept errors) arrive
+// here. Detach under the same lock as Add, then drain without blocking handlers.
+func (ln *ruleListener) Close() error {
+	h := ln.h
+	h.mu.Lock()
+	if h.rules == ln {
+		ln.cancel()
+		h.rules = nil
+		ln.release()
+		h.markAllPendingLocked()
+	}
+	h.mu.Unlock()
+	ln.refreshes.Wait()
+	return ln.Listener.Close()
+}
+
+// The process must outlive any provider read already in flight. Signal completion
+// even if binding fails; polling and unrelated download actions run separately.
+func (h *Heavy) startRules(ctx context.Context) <-chan struct{} {
 	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(h.cfg.Port))
 	if err != nil {
-		h.logf("大流量网站列表：端口 %d 被占用（%v），内核会继续用上次的列表", h.cfg.Port, err)
-		return
+		h.logf("规则列表端口 %d 监听失败（%v），暂停主动刷新，请检查端口冲突", h.cfg.Port, err)
+		stopped := make(chan struct{})
+		close(stopped)
+		return stopped
 	}
-	srv := &http.Server{Handler: h.ruleHandler(), ReadHeaderTimeout: 5 * time.Second}
+	if h.cfg.Port == overridePort {
+		release, err := signalOverrideReady()
+		if err != nil {
+			h.logf("无法发布覆写就绪标志，面板将禁用地址复制：%v", err)
+		}
+		ln = h.bindRules(ctx, ln, release)
+	} else {
+		h.logf("规则列表使用自定义端口 %d，暂停主动刷新指向 %d 的规则集", h.cfg.Port, overridePort)
+	}
+	return h.serveRules(ctx, ln)
+}
+
+func (h *Heavy) serveRules(ctx context.Context, ln net.Listener) <-chan struct{} {
+	stopped := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		_ = srv.Close()
+		defer close(stopped)
+		srv := &http.Server{Handler: h.ruleHandler(), ReadHeaderTimeout: 5 * time.Second}
+		// Server.Close holds the lock needed to accept the core's callback.
+		// Close the listener directly and let in-flight PUTs finish first.
+		stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
+		defer stop()
+		defer srv.Close()
+		if err := srv.Serve(ln); err != nil && ctx.Err() == nil {
+			h.logf("规则列表服务停止，暂停主动刷新：%v", err)
+		}
 	}()
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		h.logf("大流量网站列表服务停止：%v", err)
+	return stopped
+}
+
+// The trial deadline also bounds the wait for a tick and a stalled snapshot.
+// Only the polling loop changes the trial or refreshes the provider.
+func (h *Heavy) nextSnapshot(ctx context.Context, ticks <-chan time.Time) ([]ConnInfo, error) {
+	h.mu.Lock()
+	trial, ctl := h.trial, h.ctl
+	h.mu.Unlock()
+	if trial.host != "" {
+		limit, cancel := context.WithTimeout(ctx, trial.start.Add(transferTrialLimit).Sub(h.now()))
+		defer cancel()
+		select {
+		case <-limit.Done():
+		case <-ticks:
+			return ctl.connectionsContext(limit) // on timeout, take the normal gap/restore path
+		}
+		if ctx.Err() == nil {
+			h.mu.Lock()
+			h.endTrial()
+			h.mu.Unlock()
+			h.notifyRules(RuleSetHeavy)
+		}
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-ticks:
+		return ctl.connectionsContext(ctx)
 	}
 }
 
-func (h *Heavy) Run(ctx context.Context) {
-	go h.serve(ctx)
+func (h *Heavy) markAllPending() {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.markAllPendingLocked()
+}
+
+func (h *Heavy) markAllPendingLocked() {
 	// 关闭助手直连时也刷新，清除旧版本缓存的直连列表。
 	h.markPendingLocked(RuleSetDirect)
 	h.markPendingLocked(RuleSetHeavy)
-	h.markPendingLocked(RuleSetMedium) // 启动时通知一次：内核可能比助手先启动，取列表失败过
-	h.mu.Unlock()
+	h.markPendingLocked(RuleSetMedium)
+}
+
+func (h *Heavy) poll(ctx context.Context) {
+	h.markAllPending() // 内核可能比助手先启动，取列表失败过
 	if n := len(h.List()); n > 0 {
 		h.logf("已记住的网站：大流量 %d 个，均衡 %d 个", len(h.List(ClassHeavy)), len(h.List(ClassMedium)))
 	}
@@ -656,15 +813,17 @@ func (h *Heavy) Run(ctx context.Context) {
 	t := time.NewTicker(h.cfg.Poll)
 	defer t.Stop()
 	for {
-		select {
-		case <-ctx.Done():
+		conns, err := h.nextSnapshot(ctx, t.C)
+		if ctx.Err() != nil {
 			h.save()
 			return
-		case <-t.C:
 		}
-		conns, err := h.ctl.Connections()
 		if err != nil {
-			h.observationGap()
+			// Abort the trial on the first gap. Retry a failed restore even
+			// when /connections remains unavailable; never act on stale rows.
+			if h.observationGap() {
+				h.notifyRules(RuleSetHeavy)
+			}
 			if h.Direct != nil {
 				h.Direct.observationGap()
 			}

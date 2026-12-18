@@ -1,4 +1,4 @@
-// RouteMind v24.1
+// RouteMind v24.2
 //
 // 安装（v22 起）：Clash Party「覆写」页顶部「输入覆写 URL」粘贴 http://127.0.0.1:47891/RouteMind.js → 导入 → 打开「全局启用」，
 //   旧的覆写关掉「全局启用」。以后助手升级、status.txt 提示覆写需要更新时，在这张卡片上点一下刷新按钮即可。
@@ -114,11 +114,23 @@ function main(config) {
   const OVERRIDE_VERSION = 24
   const PROVIDER_CONFLICT_PREFIX = 'RM-RouteMind-ProviderConflict-'
   const ROUTEMIND_CONFLICT_MARKERS = ['all', 'rm-heavy', 'rm-medium', 'rm-direct'].map(name => PROVIDER_CONFLICT_PREFIX + name)
+  // v24.1 的标记只有 DIRECT。沿用组名，让旧卡片后执行时也能覆盖新标记。
+  const versionName = 'RM-覆写版本-' + OVERRIDE_VERSION
+  const revision = ['DIRECT', 'REJECT']
+  let legacyMarker = false
   for (let i = groups.length - 1; i >= 0; i--) {
-    const name = groups[i] && groups[i].name
-    if (typeof name === 'string' && (/^RM-覆写版本-\d+$/.test(name) || ROUTEMIND_CONFLICT_MARKERS.includes(name))) groups.splice(i, 1)
+    const g = groups[i]
+    if (!g || typeof g.name !== 'string') continue
+    if (/^RM-覆写版本-\d+$/.test(g.name)) {
+      if (g.name !== versionName || !Array.isArray(g.proxies) || g.proxies.length !== revision.length ||
+          revision.some((name, j) => g.proxies[j] !== name)) legacyMarker = true
+    } else if (!ROUTEMIND_CONFLICT_MARKERS.includes(g.name)) continue
+    groups.splice(i, 1)
   }
-  groups.push({ name: 'RM-覆写版本-' + OVERRIDE_VERSION, type: 'select', proxies: ['DIRECT'], hidden: true })
+  // 已有的竞速规则不会重排；旧卡片先执行时不能把旧规则误报为已升级。
+  const staleRace = legacyMarker && rules.some(r => typeof r === 'string' && /,网页竞速$/.test(r))
+  groups.push({ name: versionName, type: 'select', proxies: staleRace ? ['DIRECT'] : revision, hidden: true })
+  if (staleRace) log('检测到旧覆写生成的竞速规则，请关闭重复的 RouteMind.js 卡片，从原始配置重载')
   const markProviderConflict = (name) => {
     const marker = PROVIDER_CONFLICT_PREFIX + name
     if (!hasGroup(marker)) groups.push({ name: marker, type: 'select', proxies: ['DIRECT'], hidden: true })
@@ -275,15 +287,16 @@ function main(config) {
   if (raceOK && fallback === base && !tail.some((r) => typeof r === 'string' && /^AND,\(\(NETWORK,TCP\),\(DST-PORT,443\)\),/.test(r))) {
     head.push('AND,((NETWORK,TCP),(DST-PORT,443)),' + RACE.group)
   }
-  // 保留输入规则的原有顺序：自动规则置于可识别的通用 fallback 前，通常在具体既有规则之后。
-  // 未识别的宽规则仍保持原位，可能遮蔽自动规则；对旧覆写输出不猜来源、不删除或重排。
-  const isGenericFallback = (r) => {
-    if (typeof r !== 'string') return false
-    const s = r.trim()
-    return isTerminalFallback(s) || /^GEOSITE,geolocation-!cn,/i.test(s)
-  }
-  const fallbackIndex = tail.findIndex(isGenericFallback)
-  tail.splice(fallbackIndex < 0 ? tail.length : fallbackIndex, 0, ...head)
+  // A foreign-domain rule is not a generic fallback if it selects a
+  // different group, or if placing a broad TCP rule here would shadow
+  // later explicit exceptions (e.g. GEOIP,CN,DIRECT).
+  const terminal = tail.findIndex(isTerminalFallback)
+  let insert = terminal < 0 ? tail.length : terminal
+  const last = tail[insert - 1]
+  if (typeof last === 'string' && /^GEOSITE,geolocation-!cn,/i.test(last.trim()) &&
+      last.trim().split(',').length === 3 && last.trim().split(',')[2].trim() === fallback &&
+      fallback !== 'DIRECT' && hasGroup(fallback)) insert--
+  tail.splice(insert, 0, ...head)
   if (rulesAreArray) {
     config.rules = tail
     if (rules.some((r) => typeof r === 'string' && /^DOMAIN-SUFFIX,googlevideo\.com,/i.test(r))) {

@@ -127,7 +127,7 @@ func TestMagpieCore(t *testing.T) {
 		nodes[name] = n
 		ports[name] = srv.Listener.Addr().(*net.TCPAddr).Port
 	}
-	input, err := json.Marshal(map[string]any{"nodes": ports, "cert": string(cert), "script": magpieJS})
+	input, err := json.Marshal(map[string]any{"nodes": ports, "cert": string(cert), "script": magpieJS, "override": overrideJS})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,9 +166,17 @@ func TestMagpieCore(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	base, err := ctl.BaseProxies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !overrideRevisionCurrent(base) {
+		t.Fatal("Smart did not expose the v24.2 marker to the helper")
+	}
+	t.Log("Smart returned the embedded RouteMind.js v24.2 marker")
 	e := testEngine(t, time.Now())
 	e.logf = t.Logf
-	e.cfg.LatencyURL = origin.URL + "/probe" // isolated bootstrap, never a public endpoint
+	e.cfg.aiBootstrapURL = origin.URL + "/probe" // isolated bootstrap, never a public endpoint
 	e.setController(ctl)
 	panel := func(state string) {
 		t.Helper()
@@ -379,7 +387,7 @@ func TestMagpieCore(t *testing.T) {
 		}
 		e.learning.observe(clock, rows)
 	}
-	if x := e.learning.get(openai, clock); x.origin != "https://example.com/" || x.node != "openai" {
+	if x := e.learning.get(openai, clock); x.origin != "https://example.com/" || x.exit.Name != "openai" {
 		t.Fatal("did not learn the loopback fixture's destination on the OpenAI inlet")
 	}
 	before = nodes["openai"].relay.Load()
@@ -407,6 +415,16 @@ func TestMagpieCore(t *testing.T) {
 		t.Fatal("learning interrupted the stream")
 	}
 	t.Log("automatic target: bootstrap, actual connection metadata, relay probe and uninterrupted stream verified")
+	clock = clock.Add(6 * time.Minute)
+	if err := ctl.Select(openai+aiAuto, "REJECT"); err != nil {
+		t.Fatal(err)
+	}
+	e.checkAI(ctx, ctl, health)
+	if h := health[openai]; h == nil || !h.pool.route.bootstrap || h.pool.route.current != "openai" {
+		t.Fatal("idle pin did not recover through fresh neutral verification")
+	}
+	request(47899, origin.URL, "openai")
+	t.Log("idle pin: restored automatic routing after six minutes without learning traffic")
 	if edge != nil {
 		edge.resume(t, "switched")
 		edge.checkpoint(t, "after-switch")
