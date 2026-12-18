@@ -177,13 +177,12 @@ func TestHelperProcesses(t *testing.T) {
 			runProcessImage(t, dst, dataDir(), "--run")
 			checkProcessInstall(t, legacy, current, "busy", "24.10")
 			candidate := current
-			wantErr := errors.New("test registration failure")
+			registrationErr := errors.New("test registration failure")
 			if stage == "start" {
 				candidate = filepath.Join(t.TempDir(), "invalid.exe")
 				if err := os.WriteFile(candidate, []byte("not a PE image"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				wantErr = syscall.Errno(193) // ERROR_BAD_EXE_FORMAT from CreateProcess
 			}
 			// Fail at the registration boundary, never change login settings.
 			register := func(string) error {
@@ -191,11 +190,18 @@ func TestHelperProcesses(t *testing.T) {
 					t.Fatal("invalid candidate reached registration")
 				}
 				checkProcessInstall(t, current, legacy, "live", Version)
-				return wantErr
+				return registrationErr
 			}
 			err := replaceHelper(candidate, dst, mutexName, startHelper, register, stopRunning)
-			if !errors.Is(err, wantErr) {
-				t.Fatalf("expected %v, got %v", wantErr, err)
+			if stage == "start" {
+				// CreateProcess can report bad format (193) or machine mismatch (216).
+				var launch *os.PathError
+				if !errors.As(err, &launch) || launch.Op != "fork/exec" || launch.Path != dst ||
+					(!errors.Is(launch.Err, syscall.Errno(193)) && !errors.Is(launch.Err, syscall.Errno(216))) {
+					t.Errorf("expected Windows to reject the invalid installed image, got %v", err)
+				}
+			} else if !errors.Is(err, registrationErr) {
+				t.Errorf("expected %v, got %v", registrationErr, err)
 			}
 			checkProcessInstall(t, legacy, current, "busy", "24.10")
 		})
