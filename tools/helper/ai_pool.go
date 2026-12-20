@@ -19,6 +19,25 @@ const (
 	aiProbe = "-检测"
 )
 
+// Stable, unauthenticated HTTPS endpoints for generic reachability. None of
+// them depends on a learned target, so a first-use or new domain is ranked
+// immediately. Expected statuses are explicit; a mismatch is not a transport
+// failure (see aiDelayExpected). Lanes rotate across the list so multiple
+// independent HTTPS services contribute to the score.
+type aiProbeEndpoint struct {
+	url string
+	// expect204 requires the exact 204 No Content body of a generate_204
+	// endpoint; false accepts any 2xx, 404 or 405, which suits plain files.
+	expect204 bool
+}
+
+var defaultAIGenericProbes = []aiProbeEndpoint{
+	{"https://www.gstatic.com/generate_204", true},
+	{"https://clients3.google.com/generate_204", true},
+	{"https://www.cloudflare.com/robots.txt", false},
+	{"https://www.microsoft.com/robots.txt", false},
+}
+
 // Identity for ranking and for reading legacy v2 approvals.
 type aiCandidate struct {
 	Name     string `json:"name"`
@@ -216,7 +235,7 @@ func (c *Ctl) poolDelay(ctx context.Context, slot, name, target string, bootstra
 	if !pinned() {
 		return aiResult{why: "检测通道状态已变化"}
 	}
-	return aiResult{delay, known, why}
+	return aiResult{delay: delay, known: known, why: why}
 }
 
 // Reports are local, short-lived observations, not diagnoses of user requests.
@@ -245,7 +264,12 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 		}
 	}
 	active := func() bool { return ctx.Err() == nil && !e.paused() && e.controller() == ctl }
+	endpoints := e.cfg.aiGenericProbes
+	if len(endpoints) == 0 {
+		endpoints = defaultAIGenericProbes
+	}
 	now := e.now()
+	e.feedFlowEvidence(service, r, h)
 	probeCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	choice, result := h.choose(probeCtx, r, now, func(call context.Context, lane int, name string) aiResult {
@@ -260,20 +284,42 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 			return aiResult{}
 		}
 		slot := probeSlot(service, lane)
-		res := ctl.poolDelay(call, slot, name, r.target, r.bootstrap)
+		// Generic reachability is the primary signal for every node, available
+		// before any target is learned. Rotate endpoints by lane so multiple
+		// independent HTTPS services contribute to the score.
+		generic := endpoints[lane%len(endpoints)]
+		g := ctl.poolDelay(call, slot, name, generic.url, generic.expect204)
+		res := aiResult{knownGeneric: g.known, genericDelay: g.delay}
+		// rejected means an anonymous probe got an unexpected HTTP status;
+		// it is inconclusive, never a transport failure.
+		rejected := !g.known && g.why == aiUnexpected
+		// The learned target is an extra weighted signal, never the only one.
+		// Probe it for every node every round so target evidence never depends
+		// on the generic outcome; an unexpected status is inconclusive, not a
+		// transport failure (see mergeProbe).
+		if r.target != "" && !r.bootstrap && r.source != "ambiguous" {
+			t := ctl.poolDelay(call, slot, name, r.target, false)
+			res = mergeProbe(g, t)
+			res.knownGeneric, res.genericDelay = g.known, g.delay
+			rejected = !t.known && t.why == aiUnexpected
+		} else {
+			res.delay, res.known, res.why = g.delay, g.known, g.why
+		}
 		// Coming back from a manual pin, an authenticated relay may reject
 		// anonymous HEAD. Only re-test the recently observed, eligible node;
-		// never treat the HTTP rejection itself as positive API evidence.
-		if r.current == "REJECT" && name == r.prefer && res.why == aiUnexpected && e.observedExit(service, r, name) {
+		// never treat the HTTP rejection itself as positive API evidence, and
+		// never score the provisional check.
+		if r.current == "REJECT" && name == r.prefer && rejected && !(res.known && res.delay == 0) && e.observedExit(service, r, name) {
 			if neutral := ctl.poolDelay(call, slot, name, e.cfg.aiBootstrapURL, true); neutral.passed() {
-				neutral.why = aiProvisional
-				return neutral
+				return aiResult{delay: neutral.delay, known: true, why: aiProvisional, knownTransfer: true}
 			}
 		}
 		if name == r.current && r.source == "ambiguous" {
 			return aiResult{why: "多个目标同时活跃，保留当前出口"}
 		}
-		if name == r.current && res.known && !res.passed() && e.recentAITransfer(service, r) {
+		// In-flight transfers are protected from probe noise, but metadata
+		// evidence of stalled new connections overrides the protection.
+		if name == r.current && res.known && !res.passed() && !h.flowDemoted(r.current, now) && e.recentAITransfer(service, r) {
 			return aiResult{why: "检测失败，但专线仍在接收数据"}
 		}
 		return res
@@ -289,10 +335,10 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 	}
 	source := r.source
 	why := result.why
-	if why == aiProvisional && !e.observedExit(service, r, choice) {
+	if result.knownTransfer && choice == r.current && !e.observedExit(service, r, choice) {
 		return nil
 	}
-	if choice != "" && choice != "REJECT" && r.current != "REJECT" && e.recentAITransfer(service, r) {
+	if choice != "" && choice != "REJECT" && r.current != "REJECT" && !h.flowDemoted(r.current, now) && e.recentAITransfer(service, r) {
 		choice, h.fails, why = "", 0, "检测失败，但专线仍在接收数据"
 	}
 	if r.source == "bootstrap" && r.current != "REJECT" && choice == "" && why == "" && now.Sub(h.started) >= 3*time.Minute {
@@ -301,12 +347,18 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 	if choice == "" && r.current == "REJECT" && why == "" {
 		why = "首轮检测未完成"
 	}
+	if len(r.nodes) == 0 && r.current != "REJECT" {
+		why = "当前节点池不可用"
+	}
+	if len(r.nodes) == 0 && r.current == "REJECT" {
+		why = "当前节点池无可用节点"
+	}
 	if choice != "" {
 		if ctl.Select(service+aiAuto, choice) != nil {
 			why = "智能出口写入失败"
 		} else {
 			h.route.current, h.fails = choice, 0
-			if choice != "REJECT" && why != aiProvisional {
+			if choice != "REJECT" && !result.knownTransfer {
 				why = ""
 			}
 			e.logf("AI %s：智能优选已更新，%d 个节点，拒绝连接 %t", service, len(r.nodes), choice == "REJECT")
