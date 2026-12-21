@@ -210,7 +210,7 @@ func TestGuardDoesNotCloseWhenRuleRefreshFails(t *testing.T) {
 			var closed int
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet && r.URL.Path == "/proxies" {
-					_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-24":{}}}`))
+					_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-25":{}}}`))
 					return
 				}
 				if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/providers/rules/") {
@@ -267,7 +267,7 @@ func TestGuardDoesNotCloseWhenConflictedProviderCannotBeRefreshed(t *testing.T) 
 			var refreshes, closed int
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet && r.URL.Path == "/proxies" {
-					_, _ = fmt.Fprintf(w, `{"proxies":{"RM-覆写版本-24":{},"RM-RouteMind-ProviderConflict-%s":{}}}`, tc.provider)
+					_, _ = fmt.Fprintf(w, `{"proxies":{"RM-覆写版本-25":{},"RM-RouteMind-ProviderConflict-%s":{}}}`, tc.provider)
 					return
 				}
 				if r.Method == http.MethodPut && r.URL.Path == "/providers/rules/"+tc.provider {

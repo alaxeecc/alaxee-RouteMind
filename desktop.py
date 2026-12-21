@@ -26,8 +26,8 @@ import updater
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
 FONT = 'Microsoft YaHei UI'
-VERSION = '24.11'
-AB_VERSIONS = ('24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', '24.10', VERSION)
+VERSION = '25.0'
+AB_VERSIONS = ('24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', '24.10', '24.11')
 PAUSE_VERSIONS = ('24.1', *AB_VERSIONS)
 
 
@@ -78,17 +78,17 @@ def helper_status():
     return f'助手报告 {stamp}    ·    暂无网页握手对比'
 
 
-OVERRIDE_MAJOR = 24
-OVERRIDE_REVISION = f'v{OVERRIDE_MAJOR}.2'
+OVERRIDE_MAJOR = 25
+OVERRIDE_REVISION = f'v{OVERRIDE_MAJOR}'
 OVERRIDE_REFRESH = '覆写需要更新：请在 Clash Party「覆写」页刷新 RouteMind.js 卡片（右上角圆形箭头）。'
 
 
 def override_version(proxies):
     versions = [int(key.split('-')[-1]) for key in proxies if re.fullmatch('RM-覆写版本-[1-9][0-9]*', key)]
-    # v24.1 only exposed DIRECT. Multiple versions cannot confirm a clean upgrade.
+    # 单一 v25 标记且形状为 DIRECT；多个版本不能确认已干净升级。
     group = proxies.get(f'RM-覆写版本-{OVERRIDE_MAJOR}')
     if (versions == [OVERRIDE_MAJOR] and isinstance(group, dict) and group.get('type') == 'Selector'
-            and group.get('hidden') is True and group.get('all') == ['DIRECT', 'REJECT']):
+            and group.get('hidden') is True and group.get('all') == ['DIRECT']):
         return OVERRIDE_REVISION
     return f'v{min(versions)}' if versions else ''
 
@@ -906,16 +906,15 @@ class Diagnostic(tk.Toplevel):
         if probes:
             activity = f'检测到 {probes} 条测速连接。可在主面板暂停测速后复测。'
         self.activity.config(text=activity)
-        race = panel.proxies.get('网页竞速', {})
         if not running() or installed() != VERSION:
             guide = f'请在助手管理中升级并启动 {VERSION}，以便将对照请求排除在日常统计之外。'
-        elif panel.marker != OVERRIDE_REVISION or 'RM-竞速入口' not in panel.proxies or not race:
-            guide = override_warning(panel.marker) or f'网页竞速未启用。请检查 {OVERRIDE_REVISION} 覆写和原兜底组。'
-        elif mode != 'rule' or race.get('now') != 'RM-竞速入口':
-            guide = '当前未处于规则模式或网页竞速已回退，无法代表正常竞速路径。'
+        elif panel.marker != OVERRIDE_REVISION:
+            guide = override_warning(panel.marker) or f'请检查 {OVERRIDE_REVISION} 覆写。'
+        elif mode != 'rule':
+            guide = '当前未处于规则模式，无法代表正常分流路径。'
         else:
             self.ready = True
-            guide = '卡顿时运行。两路都慢时，可暂停测速后再次对照。'
+            guide = 'v25 已取消网页竞速对照；此功能仅用于旧版诊断，升级后无需使用。'
         self.guide.config(text=guide)
         if self.ready and not self.testing:
             self.start.config(state='normal')
