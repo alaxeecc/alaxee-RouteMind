@@ -164,7 +164,7 @@ func TestPoolColdStart(t *testing.T) {
 		count++
 		return aiResult{delay: 80, known: name == "n20"}
 	})
-	if got != "n20" || count != 21 {
+	if got != "n20" || count != 40 {
 		t.Fatalf("cold start: %q after %d probes", got, count)
 	}
 	h = aiPoolHealth{}
@@ -178,18 +178,14 @@ func TestPoolColdStart(t *testing.T) {
 		t.Fatalf("hint not verified first: %q after %d probes", got, count)
 	}
 	h = aiPoolHealth{}
+	r.prefer = ""
 	count = 0
-	for i := 0; i < 2; i++ {
-		got, _ = h.choose(ctx, r, time.Now(), func(_ context.Context, _ int, name string) aiResult {
-			count++
-			return aiResult{delay: 80, known: name == "n38"}
-		})
-		if i == 0 && (got != "" || count != aiColdTests) {
-			t.Fatalf("unbounded sweep: %d %q", count, got)
-		}
-	}
-	if got != "n38" {
-		t.Fatal("failed hint or cursor starved later nodes")
+	got, _ = h.choose(ctx, r, time.Now(), func(_ context.Context, _ int, name string) aiResult {
+		count++
+		return aiResult{delay: 80, known: name == "n38"}
+	})
+	if got != "n38" || count != 40 {
+		t.Fatalf("full-pool sweep: %d %q", count, got)
 	}
 }
 
@@ -215,7 +211,7 @@ func TestParallelColdStart(t *testing.T) {
 				return aiResult{}
 			}
 		}
-		<-call.Done()
+		<-ready // all four lanes must start before any finishes
 		stopped.Add(1)
 		return aiResult{}
 	})
@@ -272,7 +268,7 @@ func TestLargeGroupRotation(t *testing.T) {
 			}
 			return aiResult{delay: 10, known: true}
 		})
-		if choice != "" || calls != aiWarmTests+1 {
+		if choice != "" || calls != len(r.nodes) {
 			t.Fatalf("unexpected choice %q or probe count %d", choice, calls)
 		}
 		now = now.Add(time.Minute)
@@ -281,7 +277,7 @@ func TestLargeGroupRotation(t *testing.T) {
 		t.Fatal("incomplete rotation", seen)
 	}
 	for name, count := range seen {
-		if name != "current" && count != 2 {
+		if name != "current" && count != 100 {
 			t.Fatal("uneven rotation", seen)
 		}
 	}

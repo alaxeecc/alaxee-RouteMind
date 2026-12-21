@@ -177,6 +177,8 @@ func TestMagpieCore(t *testing.T) {
 	e := testEngine(t, time.Now())
 	e.logf = t.Logf
 	e.cfg.aiBootstrapURL = origin.URL + "/probe" // isolated bootstrap, never a public endpoint
+	// Generic scoring must run against the isolated fixture, never public hosts.
+	e.cfg.aiGenericProbes = []aiProbeEndpoint{{origin.URL + "/probe", false}}
 	e.setController(ctl)
 	panel := func(state string) {
 		t.Helper()

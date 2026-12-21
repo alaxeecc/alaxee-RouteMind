@@ -21,6 +21,26 @@ type aiLearning struct {
 	pending   map[aiPath]aiClue
 	deferred  map[string]aiDeferred // one suppressed vote result per service, including ties
 	last      time.Time
+	// Metadata-only traffic evidence for new connections. No request content,
+	// URL or response body is read.
+	flow map[string]aiFlow // key: connection ID; per-connection tracking
+}
+
+// One observed connection's evidence lifetime. A connection that sent a small
+// request but received nothing for aiFlowStall is a stalled new request; an
+// idle keep-alive never qualifies because it already received bytes.
+// Each verdict is reported at most once per connection.
+type aiFlow struct {
+	service, node string
+	start         int64 // connection start, UnixNano
+	up, down      int64 // last observed byte counters
+	progressed    bool  // download grew at least once: never a stall
+	gone          bool  // no longer present in the snapshot
+	goneAt        int64 // when the connection was first missed, UnixNano
+	stall         bool  // stall verdict reached, at most once per connection
+	reported      bool  // stall already reported
+	positive      bool  // download progress seen, positive verdict pending
+	positiveDone  bool  // positive already reported
 }
 
 const aiClueTTL = 2 * time.Minute
@@ -73,6 +93,7 @@ func (l *aiLearning) bind(ctl *Ctl, px map[string]ProxyInfo, now time.Time) {
 	if ctl != l.ctl {
 		l.previous, l.pending, l.deferred = nil, nil, nil
 		l.services, l.active, l.changed = nil, nil, nil
+		l.flow = nil
 	}
 	if l.changed == nil {
 		l.changed = make(map[aiMember]time.Time)
@@ -156,12 +177,138 @@ func aiObservation(c ConnInfo) (aiTraffic, bool) {
 	return aiTraffic{service: service, host: host, node: c.Chains[0], start: c.Start(), down: c.Download}, true
 }
 
+// observeFlow reads only connection metadata (inbound, node, bytes, timestamps)
+// to find stalled new connections and progressing downloads. An existing
+// connection that is merely idle is never counted: failure evidence requires
+// a fresh upload with no download after aiFlowStall, or a connection that
+// disappeared after uploading without ever receiving a response. Positive
+// evidence is one count per connection whose download grew, so a healthy exit
+// offsets occasional failures instead of accumulating them.
+func (l *aiLearning) observeFlow(now time.Time, conns []ConnInfo) {
+	if l.flow == nil {
+		l.flow = make(map[string]aiFlow)
+	}
+	seen := make(map[string]bool, len(conns))
+	for _, c := range conns {
+		x, ok := aiObservation(c)
+		if !ok || now.Before(x.start) {
+			continue
+		}
+		member := aiMember{x.service, x.node}
+		if _, known := l.inventory[member]; !known || x.start.Before(l.changed[member]) {
+			continue
+		}
+		seen[c.ID] = true
+		f, exists := l.flow[c.ID]
+		if !exists {
+			// First snapshot: a small request that already received bytes is a
+			// healthy short request, not a failure candidate.
+			f = aiFlow{service: x.service, node: x.node, start: x.start.UnixNano(), up: c.Upload, down: x.down}
+			if x.down > 0 && c.Upload <= 64<<10 {
+				f.progressed = true
+				f.positive = true
+			}
+		}
+		if x.down > f.down {
+			f.down = x.down
+			f.progressed = true
+			// A response arrived after a small upload: the request succeeded.
+			if f.up > 0 && f.up <= 64<<10 {
+				f.positive = true
+			}
+			// Bytes arrived after a missed snapshot: the disappearance was a
+			// snapshot blip, not a failed request.
+			if f.stall && !f.reported {
+				f.stall = false
+			}
+		}
+		f.gone = false
+		f.goneAt = 0
+		l.flow[c.ID] = f
+	}
+	for id, f := range l.flow {
+		if seen[id] {
+			continue
+		}
+		// A connection that disappeared without a response is a failed new
+		// request only while it is still young: an established keep-alive
+		// closing after a long life is not evidence.
+		if !f.gone {
+			f.gone = true
+			f.goneAt = now.UnixNano()
+		}
+		if !f.progressed && !f.stall && now.Sub(time.Unix(0, f.start)) <= aiFlowStall*2 {
+			f.stall = true
+		}
+		// Bound the table even when no check cycle drains the verdicts.
+		if now.Sub(time.Unix(0, f.goneAt)) > aiFlowWindow {
+			delete(l.flow, id)
+			continue
+		}
+		l.flow[id] = f
+	}
+	// A connection that is still present but received nothing for aiFlowStall
+	// is stalled. A later download on the same connection is positive
+	// evidence instead; a verdict is set at most once per connection.
+	for id, f := range l.flow {
+		if f.gone || f.progressed || f.stall || !seen[id] {
+			continue
+		}
+		if now.Sub(time.Unix(0, f.start)) >= aiFlowStall {
+			f.stall = true
+			l.flow[id] = f
+		}
+	}
+}
+
+// takeFlowEvidence converts the current per-connection verdicts into stall and
+// success counts per node. Every verdict is reported at most once per
+// connection, so repeated rounds never double-count the same evidence. A
+// later download on a stalled connection reports positive evidence once,
+// which offsets the failure in the pool's merged state.
+func (l *aiLearning) takeFlowEvidence() (stalled, progressing map[string]int) {
+	stalled, progressing = map[string]int{}, map[string]int{}
+	for id, f := range l.flow {
+		if f.stall && !f.reported {
+			stalled[f.node]++
+			f.reported = true
+		}
+		if f.positive && !f.positiveDone {
+			progressing[f.node]++
+			f.positiveDone = true
+		}
+		// Finished connections carry no further evidence.
+		if f.gone {
+			delete(l.flow, id)
+		} else {
+			l.flow[id] = f
+		}
+	}
+	return stalled, progressing
+}
+
+// flowStalls counts how many distinct stalled new connections are pending for
+// the named exit without consuming them; the pool consumes the same evidence
+// through takeFlowEvidence.
+func (l *aiLearning) flowStalls(node string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var n int
+	for _, f := range l.flow {
+		if f.node == node && f.stall && !f.reported {
+			n++
+		}
+	}
+	return n
+}
+
 // A clue is not a successful probe. Require the same connection twice or
 // two short requests to the same destination. Retain activity independently
 // for every exit; snapshot order is never an input to the selection policy.
 func (l *aiLearning) observe(now time.Time, conns []ConnInfo) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.observeFlow(now, conns)
 	if l.services == nil || now.Before(l.last) {
 		l.services = make(map[string]aiLearned)
 		l.active = make(map[aiPath]time.Time)
@@ -377,6 +524,30 @@ func (e *Engine) recentAITransfer(service string, r aiPoolRoute) bool {
 		}
 	}
 	return false
+}
+
+// feedFlowEvidence copies the current metadata evidence into the round's
+// health record so probe failures and traffic failures merge into one state.
+// Evidence is consumed: each connection counts at most once per exit.
+func (e *Engine) feedFlowEvidence(service string, r aiPoolRoute, h *aiPoolHealth) {
+	if r.source == "manual" || r.source == "default" {
+		return
+	}
+	l := &e.learning
+	l.mu.Lock()
+	stalled, progressing := l.takeFlowEvidence()
+	l.mu.Unlock()
+	now := e.now()
+	for name, count := range stalled {
+		if count > 0 {
+			h.reportFlow(name, now, true, count)
+		}
+	}
+	for name, count := range progressing {
+		if count > 0 {
+			h.reportFlow(name, now, false, count)
+		}
+	}
 }
 
 const aiProvisional = "临时出口已联网，目标未接受匿名检测"
