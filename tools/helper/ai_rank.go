@@ -109,15 +109,31 @@ type aiResult struct {
 	knownGeneric  bool
 	genericDelay  int
 	knownTransfer bool // a neutral anonymous check passed; never scored
+	// Status mismatches are inconclusive observations. Keep them out of the
+	// score history even when the other signal produced a decisive verdict.
+	genericRejected bool
+	targetRejected  bool
 }
 
-func (r aiResult) passed() bool { return r.known && r.delay > 0 }
+func (r aiResult) passed() bool {
+	// A target rejection is inconclusive for scoring, but it is not a pass
+	// either: a candidate the target refuses anonymously cannot be confirmed
+	// for that destination, so it is never selected over the current exit.
+	return r.known && r.delay > 0 && r.why != aiUnexpected && !r.targetRejected
+}
 
 // mergeProbe folds the generic and the target result into the round's
 // combined verdict. A target failure is decisive; an unexpected HTTP status
 // on either signal is inconclusive and never counts as a transport failure.
 func mergeProbe(g, t aiResult) aiResult {
-	m := aiResult{delay: g.delay, known: g.known, why: g.why, knownTarget: t.known, targetDelay: t.delay}
+	m := aiResult{
+		delay: g.delay, known: g.known, why: g.why,
+		knownTarget: t.known, targetDelay: t.delay,
+		genericRejected: g.why == aiUnexpected,
+		// A status mismatch from the URL history arrives as known=false, so the
+		// rejection is identified by its reason, not by the known flag.
+		targetRejected: t.why == aiUnexpected,
+	}
 	if !t.known {
 		return m
 	}
@@ -245,12 +261,15 @@ func (h *aiPoolHealth) recordResult(id aiCandidate, now time.Time, res aiResult)
 		// Provisional neutral check: accepted for selection, never scored.
 		return
 	}
-	if res.knownGeneric {
+	// Status mismatches (aiUnexpected) are inconclusive: do not store them in the
+	// success history. For real transport failures, delay==0 must be recorded so
+	// success-rate can degrade over time.
+	if res.knownGeneric && !res.genericRejected {
 		h.record(id, now, res.genericDelay, false)
-	} else if res.known {
+	} else if !res.genericRejected && res.known && res.why != aiUnexpected {
 		h.record(id, now, res.delay, false)
 	}
-	if res.knownTarget {
+	if res.knownTarget && !res.targetRejected {
 		h.record(id, now, res.targetDelay, true)
 	}
 }
@@ -463,7 +482,11 @@ func (h *aiPoolHealth) choose(ctx context.Context, r aiPoolRoute, now time.Time,
 	if !ok {
 		return "", current
 	}
-	if current.known && current.delay == 0 {
+	// Only an explicit transport failure grows the streak. A status mismatch
+	// (aiUnexpected) is inconclusive: an anonymous probe cannot tell a dead exit
+	// from an endpoint that rejects anonymous requests, so it breaks the streak
+	// instead of demoting the exit that is carrying the user's traffic.
+	if current.known && current.delay == 0 && current.why != aiUnexpected {
 		h.fails++
 	} else {
 		h.fails = 0
