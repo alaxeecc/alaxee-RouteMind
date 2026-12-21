@@ -96,6 +96,64 @@ func TestAdaptiveTargetChangePreservesGenericScore(t *testing.T) {
 	}
 }
 
+// ---- Target status rejection keeps the explicit-failure streak ----
+
+func TestAdaptiveTargetRejectionStreakSwitches(t *testing.T) {
+	r := aiPoolRoute{current: "primary", target: "https://api.example/", lanes: 2, source: "learned",
+		nodes: []aiCandidate{{Name: "primary", Type: "Http"}, {Name: "backup", Type: "Http"}}}
+	var h aiPoolHealth
+	now := time.Now()
+	// The generic endpoint and the candidate always answer. A 401/403/429 on
+	// the learned target is a decisive current-exit failure, never a positive
+	// vote for any candidate.
+	probe := func(_ context.Context, _ int, name string) aiResult {
+		if name == "primary" {
+			return mergeProbe(
+				aiResult{knownGeneric: true, genericDelay: 20},
+				aiResult{known: true, knownTarget: true, targetDelay: 0, why: aiUnexpected},
+			)
+		}
+		return aiResult{knownGeneric: true, genericDelay: 40, knownTarget: true, targetDelay: 40, delay: 40, known: true, why: ""}
+	}
+	for i, want := range []string{"", "", "backup"} {
+		choice, _ := h.choose(context.Background(), r, now.Add(time.Duration(i)*time.Second), probe)
+		if choice != want {
+			t.Fatalf("round %d: got %q, want %q", i+1, choice, want)
+		}
+		if i < 2 && h.fails != i+1 {
+			t.Fatalf("round %d: status rejection broke the streak: %d", i+1, h.fails)
+		}
+	}
+	for _, s := range h.score(aiCandidate{Name: "backup", Type: "Http"}).generic {
+		if s.delay <= 0 {
+			t.Fatal("candidate was scored as a failure: delay 0")
+		}
+	}
+	if len(h.score(aiCandidate{Name: "primary", Type: "Http"}).generic) != 0 {
+		t.Fatal("status rejection entered the generic score history")
+	}
+	if len(h.score(aiCandidate{Name: "primary", Type: "Http"}).target) != 0 {
+		t.Fatal("status rejection entered the target score history")
+	}
+}
+
+func TestAdaptiveGenericRejectionNeverScoresCandidate(t *testing.T) {
+	r := aiPoolRoute{current: "REJECT", target: "https://api.example/", lanes: 2,
+		nodes: []aiCandidate{{Name: "a", Type: "Http"}, {Name: "b", Type: "Http"}}}
+	var h aiPoolHealth
+	choice, _ := h.choose(context.Background(), r, time.Now(), func(_ context.Context, _ int, name string) aiResult {
+		return aiResult{knownGeneric: true, genericDelay: 0, why: aiUnexpected, genericRejected: true}
+	})
+	if choice != "" {
+		t.Fatalf("generic status rejection endorsed a candidate: %q", choice)
+	}
+	for _, id := range r.nodes {
+		if len(h.score(id).generic) != 0 || len(h.score(id).target) != 0 {
+			t.Fatal("inconclusive status rejection entered the score history")
+		}
+	}
+}
+
 // ---- Traffic failure triggers fast switch ----
 
 func TestAdaptiveTrafficFailureSwitches(t *testing.T) {
@@ -284,10 +342,41 @@ func TestAdaptiveInFlightNotBlocked(t *testing.T) {
 	if h.fails != 0 {
 		t.Fatalf("protected rounds still accumulated probe failures: %d", h.fails)
 	}
-	// New stalled connections still demote the exit despite the in-flight
-	// transfer; switching only affects new connections.
+	// A confirmed live exit still earns protection from anonymous target
+	// rejection noise, while a new stalled connection overrides it.
+	e.learning.mu.Lock()
+	x := e.learning.services[svc]
+	x.confirmed = true
+	x.origin = "https://example.com/"
+	x.exit = e.learning.inventory[aiMember{svc, "leaf"}]
+	x.seen = now
+	e.learning.services[svc] = x
+	e.learning.mu.Unlock()
+	roundWithRes := func(res aiResult) string {
+		now = now.Add(time.Second)
+		active.Download += 4096
+		e.learning.observe(now, []ConnInfo{active})
+		if res.known && !res.passed() && !h.flowDemoted(r.current, now) && e.recentAITransfer(svc, r) &&
+			!e.observedExit(svc, r, r.current) {
+			res = aiResult{why: "检测失败，但专线仍在接收数据"}
+		}
+		choice, _ := h.choose(context.Background(), r, now, func(_ context.Context, _ int, name string) aiResult {
+			if name == "leaf" {
+				return res
+			}
+			return aiResult{delay: 20, known: true, knownGeneric: true, genericDelay: 20}
+		})
+		return choice
+	}
+	rejected := aiResult{known: true, delay: 0, why: aiUnexpected}
+	if choice := roundWithRes(rejected); choice != "" {
+		t.Fatalf("confirmed live exit lost in-flight protection: %q", choice)
+	}
+	if h.fails != 1 {
+		t.Fatalf("confirmed live exit did not accumulate the rejection: %d", h.fails)
+	}
 	h.reportFlow("leaf", now, true, 2)
-	if choice := round(); choice != "other" {
+	if choice := roundWithRes(rejected); choice != "other" {
 		t.Fatalf("in-flight transfer blocked a necessary switch: %q", choice)
 	}
 	// The old connection is still in the snapshot (routing never closes it).

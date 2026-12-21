@@ -291,19 +291,29 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 		g := ctl.poolDelay(call, slot, name, generic.url, generic.expect204)
 		res := aiResult{knownGeneric: g.known, genericDelay: g.delay}
 		// rejected means an anonymous probe got an unexpected HTTP status;
-		// it is inconclusive, never a transport failure.
+		// it is inconclusive, never a positive candidate score.
 		rejected := !g.known && g.why == aiUnexpected
 		// The learned target is an extra weighted signal, never the only one.
 		// Probe it for every node every round so target evidence never depends
 		// on the generic outcome; an unexpected status is inconclusive, not a
 		// transport failure (see mergeProbe).
+		targetUnexpected := false
 		if r.target != "" && !r.bootstrap && r.source != "ambiguous" {
 			t := ctl.poolDelay(call, slot, name, r.target, false)
 			res = mergeProbe(g, t)
 			res.knownGeneric, res.genericDelay = g.known, g.delay
-			rejected = !t.known && t.why == aiUnexpected
+			targetUnexpected = !t.known && t.why == aiUnexpected
+			rejected = targetUnexpected
 		} else {
 			res.delay, res.known, res.why = g.delay, g.known, g.why
+		}
+		// A status rejection is not a generic transport failure, but it is a
+		// decisive answer from the current exit: the learned service is not
+		// usable there. Keep the streak only when the target itself rejected us;
+		// the generic endpoint alone cannot judge account access. The generic
+		// sample remains inconclusive and candidate scores stay unchanged.
+		if name == r.current && targetUnexpected {
+			res.known, res.delay, res.why = true, 0, aiUnexpected
 		}
 		// Coming back from a manual pin, an authenticated relay may reject
 		// anonymous HEAD. Only re-test the recently observed, eligible node;
@@ -320,7 +330,9 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 		// In-flight transfers are protected from probe noise, but metadata
 		// evidence of stalled new connections overrides the protection.
 		if name == r.current && res.known && !res.passed() && !h.flowDemoted(r.current, now) && e.recentAITransfer(service, r) {
-			return aiResult{why: "检测失败，但专线仍在接收数据"}
+			if targetUnexpected || !e.observedExit(service, r, name) {
+				return aiResult{why: "检测失败，但专线仍在接收数据"}
+			}
 		}
 		return res
 	})
@@ -339,7 +351,9 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 		return nil
 	}
 	if choice != "" && choice != "REJECT" && r.current != "REJECT" && !h.flowDemoted(r.current, now) && e.recentAITransfer(service, r) {
-		choice, h.fails, why = "", 0, "检测失败，但专线仍在接收数据"
+		if !e.observedExit(service, r, r.current) {
+			choice, h.fails, why = "", 0, "检测失败，但专线仍在接收数据"
+		}
 	}
 	if r.source == "bootstrap" && r.current != "REJECT" && choice == "" && why == "" && now.Sub(h.started) >= 3*time.Minute {
 		why = "尚未识别实际目标，持续失败时可在专线设置指定域名"
