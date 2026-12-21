@@ -69,28 +69,41 @@ function main(config) {
   if (!rulesAreArray) log('rules 格式不是数组：保留原规则容器，跳过自动规则注入')
   const isSmart = (g) => g && String(g.type || '').toLowerCase() === 'smart'
   const groups = Array.isArray(config['proxy-groups']) ? config['proxy-groups'] : []
-  const rules = Array.isArray(config.rules) ? config.rules : []
+  let rules = Array.isArray(config.rules) ? config.rules : []
   const isTerminalFallback = (r) => typeof r === 'string' && /^(?:MATCH|FINAL),/i.test(r.trim())
   const fallbackTarget = (r) => isTerminalFallback(r) ? (r.trim().split(',')[1] || '').trim() : ''
   config['proxy-groups'] = groups
   const hasGroup = (n) => groups.some((g) => g && g.name === n)
 
   // v25：清理旧版竞速/自动直连覆写痕迹，避免旧卡片留下不确定路径。
+  // 只清理 RouteMind 自己生成过的规则（精确匹配历次 IDM 规则、目标为旧竞速分组的规则）；
+  // 用户自己写的国内直连、私有网段、IDM 规则原样保留，下面的 has() 判断避免重复注入。
   const RACE_GROUPS = ['RM-竞速入口', 'RM-竞速入口-均衡', '网页竞速']
   const RACE_LISTENERS = ['rm-race0', 'rm-race1', 'rm-race2', 'rm-race-direct']
   const RACE_PROXIES = [47892, 47896]
-  const SKIP_PATTERNS = [
-    /^RULE-SET,rm-direct,/i,
-    /,网页竞速$/,
-    /^AND,\(\(PROCESS-NAME,IDMan\.exe\),/i,
-    /^GEOSITE,private,DIRECT$/i,
-    /^GEOSITE,cn,DIRECT$/i,
-    /^GEOIP,CN,DIRECT$/i,
-    /^IP-CIDR,(?:10\.0\.0\.0\/8|172\.16\.0\.0\/12|192\.168\.0\.0\/16|127\.0\.0\.0\/8|100\.64\.0\.0\/10|169\.254\.0\.0\/16),DIRECT,no-resolve$/i,
-    /^IP-CIDR6,(?:fc00::\/7|fe80::\/10|::1\/128),DIRECT,no-resolve$/i
+  // RouteMind 生成过的 IDM 规则（当前写法 3 条；旧写法 2 条只清理不生成）。
+  // v24 的单 NOT 写法与 v25.0 的多子 NOT 写法（内核报 not rule must contain one rule）都在旧写法里，
+  // 升级时清掉再补当前写法；用户自己写的其他 IDM 规则不在表里，原样保留且不再注入自动规则。
+  const IDM_CURRENT_RULES = [
+    'AND,((PROCESS-NAME,IDMan.exe),(GEOIP,CN)),DIRECT',
+    'AND,((PROCESS-NAME,IDMan.exe),(GEOSITE,cn)),DIRECT',
+    'AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN))),(NOT,((GEOSITE,cn))),(NOT,((GEOSITE,private)))),下载优选'
   ]
-  const isSkipRule = (r) => typeof r === 'string' && SKIP_PATTERNS.some((re) => re.test(r.trim()))
-  if (Array.isArray(config.rules)) config.rules = config.rules.filter((r) => !isSkipRule(r))
+  const IDM_STALE_RULES = new Set([
+    'AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN)))),下载优选',
+    'AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN),(GEOSITE,cn),(GEOSITE,private)))),下载优选'
+  ])
+  const IDM_MANAGED_RULES = new Set(IDM_CURRENT_RULES.concat(Array.from(IDM_STALE_RULES)))
+  const RACE_TARGET_RES = RACE_GROUPS.map((name) => new RegExp(',' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
+  const isSkipRule = (r) => {
+    if (typeof r !== 'string') return false
+    const s = r.trim()
+    return IDM_STALE_RULES.has(s) || RACE_TARGET_RES.some((re) => re.test(s))
+  }
+  if (Array.isArray(config.rules)) {
+    rules = rules.filter((r) => !isSkipRule(r))
+    config.rules = rules
+  }
   if (Array.isArray(config.listeners)) config.listeners = config.listeners.filter((l) => !l || !RACE_LISTENERS.includes(l.name))
   if (Array.isArray(config.proxies)) config.proxies = config.proxies.filter((p) => !p || !RACE_PROXIES.includes(p.port) || p.server !== '127.0.0.1')
 
@@ -155,10 +168,11 @@ function main(config) {
     if (!config.listeners.some((l) => l && l.name === 'rm-probe')) {
       config.listeners.push({ name: 'rm-probe', type: 'mixed', listen: '127.0.0.1', port: PROBE_PORT, proxy: PROBE, udp: false })
     }
-    if (config['find-process-mode'] === 'off') config['find-process-mode'] = 'strict'
     helperReady = true
     log('测速助手分组已就绪（测速入口 127.0.0.1:' + PROBE_PORT + '）')
   }
+  // IDM 规则依赖 PROCESS-NAME；已有助手分组时也要确保进程匹配没有关闭，否则这些规则永远不命中。
+  if (helperReady && config['find-process-mode'] === 'off') config['find-process-mode'] = 'strict'
 
   // ---- 均衡优选 / 大流量优选：助手按「预计等多久」填位置，最后退回 Smart ----
   const readyTiers = []
@@ -199,9 +213,25 @@ function main(config) {
   for (const t of TIERS) {
     providerReady.set(t.set, ensureProvider(t.set, t.url, './ruleset/' + t.set + '.txt'))
   }
+  // v25 不再使用 rm-direct：只删除 RouteMind 旧版自己装的那一个（配置与旧版完全一致时）；
+  // 用户自定义的同名 provider 及其引用规则原样保留。
   if (rp && Object.prototype.hasOwnProperty.call(rp, 'rm-direct')) {
-    delete rp['rm-direct']
-    log('已移除网站级自动直连规则集 rm-direct；直连/代理只由固定规则决定')
+    const legacyDirect = { type: 'http', behavior: 'domain', format: 'text', url: 'http://127.0.0.1:47891/direct.txt', path: './ruleset/rm-direct.txt', interval: 600, proxy: 'DIRECT' }
+    const existing = rp['rm-direct']
+    const legacyKeys = Object.keys(legacyDirect)
+    const isLegacyDirect = existing && typeof existing === 'object' && !Array.isArray(existing) &&
+      legacyKeys.every((key) => Object.prototype.hasOwnProperty.call(existing, key) && existing[key] === legacyDirect[key]) &&
+      Object.keys(existing).every((key) => legacyKeys.includes(key))
+    if (isLegacyDirect) {
+      delete rp['rm-direct']
+      if (Array.isArray(config.rules)) {
+        rules = rules.filter((r) => !(typeof r === 'string' && /^RULE-SET,rm-direct,/i.test(r.trim())))
+        config.rules = rules
+      }
+      log('已移除网站级自动直连规则集 rm-direct；直连/代理只由固定规则决定')
+    } else {
+      log('检测到自定义规则集 rm-direct：保留其配置和引用规则，RouteMind 不再生成该规则集')
+    }
   }
 
   if (nexus && helperReady) {
@@ -224,7 +254,7 @@ function main(config) {
     if (groups[i] && OLD.includes(groups[i].name)) groups.splice(i, 1)
   }
   for (const g of groups) {
-    if (g && Array.isArray(g.proxies)) g.proxies = g.proxies.filter((n) => !OLD.includes(n))
+    if (g && Array.isArray(g.proxies)) g.proxies = g.proxies.filter((n) => !OLD.includes(n) && !RACE_GROUPS.includes(n))
   }
   const matchR = rules.find(isTerminalFallback)
   const mg = matchR ? groups.find((g) => g && g.name === fallbackTarget(matchR)) : null
@@ -258,10 +288,13 @@ function main(config) {
     for (const c of PRIVATE_V6) head.push('IP-CIDR6,' + c + ',DIRECT,no-resolve')
     head.push('GEOSITE,cn,DIRECT')
   }
-  if (helperReady && !has(/IDMan\.exe/i)) {
-    head.push('AND,((PROCESS-NAME,IDMan.exe),(GEOIP,CN)),DIRECT')
-    head.push('AND,((PROCESS-NAME,IDMan.exe),(GEOSITE,cn)),DIRECT')
-    head.push('AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN),(GEOSITE,cn),(GEOSITE,private)))),' + DL)
+  if (helperReady) {
+    // 用户自己写的 IDM 规则优先：只要存在非 RouteMind 生成的 IDM 规则就整组不注入。
+    const hasCustomIdm = rules.some((r) => typeof r === 'string' && /IDMan\.exe/i.test(r) && !IDM_MANAGED_RULES.has(r.trim()))
+    if (!hasCustomIdm) {
+      // 只补缺失的当前写法规则：已有且写法正确的保留原位，保证重复覆写幂等。
+      for (const r of IDM_CURRENT_RULES) if (!rules.some((x) => typeof x === 'string' && x.trim() === r)) head.push(r)
+    }
   }
   const heavyT = readyTiers.find((t) => t.set === 'rm-heavy')
   const mediumT = readyTiers.find((t) => t.set === 'rm-medium')
@@ -271,14 +304,17 @@ function main(config) {
   if (!has(/^GEOIP,CN,/i)) head.push('GEOIP,CN,DIRECT')
   const tail = rules.slice()
   // A foreign-domain rule is not a generic fallback if it selects a
-  // different group, or if placing a broad TCP rule here would shadow
-  // later explicit exceptions (e.g. GEOIP,CN,DIRECT).
+  // different group. A broad `GEOSITE,geolocation-!cn,<fallback>` rule would swallow the IDM
+  // foreign targets and the dynamic lists that follow it, so the generated block goes in front
+  // of the first such rule; geolocation rules with a dedicated target keep their priority.
   const terminal = tail.findIndex(isTerminalFallback)
   let insert = terminal < 0 ? tail.length : terminal
-  const last = tail[insert - 1]
-  if (typeof last === 'string' && /^GEOSITE,geolocation-!cn,/i.test(last.trim()) &&
-      last.trim().split(',').length === 3 && last.trim().split(',')[2].trim() === fallback &&
-      fallback !== 'DIRECT' && hasGroup(fallback)) insert--
+  if (fallback && fallback !== 'DIRECT' && hasGroup(fallback)) {
+    const geo = tail.findIndex((r, i) => i < insert && typeof r === 'string' &&
+      /^GEOSITE,geolocation-!cn,/i.test(r.trim()) && r.trim().split(',').length === 3 &&
+      r.trim().split(',')[2].trim() === fallback)
+    if (geo >= 0) insert = geo
+  }
   tail.splice(insert, 0, ...head)
   if (rulesAreArray) {
     config.rules = tail

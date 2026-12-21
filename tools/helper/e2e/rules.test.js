@@ -13,6 +13,42 @@ const base = {
   rules: ['MATCH,PROXY'],
 }
 const copy = x => JSON.parse(JSON.stringify(x))
+// Mihomo 的 NOT 只能含一个子规则，否则内核拒绝加载（not rule must contain one rule）。
+// 返回每条规则里每个 NOT 的直接子规则列表，供断言使用。
+const notChildren = (rule) => {
+  const out = []
+  const re = /\(NOT,/g
+  let m
+  while ((m = re.exec(rule))) {
+    const start = rule.indexOf('(', m.index + 4)
+    if (start < 0) continue
+    let depth = 0
+    let end = -1
+    for (let j = start; j < rule.length; j++) {
+      if (rule[j] === '(') depth++
+      else if (rule[j] === ')' && --depth === 0) { end = j; break }
+    }
+    if (end < 0) continue
+    const inner = rule.slice(start + 1, end)
+    const kids = []
+    depth = 0
+    let k = -1
+    for (let j = 0; j < inner.length; j++) {
+      if (inner[j] === '(') { if (depth++ === 0) k = j }
+      else if (inner[j] === ')' && --depth === 0) kids.push(inner.slice(k, j + 1))
+    }
+    out.push(kids)
+  }
+  return out
+}
+const assertWellFormedNot = (rules, label) => {
+  for (const r of rules) {
+    if (typeof r !== 'string') continue
+    for (const kids of notChildren(r)) {
+      assert.strictEqual(kids.length, 1, label + '：NOT 只能含一个子规则，实际 ' + kids.length + ' 个：' + r)
+    }
+  }
+}
 const dnsOff = new Function(fs.readFileSync(path.join(__dirname, '../DNS-off.js'), 'utf8') + ';return main')()
 const original = { ...copy(base), dns: { enable: true, nameserver: ['192.0.2.1'] }, tun: { enable: true, 'dns-hijack': ['any:53'] } }
 const normal = main(copy(original))
@@ -27,6 +63,8 @@ assert.deepStrictEqual(dnsOff({}), { dns: { enable: false } })
 const result = main(copy(base))
 const again = main(copy(result))
 assert.deepStrictEqual(again.rules, result.rules, '重复覆写不应重复插入规则')
+assertWellFormedNot(result.rules, '基础覆写')
+assertWellFormedNot(again.rules, '重复覆写')
 
 const reservedLikeGroups = copy(base)
 reservedLikeGroups['proxy-groups'].push(
@@ -54,7 +92,7 @@ try {
   assert.deepStrictEqual(main(malformedGroups), malformedGroups, 'proxy-groups 非数组时必须原样保留并跳过覆写')
   malformedRulesOut = main(malformedRules)
   assert.deepStrictEqual(malformedRulesOut.rules, malformedRulesBefore, 'rules 非数组时必须保留输入容器')
-  assert(malformedRulesOut['proxy-groups'].some(x => x.name === 'RM-覆写版本-25'), 'rules 容器无效时仍可报告已检查的 v24 provider 状态')
+  assert(malformedRulesOut['proxy-groups'].some(x => x.name === 'RM-覆写版本-25'), 'rules 容器无效时仍可报告已检查的 v25 provider 状态')
   assert.strictEqual(main(null), null, '非对象配置应原样返回')
 } finally {
   console.log = originalConsoleLog
@@ -125,7 +163,7 @@ const existingCollisionOut = main(existingCollisionRule)
 assert.strictEqual(existingCollisionOut.rules.filter(x => x === 'RULE-SET,rm-heavy,PROXY').length, 1, '冲突时仍须原样保留既有输入规则')
 assert(existingCollisionOut['proxy-groups'].some(x => x.name === 'RM-RouteMind-ProviderConflict-rm-heavy'), '既有冲突规则也应标记供用户检查')
 
-// 即使基础配置缺少 Smart/助手分组，v24 版本标记也不能让助手误刷新未检查的同名 provider。
+// 即使基础配置缺少 Smart/助手分组，v25 版本标记也不能让助手误刷新未检查的同名 provider。
 const noNexusConflict = copy(base)
 noNexusConflict['proxy-groups'] = []
 noNexusConflict.rules = ['RULE-SET,rm-heavy,PROXY', 'MATCH,PROXY']
@@ -137,7 +175,7 @@ assert(noNexusOut['proxy-groups'].some(x => x.name === 'RM-RouteMind-ProviderCon
 assert.strictEqual(noNexusOut.rules.filter(x => x === 'RULE-SET,rm-heavy,PROXY').length, 1, '缺少 Smart 分组时须精确保留原有冲突规则')
 assert(!noNexusOut.rules.some(x => /^RULE-SET,rm-heavy,/i.test(x) && x !== 'RULE-SET,rm-heavy,PROXY'), '缺少 Smart 分组时不得新增其他指向冲突 provider 的规则')
 assert.deepStrictEqual(noNexusOut['rule-providers']['rm-medium'], expectedProviders['rm-medium'], '缺少 Smart 分组时仍为无冲突的缺项安装本机 provider')
-assert.deepStrictEqual(noNexusOut['rule-providers']['rm-direct'], expectedProviders['rm-direct'], '缺少 Smart 分组时仍为无冲突的缺项安装本机 provider')
+assert(!('rm-direct' in noNexusOut['rule-providers']), 'v25 已移除 rm-direct，缺少 Smart 分组时也不得再安装它')
 
 // `proxy-groups` 字段缺失也视为没有 Smart 分组：仍审计 provider，但不能丢掉用户项或规则。
 const absentGroupsConflict = copy(base)
@@ -148,7 +186,7 @@ absentGroupsConflict.rules = ['RULE-SET,rm-heavy,PROXY', 'MATCH,PROXY']
 const absentGroupsOut = main(absentGroupsConflict)
 assert(Array.isArray(absentGroupsOut['proxy-groups']), 'proxy-groups 字段缺失时可建立可审计的分组容器')
 assert.deepStrictEqual(absentGroupsOut['rule-providers']['rm-heavy'], absentGroupsLegacy, 'proxy-groups 字段缺失时保留冲突 provider')
-assert(absentGroupsOut['proxy-groups'].some(x => x.name === 'RM-覆写版本-25'), 'proxy-groups 字段缺失时仍标记已审计的 v24 状态')
+assert(absentGroupsOut['proxy-groups'].some(x => x.name === 'RM-覆写版本-25'), 'proxy-groups 字段缺失时仍标记已审计的 v25 状态')
 assert(absentGroupsOut['proxy-groups'].some(x => x.name === 'RM-RouteMind-ProviderConflict-rm-heavy'), 'proxy-groups 字段缺失时仍标记 provider 冲突')
 assert.strictEqual(absentGroupsOut.rules.filter(x => x === 'RULE-SET,rm-heavy,PROXY').length, 1, 'proxy-groups 字段缺失时精确保留原冲突规则')
 assert(!absentGroupsOut.rules.some(x => /^RULE-SET,rm-heavy,/i.test(x) && x !== 'RULE-SET,rm-heavy,PROXY'), 'proxy-groups 字段缺失时不新增冲突 provider 引用')
@@ -222,9 +260,12 @@ const stale = main(copy(stacked))
 assert(stale.rules.includes(broadRace), '不删除用户原有的 443 规则')
 assert.deepStrictEqual(versionGroups(stale), [currentMarker], '旧标记须升级为 v25 形状')
 assert(stale.rules.includes('DOMAIN,personal.example,DIRECT'), '用户规则须保留')
+// 竞速分组会被删除，指向它们的规则会悬空引用，必须一并清理。
 const customRace = copy(base)
 customRace.rules.unshift('DST-PORT,443,网页竞速')
-assert.deepStrictEqual(versionGroups(main(customRace)), [currentMarker], '无旧标记时不猜测用户规则来源')
+const customRaceOut = main(customRace)
+assert.deepStrictEqual(versionGroups(customRaceOut), [currentMarker], '无旧标记时仍升级版本标记')
+assert(!customRaceOut.rules.includes('DST-PORT,443,网页竞速'), '指向已删除竞速分组的规则必须清理，避免悬空引用')
 
 const heavy = result.rules.findIndex(x => /^RULE-SET,rm-heavy,/i.test(x))
 const medium = result.rules.findIndex(x => /^RULE-SET,rm-medium,/i.test(x))
@@ -251,13 +292,23 @@ const genericOut = main(genericFallback)
 const genericIndex = genericOut.rules.findIndex(x => /^GEOSITE,geolocation-!cn,/i.test(x))
 const genericHeavy = genericOut.rules.findIndex(x => /^RULE-SET,rm-heavy,/i.test(x))
 assert(genericHeavy >= 0 && genericHeavy < genericIndex, '动态规则须在识别出的通用兜底规则之前')
-for (const geo of ['GEOSITE,geolocation-!cn,Overseas', 'GEOSITE,geolocation-!cn,PROXY']) {
+for (const [geo, dedicatedTarget] of [['GEOSITE,geolocation-!cn,Overseas', true], ['GEOSITE,geolocation-!cn,PROXY', false]]) {
   const profile = copy(base)
   profile['proxy-groups'].push({ name: 'Overseas', type: 'select', proxies: ['node'] })
   const prior = [geo, 'GEOIP,CN,DIRECT', 'DOMAIN,personal.example,DIRECT']
   profile.rules = [...prior, 'MATCH,PROXY']
   const next = main(profile)
-  assert.deepStrictEqual(next.rules.slice(0, prior.length), prior, 'user routes must win before broad HTTPS matches')
+  assert.deepStrictEqual(next.rules.filter(r => prior.includes(r)), prior, 'user rules must keep their relative order')
+  const geoIndex = next.rules.indexOf(geo)
+  const idmIndex = next.rules.findIndex(r => /IDMan\.exe/i.test(r))
+  const heavyIndex = next.rules.findIndex(r => /^RULE-SET,rm-heavy,/i.test(r))
+  if (dedicatedTarget) {
+    assert.deepStrictEqual(next.rules.slice(0, prior.length), prior, 'user routes must win before broad HTTPS matches')
+  } else {
+    // 指向兜底组的通用 geolocation 会吞掉 IDM 国外规则和动态名单，生成块必须排在它前面。
+    assert(idmIndex >= 0 && idmIndex < geoIndex, 'IDM 规则须在通用 geolocation 兜底之前')
+    assert(heavyIndex >= 0 && heavyIndex < geoIndex, '动态名单须在通用 geolocation 兜底之前')
+  }
   assert.deepStrictEqual(main(copy(next)).rules, next.rules)
 }
 const dedicated = copy(base)
@@ -288,6 +339,130 @@ const priorOut = main(priorGenerated)
 const priorDynamic = priorOut.rules.findIndex(x => /^RULE-SET,rm-heavy,/i.test(x))
 const priorUser = priorOut.rules.indexOf('DOMAIN-SUFFIX,example.test,DIRECT')
 assert(priorDynamic >= 0 && priorDynamic < priorUser, '不猜测既有动态规则来源，也不自动重排旧生成配置')
+// ---- v25 IDM 规则：NOT 只能含一个子规则（v25.0 的多子 NOT 会让内核拒绝加载）----
+const idmHead = [
+  'AND,((PROCESS-NAME,IDMan.exe),(GEOIP,CN)),DIRECT',
+  'AND,((PROCESS-NAME,IDMan.exe),(GEOSITE,cn)),DIRECT',
+  'AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN))),(NOT,((GEOSITE,cn))),(NOT,((GEOSITE,private)))),下载优选'
+]
+assert.deepStrictEqual(result.rules.filter(r => /IDMan\.exe/i.test(r)), idmHead, 'IDM 国内直连、国外走下载优选，每个 NOT 只含一个子规则')
+assert(!result.rules.some(r => r.includes('(NOT,((GEOIP,CN),(GEOSITE,cn)')), '不得再生成多子规则 NOT')
+const resultIdm = result.rules.findIndex(r => /IDMan\.exe/i.test(r))
+const resultGeo = result.rules.findIndex(r => /^GEOSITE,geolocation-!cn,/i.test(r))
+assert(resultIdm >= 0 && resultIdm < resultGeo, 'IDM 规则须排在通用国外兜底之前，否则国外下载不会走下载优选')
+
+// 旧配置升级：v25.0 多子 NOT 规则与 v24 单 NOT 规则被清理并补成当前写法；用户自己写的直连/私有网段/IDM 规则保留。
+const legacyIdm = copy(base)
+legacyIdm.rules = [
+  'DOMAIN,keep.example,DIRECT',
+  'AND,((PROCESS-NAME,IDMan.exe),(GEOIP,CN)),DIRECT',
+  'AND,((PROCESS-NAME,IDMan.exe),(GEOSITE,cn)),DIRECT',
+  'AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN),(GEOSITE,cn),(GEOSITE,private)))),下载优选',
+  'AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN)))),下载优选',
+  'GEOSITE,cn,DIRECT',
+  'GEOIP,CN,DIRECT',
+  'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
+  'MATCH,PROXY'
+]
+const legacyOut = main(legacyIdm)
+assertWellFormedNot(legacyOut.rules, '旧配置升级')
+assert(!legacyOut.rules.some(r => r.includes('(NOT,((GEOIP,CN),(GEOSITE,cn)')), '旧非法 IDM 规则必须被清理')
+assert.deepStrictEqual(legacyOut.rules.filter(r => /IDMan\.exe/i.test(r)), idmHead, '旧 IDM 规则清理后补齐当前三条且不重复')
+for (const keep of ['DOMAIN,keep.example,DIRECT', 'GEOSITE,cn,DIRECT', 'GEOIP,CN,DIRECT', 'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve']) {
+  assert.strictEqual(legacyOut.rules.filter(r => r === keep).length, 1, '用户规则不得被清理或重复：' + keep)
+}
+const legacyGeo = legacyOut.rules.findIndex(r => /^GEOSITE,geolocation-!cn,/i.test(r))
+assert(legacyOut.rules.findIndex(r => r === idmHead[2]) < legacyGeo, '升级补齐的 IDM 国外规则也须排在通用国外兜底之前')
+assert.deepStrictEqual(main(copy(legacyOut)).rules, legacyOut.rules, '升级后重复覆写保持稳定')
+
+// 已有助手分组（第二次覆写）时 find-process-mode 仍须从 off 改为 strict，否则 PROCESS-NAME 规则不命中。
+const processMode = copy(result)
+processMode['find-process-mode'] = 'off'
+const processModeOut = main(processMode)
+assert.strictEqual(processModeOut['find-process-mode'], 'strict', '已有助手分组时也须开启进程匹配，否则 IDM 规则不生效')
+assert.strictEqual(main(copy(processModeOut))['find-process-mode'], 'strict')
+assert.deepStrictEqual(main(copy(processModeOut)).rules, processModeOut.rules)
+
+// 用户自定义 IDM 规则：不属于 RouteMind 生成历史，原样保留且不再注入自动 IDM 规则。
+const customIdm = copy(base)
+const userIdmRule = 'AND,((PROCESS-NAME,IDMan.exe),(DST-PORT,8080)),PROXY'
+customIdm.rules = [userIdmRule, 'MATCH,PROXY']
+const customIdmOut = main(customIdm)
+assert.deepStrictEqual(customIdmOut.rules.filter(r => /IDMan\.exe/i.test(r)), [userIdmRule], '用户自定义 IDM 规则原样保留且不重复注入')
+assert.deepStrictEqual(main(copy(customIdmOut)).rules, customIdmOut.rules)
+
+// 无助手分组（helperReady=false）：旧 IDM 规则清掉且不注入指向不存在分组的新规则。
+const noHelperIdm = copy(base)
+noHelperIdm['proxy-groups'] = []
+noHelperIdm.rules = ['AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN),(GEOSITE,cn),(GEOSITE,private)))),下载优选', 'MATCH,PROXY']
+const noHelperIdmOut = main(noHelperIdm)
+assert(!noHelperIdmOut.rules.some(r => /IDMan\.exe/i.test(r) || /下载优选/.test(r)), '无助手分组时不得残留指向已删分组的 IDM 规则')
+
+// ---- v24 竞速残留清理：分组、代理、listener、规则引用一并清掉，避免悬空引用 ----
+const staleRace = copy(base)
+staleRace['proxy-groups'].push(
+  { name: 'RM-竞速入口', type: 'select', proxies: ['node'] },
+  { name: '网页竞速', type: 'select', proxies: ['node'] },
+  { name: 'RM-竞速入口-均衡', type: 'select', proxies: ['node'] },
+  { name: '均衡优选', type: 'fallback', proxies: ['RM-竞速入口-均衡', 'node'] },
+  { name: '用户分组', type: 'select', proxies: ['网页竞速', 'node'] }
+)
+staleRace.proxies.push({ name: 'rm-race', type: 'http', server: '127.0.0.1', port: 47892 })
+staleRace.listeners = [
+  { name: 'rm-race0', type: 'mixed', listen: '127.0.0.1', port: 47892, proxy: '网页竞速' },
+  { name: 'mine', type: 'mixed', listen: '127.0.0.1', port: 7890, proxy: 'PROXY' }
+]
+staleRace.rules = ['DST-PORT,443,网页竞速', 'DOMAIN,x.example,RM-竞速入口', 'DOMAIN,keep.example,DIRECT', 'MATCH,PROXY']
+const staleRaceOut = main(staleRace)
+for (const gone of ['RM-竞速入口', 'RM-竞速入口-均衡', '网页竞速']) {
+  assert(!staleRaceOut['proxy-groups'].some(g => g.name === gone), '旧竞速分组须删除：' + gone)
+  for (const g of staleRaceOut['proxy-groups']) {
+    assert(!Array.isArray(g.proxies) || !g.proxies.includes(gone), g.name + ' 不得残留对已删竞速分组的引用：' + gone)
+  }
+  assert(!staleRaceOut.rules.some(r => typeof r === 'string' && r.endsWith(',' + gone)), '不得残留指向已删竞速分组的规则：' + gone)
+}
+assert(!staleRaceOut.proxies.some(p => p && p.port === 47892 && p.server === '127.0.0.1'), '旧竞速代理须清理')
+assert.deepStrictEqual(staleRaceOut.listeners.map(l => l.name).filter(n => n !== 'rm-probe'), ['mine'], '旧竞速 listener 须清理，用户 listener 保留')
+assert(!staleRaceOut.listeners.some(l => l && l.port >= 47892 && l.port <= 47896), '旧竞速端口不得残留')
+assert(staleRaceOut.rules.includes('DOMAIN,keep.example,DIRECT'), '用户规则保留')
+assert.deepStrictEqual(main(copy(staleRaceOut)).rules, staleRaceOut.rules, '清理后重复覆写稳定')
+
+// ---- rm-direct：旧版 RouteMind 装的删掉，用户自定义的保留 ----
+const legacyDirectProvider = { type: 'http', behavior: 'domain', format: 'text', url: 'http://127.0.0.1:47891/direct.txt', path: './ruleset/rm-direct.txt', interval: 600, proxy: 'DIRECT' }
+const legacyDirect = copy(base)
+legacyDirect['rule-providers'] = { 'rm-direct': copy(legacyDirectProvider) }
+legacyDirect.rules = ['RULE-SET,rm-direct,DIRECT', 'DOMAIN,keep.example,DIRECT', 'MATCH,PROXY']
+const legacyDirectLogs = []
+console.log = message => legacyDirectLogs.push(String(message))
+let legacyDirectOut
+try {
+  legacyDirectOut = main(legacyDirect)
+} finally {
+  console.log = originalConsoleLog
+}
+assert(!('rm-direct' in legacyDirectOut['rule-providers']), '旧版 RouteMind 安装的 rm-direct provider 须移除')
+assert(!legacyDirectOut.rules.some(r => /^RULE-SET,rm-direct,/i.test(r)), '指向旧版 rm-direct 的规则须一并清理')
+assert(legacyDirectOut.rules.includes('DOMAIN,keep.example,DIRECT'), '清理 rm-direct 不得影响用户规则')
+assert(legacyDirectLogs.some(x => x.includes('已移除网站级自动直连规则集 rm-direct')), '移除 rm-direct 须记录日志')
+assert.deepStrictEqual(main(copy(legacyDirectOut)).rules, legacyDirectOut.rules)
+
+const customDirectProvider = { ...legacyDirectProvider, url: 'https://example.invalid/my-direct.txt' }
+const customDirect = copy(base)
+customDirect['rule-providers'] = { 'rm-direct': copy(customDirectProvider) }
+customDirect.rules = ['RULE-SET,rm-direct,PROXY', 'MATCH,PROXY']
+const customDirectLogs = []
+console.log = message => customDirectLogs.push(String(message))
+let customDirectOut
+try {
+  customDirectOut = main(customDirect)
+} finally {
+  console.log = originalConsoleLog
+}
+assert.deepStrictEqual(customDirectOut['rule-providers']['rm-direct'], customDirectProvider, '用户自定义的 rm-direct provider 须原样保留')
+assert(customDirectOut.rules.includes('RULE-SET,rm-direct,PROXY'), '用户引用自定义 rm-direct 的规则须保留')
+assert(customDirectLogs.some(x => x.includes('自定义规则集 rm-direct')), '保留自定义 rm-direct 须记录日志')
+assert.deepStrictEqual(main(copy(customDirectOut)).rules, customDirectOut.rules)
+assertWellFormedNot(customDirectOut.rules, '自定义 rm-direct')
 // 这里只验证生成列表顺序；动态规则匹配、空列表刷新后新连接的实际落点需由 Mihomo 联调验证。
 const aiTemplate = fs.readFileSync(path.join(__dirname, '../ai.js'), 'utf8')
 const ai = service => new Function(aiTemplate.replace('__SERVICE__', service) + ';return main')()
