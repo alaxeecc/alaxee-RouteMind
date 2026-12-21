@@ -48,18 +48,20 @@ func TestOverrideVersionOnlyAcceptsCanonicalNumericMarkers(t *testing.T) {
 }
 
 func TestAdvice(t *testing.T) {
-	current := map[string]ProxyInfo{"RM-覆写版本-25": {Type: "Selector", Hidden: true, All: []string{"DIRECT"}}}
+	current := map[string]ProxyInfo{"RM-覆写版本-25": {Type: "Selector", Hidden: true, All: []string{"REJECT", "DIRECT"}}}
 	if !overrideRevisionCurrent(current) {
-		t.Fatal("v25 marker not recognized")
+		t.Fatal("v25.1 marker not recognized")
 	}
 	if a := Advice(current, nil); !strings.Contains(a, "没有") {
 		t.Fatal(a)
 	}
 	for _, px := range []map[string]ProxyInfo{
+		{"RM-覆写版本-25": {Type: "Selector", Hidden: true, All: []string{"DIRECT"}}},
 		{"RM-覆写版本-25": {Type: "Selector", Hidden: true, All: []string{"DIRECT", "REJECT"}}},
+		{"RM-覆写版本-25": {Type: "Selector", Hidden: true, All: []string{"DIRECT", "REJECT", "REJECT"}}},
 		{"RM-覆写版本-25": {}},
-		{"RM-覆写版本-25": {Type: "Selector", All: []string{"DIRECT"}}},
-		{"RM-覆写版本-25": {Type: "Fallback", Hidden: true, All: []string{"DIRECT"}}},
+		{"RM-覆写版本-25": {Type: "Selector", All: []string{"REJECT", "DIRECT"}}},
+		{"RM-覆写版本-25": {Type: "Fallback", Hidden: true, All: []string{"REJECT", "DIRECT"}}},
 		{"RM-覆写版本-25": {Type: "Selector", Hidden: true, All: []string{"REJECT"}}},
 		{"RM-覆写版本-25": {Type: "Selector", Hidden: true, All: []string{"DIRECT", "other"}}},
 		{"RM-覆写版本-25": current["RM-覆写版本-25"], "RM-覆写版本-26": {}},

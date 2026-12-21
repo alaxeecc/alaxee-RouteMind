@@ -90,14 +90,15 @@ func overrideMarkersIn(px map[string]ProxyInfo) (version, count int) {
 	return version, count
 }
 
-// 当前 v25 修订：唯一 v25 标记，且形状为 DIRECT（隐藏 Selector）。
+// 当前 v25.1 修订：唯一 v25 标记，且形状为 REJECT,DIRECT（隐藏 Selector）。
+// 旧 v25.0 的 DIRECT 与 v24 遗留的 DIRECT,REJECT 都需刷新卡片。
 func overrideRevisionCurrent(px map[string]ProxyInfo) bool {
 	version, count := overrideMarkersIn(px)
 	if version != OverrideVersion || count != 1 {
 		return false
 	}
 	info, ok := px[fmt.Sprintf("RM-覆写版本-%d", OverrideVersion)]
-	return ok && info.Type == "Selector" && info.Hidden && slices.Equal(info.All, []string{"DIRECT"})
+	return ok && info.Type == "Selector" && info.Hidden && slices.Equal(info.All, []string{"REJECT", "DIRECT"})
 }
 
 // Advice：status.txt 最上面「需要你做的事」。
@@ -116,8 +117,8 @@ func Advice(px map[string]ProxyInfo, pxErr error) string {
 		case v > OverrideVersion:
 			todo = append(todo, fmt.Sprintf("覆写 v%d 比当前助手支持的版本新，请先更新面板和助手。", v))
 		case !overrideRevisionCurrent(px):
-			todo = append(todo, "未确认 v25 覆写：请在 Clash Party「覆写」页刷新 RouteMind.js 卡片（右上角圆形箭头）。"+
-				"旧修订可能保留自动直连或网页竞速规则。如有重复的 RouteMind.js 卡片，请关闭旧卡片并从原始配置重载。")
+			todo = append(todo, "未确认 v25.1 覆写：请在 Clash Party「覆写」页刷新 RouteMind.js 卡片（右上角圆形箭头）。"+
+				"旧修订可能保留无效 IDM 规则、自动直连或网页竞速规则。如有重复的 RouteMind.js 卡片，请关闭旧卡片并从原始配置重载。")
 		}
 	}
 	if providerContainerInvalidIn(px) {

@@ -645,12 +645,14 @@ class OverridePanelTests(unittest.TestCase):
 
     def test_override_revision_requires_a_single_exact_marker(self):
         name = 'RM-覆写版本-25'
-        current = dict(type='Selector', hidden=True, all=['DIRECT'])
+        current = dict(type='Selector', hidden=True, all=['REJECT', 'DIRECT'])
         for proxies, expected in [
             ({}, ''), ({'RM-覆写版本-0': {}, 'RM-覆写版本-025': {}}, ''),
-            ({name: current, 'RM-覆写版本-custom': {}, 'RM-覆写版本-+25': {}}, 'v25'),
+            ({name: current, 'RM-覆写版本-custom': {}, 'RM-覆写版本-+25': {}}, 'v25.1'),
+            ({name: dict(current, all=['DIRECT'])}, 'v25'),
             ({name: dict(current, all=['DIRECT', 'REJECT'])}, 'v25'),
-            ({name: dict(all=['DIRECT'])}, 'v25'),
+            ({name: dict(current, all=['DIRECT', 'REJECT', 'REJECT'])}, 'v25'),
+            ({name: dict(all=['REJECT', 'DIRECT'])}, 'v25'),
             ({name: dict(current, hidden=False)}, 'v25'),
             ({name: dict(current, type='Fallback')}, 'v25'), ({name: {}}, 'v25'), ({name: None}, 'v25'),
             ({name: current, 'RM-覆写版本-24': {}}, 'v24'), ({'RM-覆写版本-24': {}}, 'v24'),
@@ -662,7 +664,8 @@ class OverridePanelTests(unittest.TestCase):
         for marker, probe, message in [
             ('', False, '先启动助手'), ('v24', True, '关闭旧卡片并从原始配置重载'),
             ('v24', True, desktop.OVERRIDE_REFRESH), ('v24', False, desktop.OVERRIDE_REFRESH),
-            ('v25', True, '已检测到 v25 覆写'), ('v25', False, '未检测到测速分组'),
+            ('v25', True, desktop.OVERRIDE_REFRESH), ('v25', False, desktop.OVERRIDE_REFRESH),
+            ('v25.1', True, '已检测到 v25.1 覆写'), ('v25.1', False, '未检测到测速分组'),
         ]:
             with self.subTest(marker=marker, probe=probe):
                 self.widgets.clear()
@@ -673,7 +676,7 @@ class OverridePanelTests(unittest.TestCase):
                 header, = self.matching('运行中')
                 self.assertEqual(header['text'].split('·')[-1].strip(), '覆写 ' + (marker or '未检测到'))
                 self.assertTrue(self.matching(message))
-                self.assertEqual(bool(self.matching(desktop.OVERRIDE_REFRESH)), marker == 'v24')
+                self.assertEqual(bool(self.matching(desktop.OVERRIDE_REFRESH)), marker in ('v24', 'v25'))
 
     def test_diagnosis_requires_current_override(self):
         self.panel.snapshot = ('dns', {}, 0, 'rule')
@@ -683,8 +686,9 @@ class OverridePanelTests(unittest.TestCase):
         diag = Mock(panel=self.panel, testing=False)
         for marker, message, ready in [
             ('v24', desktop.OVERRIDE_REFRESH, False),
-            ('', '请检查 v25 覆写', False),
-            ('v25', 'v25 已取消网页竞速对照', True),
+            ('', '请检查 v25.1 覆写', False),
+            ('v25', desktop.OVERRIDE_REFRESH, False),
+            ('v25.1', 'v25 已取消网页竞速对照', True),
             ('v26', '请先更新面板和助手', False),
         ]:
             with self.subTest(marker=marker):

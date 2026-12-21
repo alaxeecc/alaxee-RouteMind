@@ -26,7 +26,7 @@ import updater
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
 FONT = 'Microsoft YaHei UI'
-VERSION = '25.0'
+VERSION = '25.1'
 AB_VERSIONS = ('24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', '24.10', '24.11')
 PAUSE_VERSIONS = ('24.1', *AB_VERSIONS)
 
@@ -79,16 +79,17 @@ def helper_status():
 
 
 OVERRIDE_MAJOR = 25
-OVERRIDE_REVISION = f'v{OVERRIDE_MAJOR}'
+OVERRIDE_REVISION = f'v{OVERRIDE_MAJOR}.1'
+OVERRIDE_MARKER = ['REJECT', 'DIRECT']
 OVERRIDE_REFRESH = '覆写需要更新：请在 Clash Party「覆写」页刷新 RouteMind.js 卡片（右上角圆形箭头）。'
 
 
 def override_version(proxies):
     versions = [int(key.split('-')[-1]) for key in proxies if re.fullmatch('RM-覆写版本-[1-9][0-9]*', key)]
-    # 单一 v25 标记且形状为 DIRECT；多个版本不能确认已干净升级。
+    # 单一 v25 标记且形状为 REJECT,DIRECT；旧 v25.0（DIRECT）和 v24（DIRECT,REJECT）都需刷新。
     group = proxies.get(f'RM-覆写版本-{OVERRIDE_MAJOR}')
     if (versions == [OVERRIDE_MAJOR] and isinstance(group, dict) and group.get('type') == 'Selector'
-            and group.get('hidden') is True and group.get('all') == ['DIRECT']):
+            and group.get('hidden') is True and group.get('all') == OVERRIDE_MARKER):
         return OVERRIDE_REVISION
     return f'v{min(versions)}' if versions else ''
 

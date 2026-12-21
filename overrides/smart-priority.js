@@ -143,9 +143,10 @@ function main(config) {
   const OVERRIDE_VERSION = 25
   const PROVIDER_CONFLICT_PREFIX = 'RM-RouteMind-ProviderConflict-'
   const ROUTEMIND_CONFLICT_MARKERS = ['all', 'rm-heavy', 'rm-medium', 'rm-direct'].map(name => PROVIDER_CONFLICT_PREFIX + name)
-  // v25 标记固定为 DIRECT，沿用组名，让旧卡片后执行时也能覆盖新标记。
+  // v25.1 标记形状为 REJECT,DIRECT，区别于旧 v25.0（DIRECT）和 v24 遗留（DIRECT,REJECT）；
+  // 沿用组名，让旧卡片后执行时也能覆盖新标记。
   const versionName = 'RM-覆写版本-' + OVERRIDE_VERSION
-  const revision = ['DIRECT']
+  const revision = ['REJECT', 'DIRECT']
   for (let i = groups.length - 1; i >= 0; i--) {
     const g = groups[i]
     if (!g || typeof g.name !== 'string') continue

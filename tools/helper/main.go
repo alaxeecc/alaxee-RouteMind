@@ -43,7 +43,7 @@ const exeName = "routemind-helper.exe"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "25.0"
+const Version = "25.1"
 
 func main() {
 	var (
