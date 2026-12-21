@@ -116,7 +116,10 @@ type aiResult struct {
 }
 
 func (r aiResult) passed() bool {
-	return r.known && r.delay > 0 && r.why != aiUnexpected
+	// A target rejection is inconclusive for scoring, but it is not a pass
+	// either: a candidate the target refuses anonymously cannot be confirmed
+	// for that destination, so it is never selected over the current exit.
+	return r.known && r.delay > 0 && r.why != aiUnexpected && !r.targetRejected
 }
 
 // mergeProbe folds the generic and the target result into the round's
@@ -127,7 +130,9 @@ func mergeProbe(g, t aiResult) aiResult {
 		delay: g.delay, known: g.known, why: g.why,
 		knownTarget: t.known, targetDelay: t.delay,
 		genericRejected: g.why == aiUnexpected,
-		targetRejected:  t.known && t.why == aiUnexpected,
+		// A status mismatch from the URL history arrives as known=false, so the
+		// rejection is identified by its reason, not by the known flag.
+		targetRejected: t.why == aiUnexpected,
 	}
 	if !t.known {
 		return m
@@ -261,7 +266,7 @@ func (h *aiPoolHealth) recordResult(id aiCandidate, now time.Time, res aiResult)
 	// success-rate can degrade over time.
 	if res.knownGeneric && !res.genericRejected {
 		h.record(id, now, res.genericDelay, false)
-	} else if res.known && res.why != aiUnexpected {
+	} else if !res.genericRejected && res.known && res.why != aiUnexpected {
 		h.record(id, now, res.delay, false)
 	}
 	if res.knownTarget && !res.targetRejected {
@@ -477,7 +482,11 @@ func (h *aiPoolHealth) choose(ctx context.Context, r aiPoolRoute, now time.Time,
 	if !ok {
 		return "", current
 	}
-	if current.known && (current.delay == 0 || current.why == aiUnexpected) {
+	// Only an explicit transport failure grows the streak. A status mismatch
+	// (aiUnexpected) is inconclusive: an anonymous probe cannot tell a dead exit
+	// from an endpoint that rejects anonymous requests, so it breaks the streak
+	// instead of demoting the exit that is carrying the user's traffic.
+	if current.known && current.delay == 0 && current.why != aiUnexpected {
 		h.fails++
 	} else {
 		h.fails = 0

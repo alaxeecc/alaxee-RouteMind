@@ -307,18 +307,18 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 		} else {
 			res.delay, res.known, res.why = g.delay, g.known, g.why
 		}
-		// A status rejection is not a generic transport failure, but it is a
-		// decisive answer from the current exit: the learned service is not
-		// usable there. Keep the streak only when the target itself rejected us;
-		// the generic endpoint alone cannot judge account access. The generic
-		// sample remains inconclusive and candidate scores stay unchanged.
-		if name == r.current && targetUnexpected {
-			res.known, res.delay, res.why = true, 0, aiUnexpected
-		}
+		// A status rejection (401/403/429) is inconclusive: an anonymous probe
+		// cannot judge account access, so it never grows the failure streak and
+		// never moves the user's traffic. Only an explicit transport failure
+		// (timeout, refused connection) demotes the current exit; real account
+		// problems surface through the traffic evidence loop instead.
+		//
 		// Coming back from a manual pin, an authenticated relay may reject
 		// anonymous HEAD. Only re-test the recently observed, eligible node;
 		// never treat the HTTP rejection itself as positive API evidence, and
-		// never score the provisional check.
+		// never score the provisional check. A rejection is inconclusive and a
+		// generic pass alongside it still carries a positive delay; only an
+		// explicit transport failure (known, delay 0) skips the neutral re-test.
 		if r.current == "REJECT" && name == r.prefer && rejected && !(res.known && res.delay == 0) && e.observedExit(service, r, name) {
 			if neutral := ctl.poolDelay(call, slot, name, e.cfg.aiBootstrapURL, true); neutral.passed() {
 				return aiResult{delay: neutral.delay, known: true, why: aiProvisional, knownTransfer: true}

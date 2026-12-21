@@ -96,44 +96,138 @@ func TestAdaptiveTargetChangePreservesGenericScore(t *testing.T) {
 	}
 }
 
-// ---- Target status rejection keeps the explicit-failure streak ----
+// ---- Target status rejection never demotes a working exit ----
 
-func TestAdaptiveTargetRejectionStreakSwitches(t *testing.T) {
+// A 401/403/429 from either signal is inconclusive: an anonymous probe cannot
+// judge account access. It must not grow the explicit-failure streak, must not
+// move the exit that carries the user's traffic, and must not enter the target
+// score history. Only an explicit transport failure escalates.
+func TestAdaptiveTargetRejectionKeepsExit(t *testing.T) {
 	r := aiPoolRoute{current: "primary", target: "https://api.example/", lanes: 2, source: "learned",
 		nodes: []aiCandidate{{Name: "primary", Type: "Http"}, {Name: "backup", Type: "Http"}}}
 	var h aiPoolHealth
 	now := time.Now()
-	// The generic endpoint and the candidate always answer. A 401/403/429 on
-	// the learned target is a decisive current-exit failure, never a positive
-	// vote for any candidate.
 	probe := func(_ context.Context, _ int, name string) aiResult {
 		if name == "primary" {
-			return mergeProbe(
-				aiResult{knownGeneric: true, genericDelay: 20},
-				aiResult{known: true, knownTarget: true, targetDelay: 0, why: aiUnexpected},
+			// The exit reaches the generic endpoint; the learned target answers
+			// with a status the anonymous probe must not interpret (the URL
+			// history reports a mismatch as known=false). The per-signal fields
+			// mirror what checkPool sets after merging.
+			res := mergeProbe(
+				aiResult{known: true, delay: 20},
+				aiResult{known: false, why: aiUnexpected},
 			)
+			res.knownGeneric, res.genericDelay = true, 20
+			return res
 		}
-		return aiResult{knownGeneric: true, genericDelay: 40, knownTarget: true, targetDelay: 40, delay: 40, known: true, why: ""}
+		return aiResult{known: true, knownGeneric: true, genericDelay: 40, delay: 40,
+			knownTarget: true, targetDelay: 40}
 	}
-	for i, want := range []string{"", "", "backup"} {
+	for i := 0; i < 5; i++ {
 		choice, _ := h.choose(context.Background(), r, now.Add(time.Duration(i)*time.Second), probe)
-		if choice != want {
-			t.Fatalf("round %d: got %q, want %q", i+1, choice, want)
+		if choice != "" {
+			t.Fatalf("round %d: status rejection switched the exit: %q", i+1, choice)
 		}
-		if i < 2 && h.fails != i+1 {
-			t.Fatalf("round %d: status rejection broke the streak: %d", i+1, h.fails)
+		if h.fails != 0 {
+			t.Fatalf("round %d: status rejection grew the failure streak: %d", i+1, h.fails)
 		}
 	}
-	for _, s := range h.score(aiCandidate{Name: "backup", Type: "Http"}).generic {
+	primary := aiCandidate{Name: "primary", Type: "Http"}
+	if got := h.score(primary).target; len(got) != 0 {
+		t.Fatalf("status rejection entered the target score history: %+v", got)
+	}
+	if got := h.score(primary).generic; len(got) != 5 {
+		t.Fatalf("generic passes were not scored: %+v", got)
+	}
+	for _, s := range h.score(primary).generic {
 		if s.delay <= 0 {
-			t.Fatal("candidate was scored as a failure: delay 0")
+			t.Fatalf("generic pass scored as a failure: %+v", h.score(primary).generic)
 		}
 	}
-	if len(h.score(aiCandidate{Name: "primary", Type: "Http"}).generic) != 0 {
-		t.Fatal("status rejection entered the generic score history")
+	// A real transport failure still escalates: aiFailStreak explicit failures
+	// switch away, so the rejection rule above cannot hide a dead exit.
+	transport := func(_ context.Context, _ int, name string) aiResult {
+		if name == "primary" {
+			return aiResult{known: true, knownGeneric: true, genericDelay: 0, delay: 0, why: "检测超时"}
+		}
+		return aiResult{known: true, knownGeneric: true, genericDelay: 40, delay: 40,
+			knownTarget: true, targetDelay: 40}
 	}
-	if len(h.score(aiCandidate{Name: "primary", Type: "Http"}).target) != 0 {
-		t.Fatal("status rejection entered the target score history")
+	var switched string
+	for i := 0; i < aiFailStreak; i++ {
+		now = now.Add(time.Second)
+		switched, _ = h.choose(context.Background(), r, now, transport)
+	}
+	if switched != "backup" {
+		t.Fatalf("explicit transport failures no longer switch: %q", switched)
+	}
+}
+
+// A candidate that passes the generic endpoint but is rejected by the target
+// cannot replace the current exit: the target is the only signal that says the
+// candidate reaches the destination this pool is configured for. Its generic
+// pass is still scored, its target rejection is not, and a candidate that
+// passes the target becomes selectable again.
+func TestAdaptiveTargetRejectedCandidateNotSelected(t *testing.T) {
+	r := aiPoolRoute{current: "primary", target: "https://example.com/", lanes: 4, source: "manual",
+		nodes: []aiCandidate{{Name: "primary", Type: "Http"}, {Name: "openai", Type: "Http"}, {Name: "backup", Type: "Http"}}}
+	var h aiPoolHealth
+	now := time.Now()
+	backupPass := false
+	probe := func(_ context.Context, _ int, name string) aiResult {
+		switch name {
+		case "primary":
+			res := mergeProbe(
+				aiResult{known: true, delay: 0, why: "检测超时"},
+				aiResult{known: true, delay: 0, why: "检测超时"},
+			)
+			res.knownGeneric, res.genericDelay = true, 0
+			return res
+		case "openai":
+			res := mergeProbe(
+				aiResult{known: true, delay: 20},
+				aiResult{known: false, why: aiUnexpected},
+			)
+			res.knownGeneric, res.genericDelay = true, 20
+			return res
+		default:
+			if !backupPass {
+				return mergeProbe(
+					aiResult{known: false, why: aiUnexpected},
+					aiResult{known: false, why: aiUnexpected},
+				)
+			}
+			res := mergeProbe(
+				aiResult{known: true, delay: 30},
+				aiResult{known: true, delay: 30},
+			)
+			res.knownGeneric, res.genericDelay = true, 30
+			res.knownTarget, res.targetDelay = true, 30
+			return res
+		}
+	}
+	for i := 1; i <= aiFailStreak; i++ {
+		choice, _ := h.choose(context.Background(), r, now.Add(time.Duration(i)*time.Second), probe)
+		if choice != "" {
+			t.Fatalf("round %d: target-rejected candidate was selected: %q", i, choice)
+		}
+		if h.fails != i {
+			t.Fatalf("round %d: explicit failure streak %d, want %d", i, h.fails, i)
+		}
+	}
+	openai := aiCandidate{Name: "openai", Type: "Http"}
+	if scores := h.score(openai); len(scores.target) != 0 || len(scores.generic) != aiFailStreak {
+		t.Fatalf("target-rejected candidate scores: %+v", scores)
+	}
+	for _, s := range h.score(openai).generic {
+		if s.delay != 20 {
+			t.Fatalf("generic pass mis-scored: %+v", h.score(openai).generic)
+		}
+	}
+	backupPass = true
+	choice, _ := h.choose(context.Background(), r, now.Add(time.Duration(aiFailStreak+1)*time.Second), probe)
+	if choice != "backup" {
+		t.Fatalf("target-verified candidate was not selected: %q", choice)
 	}
 }
 
@@ -150,6 +244,129 @@ func TestAdaptiveGenericRejectionNeverScoresCandidate(t *testing.T) {
 	for _, id := range r.nodes {
 		if len(h.score(id).generic) != 0 || len(h.score(id).target) != 0 {
 			t.Fatal("inconclusive status rejection entered the score history")
+		}
+	}
+}
+
+// Merge precedence between the generic and the learned-target signal: a known
+// target verdict must never be erased by a missing generic result, while a
+// generic failure is still decisive when the target is unknown.
+func TestAdaptiveMergeProbePrecedence(t *testing.T) {
+	// No target: generic failure is decisive.
+	merge := mergeProbe(
+		aiResult{known: true, knownGeneric: true, genericDelay: 0},
+		aiResult{},
+	)
+	if !merge.known || merge.delay != 0 {
+		t.Fatalf("generic failure must be explicit: %+v", merge)
+	}
+
+	// Target failure overrides an unknown generic result.
+	merge = mergeProbe(
+		aiResult{knownGeneric: false},
+		aiResult{known: true, knownTarget: true, delay: 0},
+	)
+	if !merge.known || merge.delay != 0 {
+		t.Fatalf("target failure must survive unknown generic: %+v", merge)
+	}
+
+	// Generic failure survives an unknown target result.
+	merge = mergeProbe(
+		aiResult{known: true, knownGeneric: true, genericDelay: 0},
+		aiResult{},
+	)
+	if !merge.known || merge.delay != 0 {
+		t.Fatalf("generic failure must survive unknown target: %+v", merge)
+	}
+
+	// When both are known and the target passes, the target delay wins even
+	// if the generic probe failed.
+	merge = mergeProbe(
+		aiResult{known: true, knownGeneric: true, genericDelay: 0},
+		aiResult{known: true, knownTarget: true, delay: 20},
+	)
+	if !merge.known || merge.delay != 20 {
+		t.Fatalf("target pass must override generic failure: %+v", merge)
+	}
+
+	// A generic pass with a target status rejection: the generic delay stays
+	// available for scoring, but the merged verdict is not a pass and the
+	// rejection is attributed to the target signal only.
+	merge = mergeProbe(
+		aiResult{known: true, delay: 20},
+		aiResult{known: false, why: aiUnexpected},
+	)
+	if merge.passed() {
+		t.Fatalf("target-rejected candidate passed: %+v", merge)
+	}
+	if merge.knownGeneric || merge.genericRejected || !merge.targetRejected || merge.knownTarget {
+		t.Fatalf("target rejection mis-attributed: %+v", merge)
+	}
+}
+
+// A generic-only failure is a real candidate failure and lowers its rate; a
+// status mismatch is inconclusive and must not enter the generic history.
+func TestAdaptiveGenericFailureRecordedAndRejectionSkipped(t *testing.T) {
+	var h aiPoolHealth
+	now := time.Now()
+	id := aiCandidate{Name: "a", Type: "Http"}
+
+	// Explicit generic failure: delay 0 is a transport failure and is recorded.
+	h.recordResult(id, now, aiResult{known: true, knownGeneric: true, genericDelay: 0})
+	if len(h.score(id).generic) != 1 || h.score(id).generic[0].delay != 0 {
+		t.Fatalf("explicit generic failure not recorded: %+v", h.score(id).generic)
+	}
+	if q := quality(h.score(id).generic); q.good != 0 {
+		t.Fatalf("delay 0 should not be a good sample: %+v", q)
+	}
+
+	// Inconclusive status mismatch: must not enter either history.
+	h.recordResult(id, now.Add(time.Second), aiResult{
+		known: true, knownGeneric: true, genericDelay: 0,
+		genericRejected: true, why: aiUnexpected,
+	})
+	if len(h.score(id).generic) != 1 {
+		t.Fatalf("unexpected status must not add generic sample: %+v", h.score(id).generic)
+	}
+}
+
+// A status rejection must break an in-progress failure streak: the same round
+// sequence as the Windows integration fixture (fail, fail, 401/403/429) must
+// keep the current exit and reset the streak, then three explicit failures
+// still switch.
+func TestAdaptiveStatusRejectionBreaksFailureStreak(t *testing.T) {
+	r := aiPoolRoute{current: "primary", target: "https://api.example/", lanes: 2, source: "learned",
+		nodes: []aiCandidate{{Name: "primary", Type: "Http"}, {Name: "backup", Type: "Http"}}}
+	var h aiPoolHealth
+	now := time.Now()
+	round := func(primary aiResult) string {
+		choice, _ := h.choose(context.Background(), r, now, func(_ context.Context, _ int, name string) aiResult {
+			if name == "primary" {
+				return primary
+			}
+			return aiResult{known: true, delay: 40, knownGeneric: true, genericDelay: 40}
+		})
+		now = now.Add(time.Second)
+		return choice
+	}
+	fail := aiResult{known: true, delay: 0, knownGeneric: true, genericDelay: 0, why: "检测超时"}
+	// Both signals rejected the anonymous probe: merged result stays unknown.
+	reject := aiResult{known: false, why: aiUnexpected}
+	for i := 1; i <= 2; i++ {
+		if choice := round(fail); choice != "" || h.fails != i {
+			t.Fatalf("failure %d: choice %q fails %d", i, choice, h.fails)
+		}
+	}
+	if choice := round(reject); choice != "" || h.fails != 0 {
+		t.Fatalf("status rejection must break the streak: choice %q fails %d", choice, h.fails)
+	}
+	for i := 1; i <= aiFailStreak; i++ {
+		choice := round(fail)
+		if i < aiFailStreak && choice != "" {
+			t.Fatalf("switched too early at failure %d: %q", i, choice)
+		}
+		if i == aiFailStreak && choice != "backup" {
+			t.Fatalf("third explicit failure did not switch: %q", choice)
 		}
 	}
 }
@@ -372,8 +589,8 @@ func TestAdaptiveInFlightNotBlocked(t *testing.T) {
 	if choice := roundWithRes(rejected); choice != "" {
 		t.Fatalf("confirmed live exit lost in-flight protection: %q", choice)
 	}
-	if h.fails != 1 {
-		t.Fatalf("confirmed live exit did not accumulate the rejection: %d", h.fails)
+	if h.fails != 0 {
+		t.Fatalf("anonymous rejection grew the failure streak: %d", h.fails)
 	}
 	h.reportFlow("leaf", now, true, 2)
 	if choice := roundWithRes(rejected); choice != "other" {
