@@ -12,7 +12,7 @@ assert diagnosis.core_pid(pipe) == int(sys.argv[2])
 ports = diagnosis.core_listeners(pipe, desktop.MAGPIE_PORTS.values())
 assert ports == {47898, 47899}, ports
 proxies = pipe.get('/proxies')['proxies']
-assert desktop.override_version(proxies) == 'v24.2', 'Smart did not expose the v24.2 marker to the panel'
+assert desktop.override_version(proxies) == desktop.OVERRIDE_REVISION, 'Smart did not expose the current override marker to the panel'
 inventory = routemind.inventory(proxies, pipe.get('/providers/proxies')['providers'])
 state, directory = sys.argv[3], Path(sys.argv[4])
 for service in desktop.MAGPIE_PORTS:

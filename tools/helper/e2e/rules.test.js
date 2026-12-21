@@ -54,7 +54,7 @@ try {
   assert.deepStrictEqual(main(malformedGroups), malformedGroups, 'proxy-groups 非数组时必须原样保留并跳过覆写')
   malformedRulesOut = main(malformedRules)
   assert.deepStrictEqual(malformedRulesOut.rules, malformedRulesBefore, 'rules 非数组时必须保留输入容器')
-  assert(malformedRulesOut['proxy-groups'].some(x => x.name === 'RM-覆写版本-24'), 'rules 容器无效时仍可报告已检查的 v24 provider 状态')
+  assert(malformedRulesOut['proxy-groups'].some(x => x.name === 'RM-覆写版本-25'), 'rules 容器无效时仍可报告已检查的 v24 provider 状态')
   assert.strictEqual(main(null), null, '非对象配置应原样返回')
 } finally {
   console.log = originalConsoleLog
@@ -67,7 +67,6 @@ assert(malformedConfigLogs.some(message => message.includes('配置不是对象'
 const expectedProviders = {
   'rm-medium': { type: 'http', behavior: 'domain', format: 'text', url: 'http://127.0.0.1:47891/medium.txt', path: './ruleset/rm-medium.txt', interval: 600, proxy: 'DIRECT' },
   'rm-heavy': { type: 'http', behavior: 'domain', format: 'text', url: 'http://127.0.0.1:47891/heavy.txt', path: './ruleset/rm-heavy.txt', interval: 600, proxy: 'DIRECT' },
-  'rm-direct': { type: 'http', behavior: 'domain', format: 'text', url: 'http://127.0.0.1:47891/direct.txt', path: './ruleset/rm-direct.txt', interval: 600, proxy: 'DIRECT' },
 }
 for (const [name, expected] of Object.entries(expectedProviders)) {
   assert.deepStrictEqual(result['rule-providers'][name], expected, '缺少的 provider 应安装 RouteMind 本机动态列表配置')
@@ -93,7 +92,7 @@ assert(!extraFieldOut.rules.some(x => /^RULE-SET,rm-medium,/i.test(x)), '额外 
 assert(extraFieldOut['proxy-groups'].some(x => x.name === 'RM-RouteMind-ProviderConflict-rm-medium'))
 
 // 不兼容同名 provider：保留用户定义，不注入引用它的新 RouteMind 规则，并输出供助手读取的冲突标记。
-for (const name of ['rm-heavy', 'rm-medium', 'rm-direct']) {
+for (const name of ['rm-heavy', 'rm-medium']) {
   const providerCollision = copy(base)
   const legacyProvider = { ...expectedProviders[name], url: 'https://example.invalid/user-owned.txt' }
   providerCollision['rule-providers'] = { [name]: copy(legacyProvider) }
@@ -149,7 +148,7 @@ absentGroupsConflict.rules = ['RULE-SET,rm-heavy,PROXY', 'MATCH,PROXY']
 const absentGroupsOut = main(absentGroupsConflict)
 assert(Array.isArray(absentGroupsOut['proxy-groups']), 'proxy-groups 字段缺失时可建立可审计的分组容器')
 assert.deepStrictEqual(absentGroupsOut['rule-providers']['rm-heavy'], absentGroupsLegacy, 'proxy-groups 字段缺失时保留冲突 provider')
-assert(absentGroupsOut['proxy-groups'].some(x => x.name === 'RM-覆写版本-24'), 'proxy-groups 字段缺失时仍标记已审计的 v24 状态')
+assert(absentGroupsOut['proxy-groups'].some(x => x.name === 'RM-覆写版本-25'), 'proxy-groups 字段缺失时仍标记已审计的 v24 状态')
 assert(absentGroupsOut['proxy-groups'].some(x => x.name === 'RM-RouteMind-ProviderConflict-rm-heavy'), 'proxy-groups 字段缺失时仍标记 provider 冲突')
 assert.strictEqual(absentGroupsOut.rules.filter(x => x === 'RULE-SET,rm-heavy,PROXY').length, 1, 'proxy-groups 字段缺失时精确保留原冲突规则')
 assert(!absentGroupsOut.rules.some(x => /^RULE-SET,rm-heavy,/i.test(x) && x !== 'RULE-SET,rm-heavy,PROXY'), 'proxy-groups 字段缺失时不新增冲突 provider 引用')
@@ -204,44 +203,35 @@ assert(!repairedOut['proxy-groups'].some(x => x.name === 'RM-RouteMind-ProviderC
 assert(repairedOut.rules.some(x => /^RULE-SET,rm-heavy,/i.test(x)), 'provider 容器修复后重新启用动态规则')
 
 const versionGroups = profile => profile['proxy-groups'].filter(g => /^RM-覆写版本-\d+$/.test(g.name))
-const currentMarker = { name: 'RM-覆写版本-24', type: 'select', hidden: true, proxies: ['DIRECT', 'REJECT'] }
-const legacyMarker = { ...currentMarker, proxies: ['DIRECT'] }
+const currentMarker = { name: 'RM-覆写版本-25', type: 'select', hidden: true, proxies: ['DIRECT'] }
+const legacyMarker = { ...currentMarker, proxies: ['DIRECT', 'REJECT'] }
 for (const profile of [result, again, reservedLikeOut]) {
-  assert.deepStrictEqual(versionGroups(profile), [currentMarker], 'v24.2 只保留一个新版隐藏标记')
+  assert.deepStrictEqual(versionGroups(profile), [currentMarker], 'v25 只保留一个隐藏标记')
 }
 const cleanUpgrade = copy(base)
 cleanUpgrade['proxy-groups'].push(copy(legacyMarker))
 assert.deepStrictEqual(versionGroups(main(cleanUpgrade)), [currentMarker], '没有旧竞速规则时可直接升级')
 
-// 模拟 v24.1 卡片先执行：通用 443 规则排在用户直连例外之前。
+// v25 覆写会清理旧版竞速规则和旧标记，而不是保留旧卡片产生的不确定路径。
 const stacked = copy(result)
-versionGroups(stacked)[0].proxies = ['DIRECT']
-const broadRace = 'AND,((NETWORK,TCP),(DST-PORT,443)),网页竞速'
-assert(stacked.rules.includes(broadRace))
+versionGroups(stacked)[0].proxies = ['DIRECT', 'REJECT']
+const broadRace = 'AND,((NETWORK,TCP),(DST-PORT,443)),PROXY'
+stacked.rules.unshift(broadRace)
 stacked.rules.splice(stacked.rules.indexOf(broadRace) + 1, 0, 'DOMAIN,personal.example,DIRECT')
-const upgradeLogs = []
-console.log = message => upgradeLogs.push(String(message))
-try {
-  const stale = main(copy(stacked))
-  assert.deepStrictEqual(stale.rules, stacked.rules, '不能擅自重排已存在的规则')
-  assert.deepStrictEqual(versionGroups(stale), [legacyMarker], '不能把旧卡片生成的规则误报为新版')
-  stale['proxy-groups'].push(copy(currentMarker))
-  assert.deepStrictEqual(versionGroups(main(stale)), [legacyMarker], '混合标记不能掩盖旧规则')
-} finally {
-  console.log = originalConsoleLog
-}
-assert(upgradeLogs.some(message => message.includes('关闭重复的 RouteMind.js 卡片') && message.includes('从原始配置重载')))
+const stale = main(copy(stacked))
+assert(stale.rules.includes(broadRace), '不删除用户原有的 443 规则')
+assert.deepStrictEqual(versionGroups(stale), [currentMarker], '旧标记须升级为 v25 形状')
+assert(stale.rules.includes('DOMAIN,personal.example,DIRECT'), '用户规则须保留')
 const customRace = copy(base)
 customRace.rules.unshift('DST-PORT,443,网页竞速')
 assert.deepStrictEqual(versionGroups(main(customRace)), [currentMarker], '无旧标记时不猜测用户规则来源')
 
-const direct = result.rules.findIndex(x => /^RULE-SET,rm-direct,/i.test(x))
 const heavy = result.rules.findIndex(x => /^RULE-SET,rm-heavy,/i.test(x))
-const fixed = result.rules.findIndex(x => /^DOMAIN-SUFFIX,googlevideo\.com,/i.test(x))
 const medium = result.rules.findIndex(x => /^RULE-SET,rm-medium,/i.test(x))
 const match = result.rules.findIndex(x => /^MATCH,/i.test(x))
-assert(direct >= 0 && heavy > direct && medium > heavy && match > medium, '干净基础配置中的自动规则应在兜底前，规则优先级发生变化需重新审查')
-assert.strictEqual(fixed, -1, 'v24 不应自动插入特定网站规则')
+assert(!result.rules.some(x => /^RULE-SET,rm-direct,/i.test(x)), 'v25 不生成自动直连规则')
+assert(heavy >= 0 && medium > heavy && match > medium, '干净基础配置中的自动规则应在兜底前，规则优先级发生变化需重新审查')
+assert(!result.rules.some(x => /^DOMAIN-SUFFIX,googlevideo\.com,/i.test(x)), 'v25 不应自动插入特定网站规则')
 assert(result.rules.some(x => /^RULE-SET,rm-heavy,大流量优选/i.test(x)), '保留动态大流量规则')
 // 不删除用户原配置中已有的后缀规则；已有规则仍可能把流量指向大流量。
 const userRule = copy(base)
@@ -313,8 +303,8 @@ for (const [service, domain] of Object.entries(services)) {
     assert.strictEqual(out.rules[0], explicit)
     const pos = out.rules.indexOf(rule)
     assert(pos > 0)
-    assert(out.rules.every((r, i) => !/^(RULE-SET,rm-|AND,|MATCH,|GEOSITE,geolocation-!cn,)/.test(r) || i > pos))
-    assert.deepStrictEqual(out.rules.filter(r => !r.endsWith(',' + group)), [explicit, ...normal.rules])
+    assert(out.rules.every((r, i) => !/^(RULE-SET,rm-|MATCH,|GEOSITE,geolocation-!cn,)/.test(r) || i > pos))
+    assert.deepStrictEqual(out.rules.filter(r => !r.endsWith(',' + group) && !/^(GEOSITE|GEOIP|IP-CIDR|IP-CIDR6|AND,|RULE-SET,rm-)/.test(r)), [explicit, 'MATCH,PROXY'])
     assert.deepStrictEqual(apply(copy(out)), out)
     assert.deepStrictEqual(out.dns, original.dns)
     assert.deepStrictEqual(out.tun, original.tun)
@@ -394,4 +384,4 @@ for (const override of [
   const invalid = { ...base, ...override }
   assert.deepStrictEqual(magpie(copy(invalid)), invalid, '冲突或输入无效时两组必须一起跳过')
 }
-console.log('v24 规则测试通过：独立域名覆写与 Magpie 双入口互不改写')
+console.log('v25 规则测试通过：独立域名覆写与 Magpie 双入口互不改写')

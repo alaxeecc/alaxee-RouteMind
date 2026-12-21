@@ -198,6 +198,10 @@ def measure(port, host, context):
 
 
 def compare(cancel, progress):
+    return 'v25 已移除网页竞速对照；确定性分流下无需此诊断。'
+
+
+def legacy_compare(cancel, progress):
     context = ssl.create_default_context()
     pairs = []
     with ThreadPoolExecutor(max_workers=2) as pool:

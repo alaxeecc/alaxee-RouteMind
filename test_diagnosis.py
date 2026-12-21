@@ -65,14 +65,12 @@ class DiagnosticsTests(unittest.TestCase):
         mixed = [(900, 100)] * 5 + [(100, None)]
         self.assertNotIn('路径更快', diag.comparison_summary(mixed))
 
-    def test_matched_sites_and_cancellation(self):
+    def test_legacy_compare_is_not_used_for_current_routing(self):
         cancel = threading.Event()
         with patch.object(diag.ssl, 'create_default_context'), patch.object(diag, 'measure') as measure:
             measure.side_effect = lambda port, *_: 300 if port == 47893 else 900
-            self.assertIn('疑似拖慢', diag.compare(cancel, lambda _: None))
-            calls = Counter(c.args[:2] for c in measure.call_args_list)
-            self.assertEqual(calls, {(p, h): 3 for p in (47892, 47893)
-                                     for h in ('www.gstatic.com', 'cp.cloudflare.com')})
+            message = diag.compare(cancel, lambda _: None)
+            self.assertIn('v25 已移除网页竞速对照', message)
+            measure.assert_not_called()
             cancel.set()
-            self.assertIsNone(diag.compare(cancel, lambda _: None))
-            self.assertEqual(measure.call_count, 12)
+            self.assertEqual(diag.compare(cancel, lambda _: None), message)

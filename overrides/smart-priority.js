@@ -1,4 +1,4 @@
-// RouteMind v24.2
+// RouteMind v25
 //
 // 安装（v22 起）：Clash Party「覆写」页顶部「输入覆写 URL」粘贴 http://127.0.0.1:47891/RouteMind.js → 导入 → 打开「全局启用」，
 //   旧的覆写关掉「全局启用」。以后助手升级、status.txt 提示覆写需要更新时，在这张卡片上点一下刷新按钮即可。
@@ -27,22 +27,16 @@
 //        列表经本机 http://127.0.0.1:47891/medium.txt、/heavy.txt 提供给规则集 rm-medium、rm-heavy。
 //        普通网页不归档，仍交给 Smart（按网站积累经验，出错、卡死、丢包时换节点）。
 //        助手没在运行时：内核用上次缓存的列表，各位置默认是 SMART-NEXUS，跟原来一样。
-//   2c. 网页竞速（v17）：Smart 只在「连接失败」时换节点；连上了但对面迟迟不回应时不会重试，网页就一顿一顿的。
-//        加密网页（TCP 443）交给助手（RM-竞速入口 = 127.0.0.1:47892）：先经过原兜底分组（Smart）走，
-//        超过「正常应该回应的时间」还没回应，再经过「均衡优选」前两名各发一次，谁先回应用谁（对冲请求）。
-//        助手经过 listener rm-race0/1/2（127.0.0.1:47893–47895，分别绑原兜底分组、RM-均衡1、RM-均衡2）出去。
-//        图片类网站（均衡优选）用 RM-竞速入口-均衡（47896）：先走均衡第 1 名，没回应再叫 Smart。
-//        网页竞速 = fallback [RM-竞速入口, 原兜底分组]：助手没运行时，失败 2 次就自动改走原兜底分组。
-//   2d. 直连竞速（v21，取代 v20 的直连优选）：新增 listener rm-race-direct（127.0.0.1:47897 → DIRECT），是 Clash 自己的直连出口。
-//        测速助手 v21 经过它验证网站能不能直连（证书必须正确；只比较 HEAD 状态码和跳转，不核对页面正文），通过后网页竞速多一路「直连」，
-//        和 Smart 同时出发，谁先回应用谁；直连失败或可疑就暂停这个网站的直连。代替浏览器扩展的「智能分流」。
-//        规则集 rm-direct（http://127.0.0.1:47891/direct.txt）→ DIRECT，放在国内直连之后：只放「直连验证通过、经代理打不开」的网站，
-//        覆盖不经过网页竞速的连接。助手没运行时列表为空、竞速入口不可用，跟 v19 一样。
+//   2c. 网页连接只走原兜底分组（Smart/用户选择的节点）。v25 不再启用网页 TLS 对冲竞速、自动替补和直连竞速：
+//        这些会按实时探测改写实际路径，跟 TUN、浏览器直连、白名单和 IDM 下载目标冲突时难以解释。
+//   2d. 不再生成 RULE-SET,rm-direct,DIRECT。国内域名/IP/内网/本机由固定规则直连，国外目标固定走代理兜底；
+//        网站级直连只保留用户自己写进原配置的规则。
 //   3. 浏览器：v12 的「浏览优选」和 RM-浏览1…6 去掉（新建的 smart 分组没经验；助手挑的低延迟节点按真实建连算并不快）。
 //      SMART-NEXUS 移到兜底分组（PROXY）最前面：原来选着「浏览优选」的，重载后自动回到 SMART-NEXUS。
 //   4. 测速网址：http://…generate_204 改成 https://（同一网址），延迟里包含打开 https 网页必有的那次加密握手；
 //      请求次数不变，不额外占 Cloudflare 额度。没写网址的分组内核默认就是 https。
-//   5. 规则：局域网、国内域名 → 直连；IDM（目标不是国内 IP）→ 下载优选；已知外国域名 → 原兜底分组；国内 IP → 直连。
+//   5. 规则：先匹配用户规则；内网/本机、国内域名/IP → DIRECT；IDM 国内目标 → DIRECT、国外目标 → 下载优选；
+//      已知外国域名 → 原兜底分组；其余按兜底规则。国内判断失败时由兜底代理处理，不把国内目标交给下载池。
 //   6. 订阅源测速间隔 ≥ 900 秒（Cloudflare 免费额度）
 //
 // 版本记录：v10 视频固定走测速第1名 → 浏览器不稳；v11 浏览器全回 Smart；v12 浏览优选（助手筛节点）→ 浏览器变差；
@@ -56,7 +50,9 @@
 //          v20 直连优选：经代理常常打不开、直连验证能打开的网站改走直连（助手自动判断、自动撤回）；
 //          v21 直连竞速：直连验证通过的网站，网页连接同时走直连和 Smart（覆盖「直连更快」，不只是「代理打不开」）；
 //          v22 由测速助手在本机提供（导入一次网址，以后点刷新更新）；关掉 Smart 收集数据。
-//          v24 不再自动添加 googlevideo.com 固定规则；保留原配置已有规则及动态分档。
+//          v25 不再自动添加 googlevideo.com 固定规则；保留原配置已有规则及动态分档。
+//          v25 确定性分流：删除网页 TLS 竞速、网站级自动直连和自动健康排序；国内/国外目标固定分流；
+//              自适应学习只决定 AI 专线和下载池的节点选择，不改变直连/代理决策。
 
 function main(config) {
   const log = (s) => console.log('[RM] ' + s)
@@ -79,8 +75,29 @@ function main(config) {
   config['proxy-groups'] = groups
   const hasGroup = (n) => groups.some((g) => g && g.name === n)
 
+  // v25：清理旧版竞速/自动直连覆写痕迹，避免旧卡片留下不确定路径。
+  const RACE_GROUPS = ['RM-竞速入口', 'RM-竞速入口-均衡', '网页竞速']
+  const RACE_LISTENERS = ['rm-race0', 'rm-race1', 'rm-race2', 'rm-race-direct']
+  const RACE_PROXIES = [47892, 47896]
+  const SKIP_PATTERNS = [
+    /^RULE-SET,rm-direct,/i,
+    /,网页竞速$/,
+    /^AND,\(\(PROCESS-NAME,IDMan\.exe\),/i,
+    /^GEOSITE,private,DIRECT$/i,
+    /^GEOSITE,cn,DIRECT$/i,
+    /^GEOIP,CN,DIRECT$/i,
+    /^IP-CIDR,(?:10\.0\.0\.0\/8|172\.16\.0\.0\/12|192\.168\.0\.0\/16|127\.0\.0\.0\/8|100\.64\.0\.0\/10|169\.254\.0\.0\/16),DIRECT,no-resolve$/i,
+    /^IP-CIDR6,(?:fc00::\/7|fe80::\/10|::1\/128),DIRECT,no-resolve$/i
+  ]
+  const isSkipRule = (r) => typeof r === 'string' && SKIP_PATTERNS.some((re) => re.test(r.trim()))
+  if (Array.isArray(config.rules)) config.rules = config.rules.filter((r) => !isSkipRule(r))
+  if (Array.isArray(config.listeners)) config.listeners = config.listeners.filter((l) => !l || !RACE_LISTENERS.includes(l.name))
+  if (Array.isArray(config.proxies)) config.proxies = config.proxies.filter((p) => !p || !RACE_PROXIES.includes(p.port) || p.server !== '127.0.0.1')
+
   // v22：不再收集数据（smart_weight_data.csv 只给人分析用，内核自己从不读它；分析已做完，网页体检由测速助手量）
-  for (const g of groups) {
+  for (let i = groups.length - 1; i >= 0; i--) {
+    const g = groups[i]
+    if (RACE_GROUPS.includes(g?.name)) { groups.splice(i, 1); continue }
     if (isSmart(g)) {
       g.uselightgbm = true
       g.collectdata = false
@@ -97,7 +114,6 @@ function main(config) {
     { group: '大流量优选', slots: ['RM-大流量1', 'RM-大流量2', 'RM-大流量3'], set: 'rm-heavy', url: 'http://127.0.0.1:47891/heavy.txt' }
   ]
   const PROBE_PORT = 47890
-  const RACE = { entry: 'RM-竞速入口', entryMedium: 'RM-竞速入口-均衡', group: '网页竞速', port: 47892, mediumPort: 47896, paths: [47893, 47894, 47895] }
   const nexus = groups.find((g) => g && g.name === 'SMART-NEXUS') || groups.find(isSmart)
   const members = (extra) => {
     const o = {}
@@ -111,26 +127,19 @@ function main(config) {
   }
   const add = (g) => { if (!hasGroup(g.name)) groups.push(g) }
   // 隐藏标记供助手识别覆写版本和 provider 冲突；这些标记组不承载任何路由。
-  const OVERRIDE_VERSION = 24
+  const OVERRIDE_VERSION = 25
   const PROVIDER_CONFLICT_PREFIX = 'RM-RouteMind-ProviderConflict-'
   const ROUTEMIND_CONFLICT_MARKERS = ['all', 'rm-heavy', 'rm-medium', 'rm-direct'].map(name => PROVIDER_CONFLICT_PREFIX + name)
-  // v24.1 的标记只有 DIRECT。沿用组名，让旧卡片后执行时也能覆盖新标记。
+  // v25 标记固定为 DIRECT，沿用组名，让旧卡片后执行时也能覆盖新标记。
   const versionName = 'RM-覆写版本-' + OVERRIDE_VERSION
-  const revision = ['DIRECT', 'REJECT']
-  let legacyMarker = false
+  const revision = ['DIRECT']
   for (let i = groups.length - 1; i >= 0; i--) {
     const g = groups[i]
     if (!g || typeof g.name !== 'string') continue
-    if (/^RM-覆写版本-\d+$/.test(g.name)) {
-      if (g.name !== versionName || !Array.isArray(g.proxies) || g.proxies.length !== revision.length ||
-          revision.some((name, j) => g.proxies[j] !== name)) legacyMarker = true
-    } else if (!ROUTEMIND_CONFLICT_MARKERS.includes(g.name)) continue
+    if (!/^RM-覆写版本-\d+$/.test(g.name) && !ROUTEMIND_CONFLICT_MARKERS.includes(g.name)) continue
     groups.splice(i, 1)
   }
-  // 已有的竞速规则不会重排；旧卡片先执行时不能把旧规则误报为已升级。
-  const staleRace = legacyMarker && rules.some(r => typeof r === 'string' && /,网页竞速$/.test(r))
-  groups.push({ name: versionName, type: 'select', proxies: staleRace ? ['DIRECT'] : revision, hidden: true })
-  if (staleRace) log('检测到旧覆写生成的竞速规则，请关闭重复的 RouteMind.js 卡片，从原始配置重载')
+  groups.push({ name: versionName, type: 'select', proxies: revision.slice(), hidden: true })
   const markProviderConflict = (name) => {
     const marker = PROVIDER_CONFLICT_PREFIX + name
     if (!hasGroup(marker)) groups.push({ name: marker, type: 'select', proxies: ['DIRECT'], hidden: true })
@@ -151,32 +160,8 @@ function main(config) {
     log('测速助手分组已就绪（测速入口 127.0.0.1:' + PROBE_PORT + '）')
   }
 
-  // ---- 网页竞速的前提：原兜底分组；没有任何分组用 include-all（否则入口会被自动塞进 Smart，绕成圈）----
-  const matchRule0 = rulesAreArray ? rules.find(isTerminalFallback) : null
-  const base = !rulesAreArray ? '' : (matchRule0 ? fallbackTarget(matchRule0) : (hasGroup('PROXY') ? 'PROXY' : ''))
-  const includeAll = groups.some((g) => g && (g['include-all'] || g['include-all-proxies'] || g['include-all-providers']))
-  const raceOK = !!(rulesAreArray && nexus && helperReady && base && base !== 'DIRECT' && hasGroup(base) && !includeAll)
-  if (nexus && helperReady && !raceOK) {
-    log('网页竞速没有启用：' + (!rulesAreArray ? 'rules 格式无效' : includeAll ? '有分组用了 include-all' : '找不到原兜底分组'))
-  }
-  if (raceOK) {
-    config.proxies = Array.isArray(config.proxies) ? config.proxies : []
-    for (const [name, port] of [[RACE.entry, RACE.port], [RACE.entryMedium, RACE.mediumPort]]) {
-      if (!config.proxies.some((p) => p && p.name === name)) config.proxies.push({ name, type: 'http', server: '127.0.0.1', port, udp: false })
-    }
-    config.listeners = Array.isArray(config.listeners) ? config.listeners : []
-    const targets = [base, 'RM-均衡1', 'RM-均衡2']
-    RACE.paths.forEach((port, i) => {
-      const name = 'rm-race' + i
-      if (!config.listeners.some((l) => l && l.name === name)) config.listeners.push({ name, type: 'mixed', listen: '127.0.0.1', port, proxy: targets[i], udp: false })
-    })
-    if (!config.listeners.some((l) => l && l.name === 'rm-race-direct')) config.listeners.push({ name: 'rm-race-direct', type: 'mixed', listen: '127.0.0.1', port: 47897, proxy: 'DIRECT', udp: false })
-    add({ name: RACE.group, type: 'fallback', proxies: [RACE.entry, base], url: 'https://www.gstatic.com/generate_204', interval: 120, timeout: 5000, 'max-failed-times': 2 })
-  }
-
   // ---- 均衡优选 / 大流量优选：助手按「预计等多久」填位置，最后退回 Smart ----
   const readyTiers = []
-  let directProviderReady = false
   const hasProviderField = Object.prototype.hasOwnProperty.call(config, 'rule-providers')
   const rawProviders = config['rule-providers']
   const providersAreObject = rawProviders && typeof rawProviders === 'object' && !Array.isArray(rawProviders)
@@ -187,7 +172,7 @@ function main(config) {
   } else if (providersAreObject) {
     rp = rawProviders
   } else {
-    // 即使当前配置缺少 Smart/助手分组，也必须报告无效容器；否则 v24 版本标记会让助手误以为可安全刷新。
+    // 即使当前配置缺少 Smart/助手分组，也必须报告无效容器；否则 v25 版本标记会让助手误以为可安全刷新。
     markProviderConflict('all')
     log('rule-providers 格式不是对象：为避免丢弃原配置，不改写容器；RouteMind 动态规则暂不注入')
   }
@@ -214,20 +199,20 @@ function main(config) {
   for (const t of TIERS) {
     providerReady.set(t.set, ensureProvider(t.set, t.url, './ruleset/' + t.set + '.txt'))
   }
-  const directReady = ensureProvider('rm-direct', 'http://127.0.0.1:47891/direct.txt', './ruleset/rm-direct.txt')
+  if (rp && Object.prototype.hasOwnProperty.call(rp, 'rm-direct')) {
+    delete rp['rm-direct']
+    log('已移除网站级自动直连规则集 rm-direct；直连/代理只由固定规则决定')
+  }
 
   if (nexus && helperReady) {
     for (const t of TIERS) {
       t.slots.forEach((n) => add(Object.assign({ name: n, type: 'select', hidden: true }, members([nexus.name]))))
-      const first = raceOK && t.set === 'rm-medium' ? [RACE.entryMedium] : []
-      const g = { name: t.group, type: 'fallback', proxies: first.concat(t.slots, [nexus.name]), url: 'https://www.gstatic.com/generate_204', lazy: true, interval: 300 }
-      if (first.length) Object.assign(g, { lazy: false, interval: 120, timeout: 5000, 'max-failed-times': 2 })
+      const g = { name: t.group, type: 'fallback', proxies: t.slots.concat([nexus.name]), url: 'https://www.gstatic.com/generate_204', lazy: true, interval: 300 }
       add(g)
       if (providerReady.get(t.set)) readyTiers.push(t)
     }
-    directProviderReady = directReady
-    if (readyTiers.length === TIERS.length && directProviderReady) {
-      log('均衡优选、大流量优选已就绪（网站分档和挑节点由测速助手自动完成）')
+    if (readyTiers.length === TIERS.length) {
+      log('均衡优选、大流量优选已就绪（只选择节点，不改变直连/代理决策）')
     } else {
       log('测速助手分组已就绪；因 provider 冲突或容器格式问题，部分 RouteMind 动态规则未注入')
     }
@@ -273,20 +258,18 @@ function main(config) {
     for (const c of PRIVATE_V6) head.push('IP-CIDR6,' + c + ',DIRECT,no-resolve')
     head.push('GEOSITE,cn,DIRECT')
   }
-  if (directProviderReady && !has(/^RULE-SET,rm-direct,/i)) head.push('RULE-SET,rm-direct,DIRECT')
-  if (helperReady && !has(/IDMan\.exe/i)) head.push('AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN)))),' + DL)
+  if (helperReady && !has(/IDMan\.exe/i)) {
+    head.push('AND,((PROCESS-NAME,IDMan.exe),(GEOIP,CN)),DIRECT')
+    head.push('AND,((PROCESS-NAME,IDMan.exe),(GEOSITE,cn)),DIRECT')
+    head.push('AND,((PROCESS-NAME,IDMan.exe),(NOT,((GEOIP,CN),(GEOSITE,cn),(GEOSITE,private)))),' + DL)
+  }
   const heavyT = readyTiers.find((t) => t.set === 'rm-heavy')
   const mediumT = readyTiers.find((t) => t.set === 'rm-medium')
   if (heavyT && !has(/^RULE-SET,rm-heavy,/i)) head.push('RULE-SET,rm-heavy,' + heavyT.group)
   if (mediumT && !has(/^RULE-SET,rm-medium,/i)) head.push('RULE-SET,rm-medium,' + mediumT.group)
-  if (raceOK && !has(/,网页竞速$/)) head.push('AND,((NETWORK,TCP),(DST-PORT,443),(GEOSITE,geolocation-!cn)),' + RACE.group)
   if (fallback && fallback !== 'DIRECT' && hasGroup(fallback) && !has(/^GEOSITE,geolocation-!cn,/i)) head.push('GEOSITE,geolocation-!cn,' + fallback)
   if (!has(/^GEOIP,CN,/i)) head.push('GEOIP,CN,DIRECT')
-  // 其余走原兜底分组的加密网页（MATCH/FINAL 之前）也交给网页竞速；国内 IP 前面已经直连
   const tail = rules.slice()
-  if (raceOK && fallback === base && !tail.some((r) => typeof r === 'string' && /^AND,\(\(NETWORK,TCP\),\(DST-PORT,443\)\),/.test(r))) {
-    head.push('AND,((NETWORK,TCP),(DST-PORT,443)),' + RACE.group)
-  }
   // A foreign-domain rule is not a generic fallback if it selects a
   // different group, or if placing a broad TCP rule here would shadow
   // later explicit exceptions (e.g. GEOIP,CN,DIRECT).
@@ -317,6 +300,6 @@ function main(config) {
   }
   if (slowed) log('订阅源测速间隔改为 900 秒：' + slowed + ' 个')
 
-  log('完成（v24）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，可按需搭配 AI 专线和 DNS-off 覆写')
+  log('完成（v25）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，可按需搭配 AI 专线和 DNS-off 覆写')
   return config
 }

@@ -139,7 +139,7 @@ func TestRuleListenerLostDuringProviderCheck(t *testing.T) {
 				t.Error(err)
 			}
 		}
-		_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-24":{}}}`))
+		_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-25":{}}}`))
 	}))
 	defer server.Close()
 	h.ctl = newHTTPCtl(server.URL, "")

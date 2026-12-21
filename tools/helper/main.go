@@ -29,7 +29,6 @@ import (
 	"flag"
 	"io"
 	"log"
-	"math/rand/v2"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -44,7 +43,7 @@ const exeName = "routemind-helper.exe"
 var flagHeavyPort *int
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "24.11"
+const Version = "25.0"
 
 func main() {
 	var (
@@ -188,16 +187,9 @@ func runBackground(cfg Config, self string, once bool) {
 			e.DLBan(n, until)
 		}
 		h.DL, h.OnDLBan, h.TopHas = dl, e.DLBan, e.TopHas
-		rc := NewRacer(DefaultRaceConfig(), cfg.DataDir, logger.Printf, e.RaceBackups)
-		rc.control = func() bool { return rand.IntN(10) == 0 }
-		directReport := func() string { return "助手直连竞速已关闭。\r\n" }
-		if _, err := os.Stat(filepath.Join(cfg.DataDir, "allow-direct")); err == nil {
-			dr := NewDirect(DefaultDirectConfig(), cfg.DataDir, logger.Printf)
-			dr.Trouble = rc.TroubleSites
-			h.Direct, rc.Direct = dr, dr
-			directReport = dr.Report
-			go dr.Run(ctx)
-		}
+		// v25：不再注入网页 TLS 竞速、网站级自动直连和基于竞速的节点延迟。
+		// 自适应学习只决定 AI 专线和下载池的节点选择，不改变直连/代理决策。
+		directReport := func() string { return "v25 已禁用助手直连竞速。\r\n" }
 		rulesStopped := h.startRules(ctx)
 		defer func() {
 			cancel()
@@ -211,12 +203,8 @@ func runBackground(cfg Config, self string, once bool) {
 				return Advice(nil, errors.New("控制器未连接"))
 			}
 			px, err := ctl.BaseProxies()
-			return Advice(px, err) + "\r\n" + rc.Report() + "\r\n" + directReport() + "\r\n" + h.TransferReport() + "\r\n" + dl.Report()
+			return Advice(px, err) + "\r\n" + directReport() + "\r\n" + h.TransferReport() + "\r\n" + dl.Report()
 		}
-		e.raceLat = rc.NodeLatency
-		rc.IDMBusy = dl.Busy
-		go rc.Run(ctx)
-		go rc.WakeEntrances(ctx, e.controller)
 	}
 	if once {
 		e.yield = false

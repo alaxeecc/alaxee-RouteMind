@@ -206,7 +206,7 @@ func TestRuleProviderHandlerExpiryRefreshesEmptyHeavyList(t *testing.T) {
 	var refreshes int
 	ctlServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/proxies" {
-			_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-24":{}}}`))
+			_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-25":{}}}`))
 			return
 		}
 		if r.Method != http.MethodPut || r.URL.Path != "/providers/rules/rm-heavy" {
@@ -343,7 +343,7 @@ func TestTrialRestoresWithoutGoodSnapshot(t *testing.T) {
 					}
 					fmt.Fprint(w, `{}`)
 				case "GET /proxies":
-					fmt.Fprint(w, `{"proxies":{"RM-覆写版本-24":{}}}`)
+					fmt.Fprint(w, `{"proxies":{"RM-覆写版本-25":{}}}`)
 				case "PUT /providers/rules/rm-heavy":
 					if list := h.List(ClassHeavy); len(list) != 1 || list[0] != host {
 						t.Errorf("refresh still excludes the trial host: %v", list)
@@ -392,9 +392,9 @@ func TestNotifySkipsConflictedProviderAndResumesAfterMarkerRemoval(t *testing.T)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet && r.URL.Path == "/proxies" {
 					if conflict.Load() {
-						_, _ = fmt.Fprintf(w, `{"proxies":{"RM-覆写版本-24":{},"RM-RouteMind-ProviderConflict-%s":{}}}`, blocked)
+						_, _ = fmt.Fprintf(w, `{"proxies":{"RM-覆写版本-25":{},"RM-RouteMind-ProviderConflict-%s":{}}}`, blocked)
 					} else {
-						_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-24":{}}}`))
+						_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-25":{}}}`))
 					}
 					return
 				}
@@ -464,9 +464,9 @@ func TestNotifyRechecksConflictBeforeEachProviderPut(t *testing.T) {
 		if r.Method == http.MethodGet && r.URL.Path == "/proxies" {
 			proxyReads.Add(1)
 			if conflict.Load() {
-				_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-24":{},"RM-RouteMind-ProviderConflict-rm-medium":{}}}`))
+				_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-25":{},"RM-RouteMind-ProviderConflict-rm-medium":{}}}`))
 			} else {
-				_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-24":{}}}`))
+				_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-25":{}}}`))
 			}
 			return
 		}
@@ -509,7 +509,7 @@ func TestNotifyStopsBatchIfProviderStateReadFailsBetweenPuts(t *testing.T) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-24":{}}}`))
+			_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-25":{}}}`))
 			return
 		}
 		if r.Method == http.MethodPut && r.URL.Path == "/providers/rules/rm-heavy" {
@@ -552,9 +552,9 @@ func TestNotifyRechecksDisabledProviderAfterConflictCacheExpires(t *testing.T) {
 		if r.Method == http.MethodGet && r.URL.Path == "/proxies" {
 			proxyReads.Add(1)
 			if conflict.Load() {
-				_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-24":{},"RM-RouteMind-ProviderConflict-rm-heavy":{}}}`))
+				_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-25":{},"RM-RouteMind-ProviderConflict-rm-heavy":{}}}`))
 			} else {
-				_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-24":{}}}`))
+				_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-25":{}}}`))
 			}
 			return
 		}
@@ -609,9 +609,9 @@ func TestNotifySkipsAllProvidersWhenContainerMarkerIsPresent(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/proxies" {
 			if invalid.Load() {
-				_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-24":{},"RM-RouteMind-ProviderConflict-all":{}}}`))
+				_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-25":{},"RM-RouteMind-ProviderConflict-all":{}}}`))
 			} else {
-				_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-24":{}}}`))
+				_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-25":{}}}`))
 			}
 			return
 		}
@@ -662,7 +662,7 @@ func TestNotifyFailsClosedUntilConflictAwareOverrideIsLoaded(t *testing.T) {
 	}{
 		{name: "missing-version"},
 		{name: "old-version", version: OverrideVersion - 1, hasVersion: true},
-		{name: "noncanonical-version", marker: "RM-覆写版本-+24", hasVersion: true},
+		{name: "noncanonical-version", marker: "RM-覆写版本-+25", hasVersion: true},
 	} {
 		t.Run(initial.name, func(t *testing.T) {
 			version := atomic.Int32{}
@@ -738,7 +738,7 @@ func TestNotifyFailsClosedIfProviderStateBecomesUnavailableBeforeRefresh(t *test
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-24":{}}}`))
+			_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-25":{}}}`))
 			return
 		}
 		if r.Method == http.MethodPut && r.URL.Path == "/providers/rules/rm-heavy" {
@@ -791,7 +791,7 @@ func TestNotifyFailsClosedOnMalformedProviderStatusJSON(t *testing.T) {
 	var refreshes atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/proxies" {
-			_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-24":{}}} trailing`))
+			_, _ = w.Write([]byte(`{"proxies":{"RM-覆写版本-25":{}}} trailing`))
 			return
 		}
 		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/providers/rules/") {

@@ -171,9 +171,9 @@ func TestMagpieCore(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !overrideRevisionCurrent(base) {
-		t.Fatal("Smart did not expose the v24.2 marker to the helper")
+		t.Fatal("Smart did not expose the current v25 marker to the helper")
 	}
-	t.Log("Smart returned the embedded RouteMind.js v24.2 marker")
+	t.Log("Smart returned the embedded RouteMind.js v25 marker")
 	e := testEngine(t, time.Now())
 	e.logf = t.Logf
 	e.cfg.aiBootstrapURL = origin.URL + "/probe" // isolated bootstrap, never a public endpoint
@@ -224,7 +224,7 @@ func TestMagpieCore(t *testing.T) {
 			t.Fatalf("unexpected Proxy PAC port: %s", out)
 		}
 		browserPort = port
-		t.Logf("Proxy ordinary and smart PAC agree on mixed port %d; manual rules preserved", port)
+		t.Logf("Proxy PAC agrees on mixed port %d; manual rules preserved", port)
 	}
 	ordinary := func() {
 		request(browserPort, origin.URL+"/browser", "ordinary")
