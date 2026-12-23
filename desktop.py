@@ -129,7 +129,7 @@ def load(diagnose=False, inspect_ai=False):
             if ai_pools.has_pool(proxies, group) and group in proxies:
                 ai_pools.attach(proxies, group, nodes, DATA)
     if inspect_ai and any('RM-Magpie-' + name + suffix in proxies
-                          for name in MAGPIE_PORTS for suffix in ('-v1', '-v2', '-v3')):
+                          for name in MAGPIE_PORTS for suffix in ('-v1', '-v2', '-v3', '-v4')):
         try:
             ports = rm.read_core(lambda pipe: diagnosis.core_listeners(pipe, MAGPIE_PORTS.values()))
         except (OSError, RuntimeError, AttributeError):
@@ -189,7 +189,7 @@ def route_color(proxies, group, usable):
     if not usable:
         return '#884420'
     outer = proxies.get(group, {})
-    if outer.get('now') != group + ai_pools.AUTO:
+    if outer.get('now') not in (group + ai_pools.AUTO, group + ai_pools.GEO_AUTO):
         return MUTED  # A manual selection is not a probe result.
     health = outer.get('_healthy')
     return TEAL if health is True else '#884420' if health is False else MUTED
@@ -590,10 +590,26 @@ class Panel(tk.Tk):
         group = self.proxies['RM-Magpie-' + service]
         available = group.get('_eligible', {})
         excluded = list(group.get('_excluded', []))
-        label(win, '不参与自动优选的节点（可选）', bold=True).pack(fill='x', pady=(0, 4))
-        label(win, '默认全部参与。排除不影响手动固定，也不影响其他分组。', fg=MUTED).pack(fill='x')
         names = list(available)
         aliases = {n.name: n.alias for rows in self.groups.values() for n in rows if n.alias != '—'}
+        titles = {n: (aliases.get(n, f'节点 {i+1}') if self.hide_names.get() else n) for i, n in enumerate(names)}
+        fixed = None
+        if 'RM-Magpie-' + service + '-v4' in self.proxies:
+            label(win, '出口（固定也须通过地区和联网检测）', bold=True).pack(fill='x')
+            pins, options = [None], ['自动优选']
+            for name in names:
+                if name in (group.get('_pool') or ()):
+                    pins.append(available[name])
+                    options.append(titles[name] + ' · ' + group['_regions'][name][:2])
+            pin = group.get('_pin')
+            if pin not in pins:
+                pins.append(pin)
+                options.append('原固定节点不可用（保留设置）')
+            fixed = ttk.Combobox(win, values=options, state='readonly')
+            fixed.current(pins.index(pin))
+            fixed.pack(fill='x', pady=(4, 10))
+        label(win, '节点核验结果 · 点击选中即可排除', bold=True).pack(fill='x')
+        label(win, '地区未知或不符的节点不参与优选。排除仅影响本专线。', fg=MUTED).pack(fill='x')
         wrap = tk.Frame(win, bg=BG)
         wrap.pack(fill='both', expand=True, pady=6)
         box = tk.Listbox(wrap, selectmode=tk.MULTIPLE, exportselection=False, width=52,
@@ -603,7 +619,10 @@ class Panel(tk.Tk):
         scroll.pack(side='right', fill='y')
         box.pack(fill='both', expand=True)
         for i, name in enumerate(names):
-            box.insert('end', aliases.get(name, f'节点 {i+1}') if self.hide_names.get() else name)
+            note = group.get('_regions', {}).get(name, '地区未知')
+            if available[name] in excluded:
+                note = '手动排除'
+            box.insert('end', f'{note}    {titles[name]}')
             if available[name] in excluded:
                 box.selection_set(i)
         bar = tk.Frame(win, bg=BG)
@@ -614,7 +633,7 @@ class Panel(tk.Tk):
             blocked = [n for n in excluded if n not in available.values()]
             blocked.extend(available[names[i]] for i in box.curselection())
             try:
-                ai_pools.save_target(path, entry.get(), blocked)
+                ai_pools.save_target(path, entry.get(), blocked, pins[fixed.current()] if fixed is not None else None)
             except (ValueError, OSError) as exc:
                 messagebox.showerror('未保存', str(exc), parent=win)
                 return
@@ -644,7 +663,7 @@ class Panel(tk.Tk):
         notice = label(win, fg='#884420')
         notice.pack(fill='x', pady=(6, 0))
         label(win, '1. 在 Clash Party 启用并重载 Magpie.js。旧版请先更新这张覆写。').pack(fill='x', pady=(8, 2))
-        label(win, '2. 默认在各自分组内智能优选。点具体节点即可固定，检测地址留空即可自动学习。').pack(fill='x')
+        label(win, '2. 按供应商支持地区筛选出口，在「专线设置」查看核验结果或固定合格节点。').pack(fill='x')
         label(win, '3. 刷新状态，复制到 Magpie 对应供应商的「代理」，不要改 API 地址。').pack(fill='x', pady=(2, 10))
 
         def copy_url(url, what):
@@ -672,7 +691,7 @@ class Panel(tk.Tk):
             states[service] = (state, btn, edit)
 
         label(win, 'DeepSeek、Qwen 和浏览器不变。仅对应供应商的模型、账号及密钥代理需继承。', fg=MUTED).pack(fill='x', pady=(10, 2))
-        label(win, '检测只反映网络可达性，不能确认账号权限或判断实际请求的断流原因。', fg=MUTED).pack(fill='x')
+        label(win, '出口地区由 Cloudflare 检测，不代表账号授权、API 可用或中转上游地区。', fg=MUTED).pack(fill='x')
         bar = tk.Frame(win, bg=BG)
         bar.pack(fill='x', pady=(10, 0))
         refresh_btn = button(bar, '刷新状态', self.update_data)
@@ -695,17 +714,15 @@ class Panel(tk.Tk):
                 warnings.append('测速已暂停，专线不自动切换。')
             if any('RM-AI-' + s + '-v1' in self.proxies for s in ('Claude', 'OpenAI', 'OpenCode')):
                 warnings.append('仅需 Magpie 时，请停用旧 AI 域名覆写，避免影响浏览器。')
-            notice.config(text='\n'.join(warnings) or '每分钟检测。点回「智能优选」恢复自动选择，不主动断开旧连接。',
+            notice.config(text='\n'.join(warnings) or '每分钟检测。地区不符或未知时停用该出口，不主动断开旧连接。',
                           justify='left', fg='#884420' if warnings else MUTED)
             for service, (state, btn, edit) in states.items():
                 group = 'RM-Magpie-' + service
-                editable = group + '-v3' in self.proxies and '_eligible' in self.proxies.get(group, {})
+                editable = group + '-v4' in self.proxies and '_eligible' in self.proxies.get(group, {})
                 edit.config(state='normal' if ready and editable and not self.busy else 'disabled')
                 text, usable = magpie_status(self.proxies, service, self.ai_ports, self.route)
-                if group + '-v1' in self.proxies:
-                    text = '旧版主备 · ' + text
-                elif group + '-v2' in self.proxies:
-                    text = '旧版范围 · ' + text
+                if group in self.proxies and group + '-v4' not in self.proxies:
+                    text, usable = '旧卡片无地区核验，请更新原 Magpie.js 并重载', False
                 state.config(text=text, fg=route_color(self.proxies, group, usable))
                 btn.config(state='normal' if ready and usable and not self.busy else 'disabled')
 

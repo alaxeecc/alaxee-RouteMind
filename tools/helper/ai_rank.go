@@ -432,6 +432,9 @@ func (h *aiPoolHealth) coldStart(ctx context.Context, r aiPoolRoute, now time.Ti
 	if best != "" {
 		return best, results[best]
 	}
+	if r.smart != "" {
+		return "", aiResult{why: "本轮没有通过联网检测的地区合格节点"}
+	}
 	for _, id := range r.nodes {
 		candidate := combinedQuality(h.score(id).generic, h.score(id).target)
 		if candidate.rate == 0 {
@@ -467,6 +470,9 @@ func (h *aiPoolHealth) choose(ctx context.Context, r aiPoolRoute, now time.Time,
 	h.setTarget(r.target)
 	h.prune(r)
 	if len(r.nodes) == 0 {
+		if r.current != "REJECT" {
+			return "REJECT", aiResult{why: "当前节点池不可用"}
+		}
 		return "", aiResult{why: "当前节点池不可用"}
 	}
 	if r.current == "REJECT" {

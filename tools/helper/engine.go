@@ -63,6 +63,7 @@ type Config struct {
 
 	aiBootstrapURL    string  // 独立的专线 204 验证端点；不沿用自定义网页测速协议
 	aiGenericProbes   []aiProbeEndpoint
+	aiGeo             geoEndpoint // zero value uses the production HTTPS trace
 	LatencyURL        string  // 量延迟用的小网址
 	CFCheckURL        string  // 托管在 Cloudflare 上的小网址：连不上的节点不放进分档（见 tiers.go）
 	BrowseFloorMin    float64 // 浏览器节点的下载速度门槛（Mbps）：至少这么多

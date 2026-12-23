@@ -79,10 +79,13 @@ type aiLearned struct {
 func (l *aiLearning) bind(ctl *Ctl, px map[string]ProxyInfo, now time.Time) {
 	next := make(map[aiMember]aiCandidate)
 	for _, svc := range []string{"RM-Magpie-Claude", "RM-Magpie-OpenAI"} {
-		if _, ok := px[svc+"-v3"]; !ok {
+		members := px[svc].All
+		if _, v4 := px[svc+"-v4"]; v4 {
+			members = px[svc+aiGeoAuto].All
+		} else if _, ok := px[svc+"-v3"]; !ok {
 			continue
 		}
-		for _, name := range px[svc].All {
+		for _, name := range members {
 			if p := px[name]; aiLeaf(name, p) {
 				next[aiMember{svc, name}] = aiCandidate{name, p.Provider, p.Type}
 			}
@@ -478,7 +481,7 @@ func (e *Engine) effectivePool(px map[string]ProxyInfo, service string) (aiPoolR
 		return r, true
 	}
 	r.source = "default"
-	if _, v3 := px[service+"-v3"]; !v3 {
+	if _, v3 := px[service+"-v3"]; !v3 && r.smart == "" {
 		return r, true
 	}
 	now := e.now()

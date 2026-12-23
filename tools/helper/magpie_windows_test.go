@@ -28,6 +28,7 @@ type magpieNode struct {
 	name   string
 	tls    *tls.Config
 	resume chan struct{}
+	region atomic.Value // synthetic country returned only by the isolated TLS trace
 	status atomic.Int32 // zero closes the tunnel to simulate a transport failure
 	probes atomic.Int32
 	hits   atomic.Int32
@@ -54,6 +55,11 @@ func (n *magpieNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer req.Body.Close()
+	if req.URL.Path == "/cdn-cgi/trace" {
+		body := "loc=" + n.region.Load().(string) + "\n"
+		fmt.Fprintf(stream, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+		return
+	}
 	if req.URL.Path == "/learn" {
 		conn.SetDeadline(time.Now().Add(20 * time.Second))
 		io.WriteString(stream, "HTTP/1.1 200 OK\r\nContent-Length: 4097\r\nConnection: close\r\n\r\n"+strings.Repeat("a", 4096))
@@ -122,6 +128,10 @@ func TestMagpieCore(t *testing.T) {
 	for _, name := range []string{"primary", "backup", "openai", "ordinary", "api"} {
 		n := &magpieNode{name: name, resume: make(chan struct{}), tls: &tls.Config{Certificates: origin.TLS.Certificates}}
 		n.status.Store(204)
+		n.region.Store("US")
+		if name == "openai" {
+			n.region.Store("GL") // OpenAI only; must never receive a Claude probe.
+		}
 		srv := httptest.NewServer(n)
 		defer srv.Close()
 		nodes[name] = n
@@ -176,6 +186,8 @@ func TestMagpieCore(t *testing.T) {
 	t.Log("Smart returned the embedded RouteMind.js v25.1 marker")
 	e := testEngine(t, time.Now())
 	e.logf = t.Logf
+	e.now = time.Now
+	e.cfg.aiGeo = geoEndpoint{origin.URL + "/cdn-cgi/trace", &tls.Config{RootCAs: roots}}
 	e.cfg.aiBootstrapURL = origin.URL + "/probe" // isolated bootstrap, never a public endpoint
 	// Generic scoring must run against the isolated fixture, never public hosts.
 	e.cfg.aiGenericProbes = []aiProbeEndpoint{{origin.URL + "/probe", false}}
@@ -258,25 +270,29 @@ func TestMagpieCore(t *testing.T) {
 		nodes["ordinary"].probes.Load()+nodes["api"].probes.Load() != 0 {
 		t.Fatal("wrong target or node outside group probed")
 	}
-	relayProbes := func() int32 {
-		return primary.relay.Load() + backup.relay.Load() + nodes["openai"].relay.Load()
+	if nodes["openai"].relay.Load() != 0 {
+		t.Fatal("out-of-region node received a Claude target probe")
 	}
-	t.Log("no shortlist: independent relay and default routes from the same group members")
-	if err := ctl.Select(claude, "backup"); err != nil {
-		t.Fatal(err)
+	if err := ctl.Select(claude, "backup"); err == nil {
+		t.Fatal("outer selector accepted a direct leaf pin")
 	}
-	beforePin := relayProbes()
+	pin := aiCandidate{"backup", "fixture", "Http"}
+	backup.status.Store(204)
+	saveTestPool(t, e, claude, aiPoolConfig{Target: "https://example.com/", Pin: &pin})
 	e.checkAI(ctx, ctl, health)
-	if health[claude] != nil || relayProbes() != beforePin {
-		t.Fatal("probed a manually pinned service")
-	}
 	panel("fixed")
 	request(47898, origin.URL, "backup")
-	if err := ctl.Select(claude, claude+aiAuto); err != nil {
-		t.Fatal(err)
-	}
+	backup.region.Store("CN")
+	e.checkAI(ctx, ctl, health)
+	request(47898, origin.URL, "REJECT")
+	request(47899, origin.URL, "openai")
+	backup.region.Store("US")
+	backup.status.Store(403)
+	saveTestPool(t, e, claude, aiPoolConfig{Target: "https://example.com/"})
+	clear(health)
+	e.checkAI(ctx, ctl, health)
 	request(47898, origin.URL, "primary")
-	t.Log("provider pin preserved; user restored automatic selection")
+	t.Log("regional eligibility verified: separate policies, provider pin, rejected region change and auto recovery")
 
 	// Keep the same browser and extension session across the actual switch.
 	var edge *edgeSession
@@ -295,11 +311,11 @@ func TestMagpieCore(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if primary.relay.Load() != before+1 || health[openai] == nil || px[openai+aiAuto].Now != "openai" || px[openai].Now != openai+aiAuto {
-			t.Fatalf("probe missing or OpenAI affected: %+v", px[openai+aiAuto])
+		if primary.relay.Load() != before+1 || health[openai] == nil || px[openai+aiGeoAuto].Now != "openai" || px[openai].Now != openai+aiGeoAuto {
+			t.Fatalf("probe missing or OpenAI affected: %+v", px[openai+aiGeoAuto])
 		}
-		if h := health[claude]; h == nil || h.pool.fails != fails || px[claude].Now != claude+aiAuto || px[claude+aiAuto].Now != want {
-			t.Fatalf("status %d: expected %s, streak %d; got %+v, %+v", status, want, fails, px[claude+aiAuto], h)
+		if h := health[claude]; h == nil || h.pool.fails != fails || px[claude].Now != claude+aiGeoAuto || px[claude+aiGeoAuto].Now != want {
+			t.Fatalf("status %d: expected %s, streak %d; got %+v, %+v", status, want, fails, px[claude+aiGeoAuto], h)
 		}
 	}
 	for _, status := range []int32{401, 403, 429} {
@@ -347,7 +363,7 @@ func TestMagpieCore(t *testing.T) {
 	// Recreate the helper state and clear the automatic output. Both exits
 	// are healthy now; the remembered provider node must be re-verified first.
 	primary.status.Store(204)
-	if err := ctl.Select(claude+aiAuto, "REJECT"); err != nil {
+	if err := ctl.Select(claude+aiGeoAuto, "REJECT"); err != nil {
 		t.Fatal(err)
 	}
 	clear(health)
@@ -402,7 +418,7 @@ func TestMagpieCore(t *testing.T) {
 	}
 	// Model the state after switching a working manual pin back to automatic.
 	// Only the observed exit passes the neutral 204; the relay rejects its HEAD.
-	if err := ctl.Select(openai+aiAuto, "REJECT"); err != nil {
+	if err := ctl.Select(openai+aiGeoAuto, "REJECT"); err != nil {
 		t.Fatal(err)
 	}
 	clear(health)
@@ -418,7 +434,7 @@ func TestMagpieCore(t *testing.T) {
 	}
 	t.Log("automatic target: bootstrap, actual connection metadata, relay probe and uninterrupted stream verified")
 	clock = clock.Add(6 * time.Minute)
-	if err := ctl.Select(openai+aiAuto, "REJECT"); err != nil {
+	if err := ctl.Select(openai+aiGeoAuto, "REJECT"); err != nil {
 		t.Fatal(err)
 	}
 	e.checkAI(ctx, ctl, health)

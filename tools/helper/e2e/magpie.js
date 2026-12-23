@@ -14,7 +14,7 @@ const profile = {
   tls: { 'custom-certifactes': [cert] },
   proxies: ['primary', 'openai', 'ordinary', 'api'].map(proxy),
   'proxy-providers': { fixture: { type: 'file', path: './fixture.yaml' } },
-  'proxy-groups': [{ name: 'SMART-NEXUS', type: 'smart', proxies: ['primary', 'openai'],
+  'proxy-groups': [{ name: 'SMART-NEXUS', type: 'smart', 'include-all-proxies': true, 'exclude-filter': '^(ordinary|api)$',
     use: ['fixture'], url: 'http://127.0.0.1:18080/health', interval: 600, lazy: true,
     uselightgbm: false, collectdata: false }, ...markers],
   rules: ['DST-PORT,24441,api', 'DST-PORT,24442,api', 'MATCH,ordinary']

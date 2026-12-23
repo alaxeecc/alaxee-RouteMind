@@ -30,6 +30,7 @@ type Ctl struct {
 }
 
 type ProxyInfo struct {
+	ID       string   `json:"id"`
 	Name     string   `json:"name"`
 	Type     string   `json:"type"`
 	All      []string `json:"all"`
@@ -390,6 +391,7 @@ type ConnInfo struct {
 		Process     string `json:"process"`
 		InboundName     string          `json:"inboundName"`
 		SourceIP        string          `json:"sourceIP"`
+		SourcePort      json.RawMessage `json:"sourcePort"`
 		DestinationIP   string          `json:"destinationIP"`
 		DestinationPort json.RawMessage `json:"destinationPort"`
 	} `json:"metadata"`

@@ -146,9 +146,10 @@ func aiLeaf(name string, n ProxyInfo) bool {
 }
 
 type aiHealth struct {
-	pool  aiPoolHealth
-	route aiRoute
-	fails int
+	regions map[aiCandidate]geoSample
+	pool    aiPoolHealth
+	route   aiRoute
+	fails   int
 }
 
 func (h *aiHealth) check(route aiRoute, target string, probe func(string, string) (int, bool)) (int, bool) {

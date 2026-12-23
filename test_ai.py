@@ -270,6 +270,48 @@ class AIRouteTests(unittest.TestCase):
                 self.assertNotIn('API 可用', note)
                 self.assertNotIn('node', note)
 
+    def test_region_gate_counts_pin_and_freshness(self):
+        group = 'RM-Magpie-Claude'
+        auto = group + ai_pools.GEO_AUTO
+        names = ['good', 'restricted', 'unknown', 'filtered', 'excluded']
+        outer = dict(type='Selector', all=[auto, 'REJECT'], now=auto)
+        px = {group: outer, group + '-v4': dict(type='Selector', hidden=True, all=['REJECT', 'source']),
+              'source': dict(type='Smart', all=[n for n in names if n != 'filtered'])}
+        for suffix in (ai_pools.GEO_AUTO, '-检测', '-检测2', '-检测3', '-检测4'):
+            px[group + suffix] = dict(type='Selector', hidden=True, all=['REJECT', *names], now='good')
+        inventory = {n: [('feed', dict(type='Http', name=n))] for n in names}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path, report = root / (group + '.json'), root / (group + '.probe.json')
+
+            def status():
+                ai_pools.attach(px, group, inventory, root)
+                return ai_pools.status(px, group, True, lambda _: '匿名')
+
+            self.assertFalse(status()[1])
+            self.assertNotIn('filtered', outer['_eligible'])
+            good, excluded = (outer['_eligible'][n] for n in ('good', 'excluded'))
+            with self.assertRaises(ValueError):
+                ai_pools.save_target(path, '', [good], good)
+            ai_pools.save_target(path, '', [excluded], good)
+            regions = {hashlib.sha256(f'{n}\0feed\0Http'.encode()).hexdigest():
+                       dict(code=code, allowed=code == 'US') for n, code in zip(names, ('US', 'HK', '', 'US', 'US'))}
+            data = dict(at=int(time.time()), route=hashlib.sha256(b'good').hexdigest(), source='manual',
+                        reason='', fails=0, regions=regions)
+            report.write_text(json.dumps(data))
+            note, ready = status()
+            self.assertTrue(ready, note)
+            self.assertIn('已固定：匿名', note)
+            self.assertIn('地区符合 1 · 不符 1 · 未知 1 · 排除 1', note)
+            self.assertEqual(outer['_pool'], {'good'})
+            self.assertNotIn('good', note)
+            inventory['good'][0] = ('other-provider', dict(name='good', type='Http'))
+            self.assertFalse(status()[1])
+            inventory['good'][0] = ('feed', dict(name='good', type='Http'))
+            report.write_text(json.dumps(dict(data, at=int(time.time()) - 151)))
+            self.assertFalse(status()[1])
+            self.assertFalse(outer['_pool'])
+
     def test_opt_in_urls(self):
         self.assertEqual(desktop.MAGPIE_URL, 'http://127.0.0.1:47891/Magpie.js')
         self.assertEqual(desktop.MAGPIE_PORTS, {'Claude': 47898, 'OpenAI': 47899})
@@ -613,7 +655,8 @@ class OverridePanelTests(unittest.TestCase):
     def test_magpie_override_and_proxy_buttons_are_independent(self):
         for service in desktop.MAGPIE_PORTS:
             group = 'RM-Magpie-' + service
-            self.panel.proxies[group] = dict(now=group + ai_pools.AUTO, _healthy=service == 'Claude')
+            self.panel.proxies[group] = dict(now=group + ai_pools.GEO_AUTO, _healthy=service == 'Claude')
+            self.panel.proxies[group + '-v4'] = {}
         with patch.object(desktop, 'magpie_status', side_effect=lambda p, s, ports, route: ('status:' + s, True)):
             desktop.Panel.ai_routes(self.panel)
             install, = self.matching('复制覆写地址')

@@ -47,6 +47,7 @@ type aiCandidate struct {
 
 type aiPoolConfig struct {
 	automatic bool
+	Pin       *aiCandidate  `json:"pin,omitempty"`
 	Excluded  []aiCandidate `json:"excluded,omitempty"`
 	Nodes     []aiCandidate `json:"nodes"`
 	Target    string        `json:"target"`
@@ -63,7 +64,8 @@ func (e *Engine) poolConfig(service string) aiPoolConfig {
 		return aiPoolConfig{Target: aiTargets[service], automatic: true}
 	}
 	var saved struct {
-		Excluded []aiCandidate `json:"excluded"`
+		Pin      *aiCandidate    `json:"pin"`
+		Excluded []aiCandidate   `json:"excluded"`
 		Target   *string         `json:"target"`
 		Nodes    json.RawMessage `json:"nodes"`
 	}
@@ -73,6 +75,12 @@ func (e *Engine) poolConfig(service string) aiPoolConfig {
 	// Invalid legacy approvals must not disable a valid v3 probe target.
 	if json.Unmarshal(saved.Nodes, &cfg.Nodes) != nil || len(cfg.Nodes) > 12 {
 		cfg.Nodes = nil
+	}
+	if saved.Pin != nil {
+		if saved.Pin.Name == "" || saved.Pin.Type == "" {
+			return aiPoolConfig{}
+		}
+		cfg.Pin = saved.Pin
 	}
 	cfg.Excluded = saved.Excluded
 	cfg.Target = *saved.Target
@@ -143,26 +151,34 @@ func (e *Engine) writePoolFile(path string, value any) {
 }
 
 type aiPoolRoute struct {
-	source    string
-	bootstrap bool
-	current   string
-	lanes     int
-	target    string
-	nodes     []aiCandidate
-	prefer    string // remembered exit, tried first; never part of identity
+	smart      string
+	adapterIDs []string
+	pin        aiCandidate
+	source     string
+	bootstrap  bool
+	current    string
+	lanes      int
+	target     string
+	nodes      []aiCandidate
+	prefer     string // remembered exit, tried first; never part of identity
 }
 
 func (r aiPoolRoute) equal(other aiPoolRoute) bool {
-	return r.source == other.source && r.bootstrap == other.bootstrap && r.lanes == other.lanes && r.current == other.current && r.target == other.target && slices.Equal(r.nodes, other.nodes)
+	return r.smart == other.smart && r.pin == other.pin && slices.Equal(r.adapterIDs, other.adapterIDs) &&
+		r.source == other.source && r.bootstrap == other.bootstrap && r.lanes == other.lanes && r.current == other.current && r.target == other.target && slices.Equal(r.nodes, other.nodes)
 }
 
 func hasPool(px map[string]ProxyInfo, service string) bool {
 	_, v2 := px[service+"-v2"]
 	_, v3 := px[service+"-v3"]
-	return v2 || v3
+	_, v4 := px[service+"-v4"]
+	return v2 || v3 || v4
 }
 
 func poolRoute(px map[string]ProxyInfo, service string, cfg aiPoolConfig) (aiPoolRoute, bool) {
+	if _, v4 := px[service+"-v4"]; v4 {
+		return regionRoute(px, service, cfg)
+	}
 	marker, v3 := px[service+"-v3"]
 	legacy, v2 := px[service+"-v2"]
 	if v2 == v3 {
@@ -251,11 +267,72 @@ type aiReport struct {
 
 func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, service string, px map[string]ProxyInfo) *aiHealth {
 	r, ok := e.effectivePool(px, service)
-	if !ok || (len(r.nodes) == 0 && r.current == "REJECT") {
+	if !ok {
 		return nil
 	}
 	if health == nil {
 		health = new(aiHealth)
+	}
+	// Only the new card has isolated trace listeners. Legacy manual choices
+	// remain user-owned; never promote an unverified legacy automatic exit.
+	if r.smart == "" {
+		if r.current != "REJECT" && ctx.Err() == nil && e.controller() == ctl && !e.paused() {
+			if err := ctl.Select(service+aiAuto, "REJECT"); err != nil {
+				e.logf("AI %s：旧版自动出口关闭失败", service)
+			}
+		}
+		e.logf("AI %s：请更新并重载 Magpie.js 以启用地区筛选", service)
+		return nil
+	}
+	active := func() bool { return ctx.Err() == nil && !e.paused() && e.controller() == ctl }
+	before := r
+	now := e.now()
+	lookup := func(lane int, name string) string {
+		if !active() {
+			return ""
+		}
+		return e.cfg.aiGeo.lookup(ctx, ctl, service, lane, name)
+	}
+	// Close a disqualified live exit before waiting for a large subscription.
+	// Re-read the selector after closing so the same tick can cold-start a backup.
+	previous := r.current
+	var liveCode string
+	if previous != "REJECT" {
+		var pinMatches bool
+		for _, id := range r.nodes {
+			if id.Name == previous {
+				pinMatches = r.pin == (aiCandidate{}) || r.pin == id
+				liveCode = lookup(0, previous)
+				break
+			}
+		}
+		if !pinMatches || !slices.Contains(regionPolicy[service], liveCode) {
+			fresh, err := ctl.aiSnapshot()
+			latest, valid := e.effectivePool(fresh, service)
+			if err != nil || !valid || !before.equal(latest) || !active() {
+				return nil
+			}
+			if err := ctl.Select(service+aiGeoAuto, "REJECT"); err != nil {
+				e.logf("AI %s：地区未通过，关闭出口失败", service)
+				return nil
+			}
+			fresh, err = ctl.aiSnapshot()
+			r, valid = e.effectivePool(fresh, service)
+			if err != nil || !valid || r.smart == "" || r.current != "REJECT" || !active() {
+				return nil
+			}
+			before = r
+			delete(health.regions, health.pool.idOf(r, previous))
+		}
+	}
+	r, regions := health.screenRegions(ctx, service, r, now, func(lane int, name string) string {
+		if name == previous {
+			return liveCode
+		}
+		return lookup(lane, name)
+	})
+	if !active() {
+		return nil
 	}
 	h := &health.pool
 	if r.current == "REJECT" && r.prefer == "" && r.source != "learning" {
@@ -263,12 +340,10 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 			r.prefer = hint.Name
 		}
 	}
-	active := func() bool { return ctx.Err() == nil && !e.paused() && e.controller() == ctl }
 	endpoints := e.cfg.aiGenericProbes
 	if len(endpoints) == 0 {
 		endpoints = defaultAIGenericProbes
 	}
-	now := e.now()
 	e.feedFlowEvidence(service, r, h)
 	probeCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -277,7 +352,7 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 		if call.Err() != nil {
 			return aiResult{}
 		}
-		if !active() || ctl.doContext(call, "GET", "/proxies/"+url.PathEscape(service), nil, &outer) != nil || outer.Now != service+aiAuto {
+		if !active() || ctl.doContext(call, "GET", "/proxies/"+url.PathEscape(service), nil, &outer) != nil || outer.Now != service+aiGeoAuto {
 			if call.Err() == nil {
 				stop()
 			}
@@ -339,10 +414,24 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 	if probeCtx.Err() != nil || !active() {
 		return nil
 	}
+	// A cached backup can be scored, but never activated on stale evidence.
+	if choice != "" && choice != "REJECT" {
+		id := h.idOf(r, choice)
+		s := health.regions[id]
+		if !s.at.Equal(now) || e.now().Sub(s.at) >= geoTTL {
+			s.code, s.at = lookup(0, choice), e.now()
+			health.regions[id] = s
+			ok := slices.Contains(regionPolicy[service], s.code)
+			regions[geoKey(id)] = geoVerdict{s.code, ok}
+			if !ok {
+				choice, result.why = "", "候选出口地区复核未通过"
+			}
+		}
+	}
 	// Discard the batch on manual selection, profile reload or settings change.
 	fresh, err := ctl.aiSnapshot()
 	latest, valid := e.effectivePool(fresh, service)
-	if err != nil || !valid || !r.equal(latest) || !active() {
+	if err != nil || !valid || !before.equal(latest) || !active() {
 		return nil
 	}
 	source := r.source
@@ -361,14 +450,14 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 	if choice == "" && r.current == "REJECT" && why == "" {
 		why = "首轮检测未完成"
 	}
-	if len(r.nodes) == 0 && r.current != "REJECT" {
-		why = "当前节点池不可用"
-	}
-	if len(r.nodes) == 0 && r.current == "REJECT" {
-		why = "当前节点池无可用节点"
+	if len(r.nodes) == 0 {
+		why = "暂无符合地区要求的节点"
+		if r.pin != (aiCandidate{}) {
+			why = "固定节点缺失、已排除或地区未通过"
+		}
 	}
 	if choice != "" {
-		if ctl.Select(service+aiAuto, choice) != nil {
+		if ctl.Select(service+aiGeoAuto, choice) != nil {
 			why = "智能出口写入失败"
 		} else {
 			h.route.current, h.fails = choice, 0
@@ -390,6 +479,10 @@ func (e *Engine) checkPool(ctx context.Context, ctl *Ctl, health *aiHealth, serv
 		}
 	}
 	stamp := fmt.Sprintf("%x", sha256.Sum256([]byte(h.route.current)))
-	e.writePoolFile(filepath.Join(e.cfg.DataDir, service+".probe.json"), aiReport{source, e.now().Unix(), stamp, why, h.fails, r.lanes})
+	report := struct {
+		aiReport
+		Regions map[string]geoVerdict `json:"regions"`
+	}{aiReport{source, e.now().Unix(), stamp, why, h.fails, r.lanes}, regions}
+	e.writePoolFile(filepath.Join(e.cfg.DataDir, service+".probe.json"), report)
 	return health
 }

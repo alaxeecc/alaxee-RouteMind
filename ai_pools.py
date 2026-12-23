@@ -8,6 +8,7 @@ import tempfile
 
 
 AUTO = '-智能优选'
+GEO_AUTO = '-地区优选'
 ORIGIN = re.compile(r'https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}/')
 
 
@@ -40,7 +41,7 @@ def choices(outer, inventory):
 
 
 def has_pool(proxies, group):
-    return group + '-v2' in proxies or group + '-v3' in proxies
+    return any(group + suffix in proxies for suffix in ('-v2', '-v3', '-v4'))
 
 
 _NODE_FIELDS = {'name', 'provider', 'type'}
@@ -127,7 +128,7 @@ def _read_approvals(path):
     return approved
 
 
-def save_target(path, target, excluded=()):
+def save_target(path, target, excluded=(), pin=None):
     config = dict(target=origin(target))
     # v2 approvals and v3 exclusions share a file. Never derive approvals from v3 membership.
     try:
@@ -136,6 +137,10 @@ def save_target(path, target, excluded=()):
         approved = None
     if approved is not None:
         config['nodes'] = approved
+    if pin is not None:
+        if pin in excluded:
+            raise ValueError('固定节点不能同时排除。')
+        config['pin'] = pin
     if excluded:
         config['excluded'] = list(excluded)
     data = json.dumps(config, ensure_ascii=False)
@@ -181,24 +186,72 @@ def probe_note(path, node):
     return _probe_state(path, node)[0]
 
 
+def _region_members(proxies, group, inventory):
+    marker = proxies[group + '-v4']
+    names = marker.get('all')
+    if (not marker.get('hidden') or marker.get('type') != 'Selector' or not isinstance(names, list)
+            or len(names) != 2 or names[0] != 'REJECT' or not isinstance(names[1], str)):
+        return {}
+    source = proxies.get(names[1], {})
+    if source.get('type') != 'Smart' or not isinstance(source.get('all'), list):
+        return {}
+    members = set(source['all'])
+    slots = choices(proxies.get(group + GEO_AUTO, {}), inventory)
+    return {name: item for name, item in slots.items() if name in members}
+
+
+def _attach_regions(outer, path, node, config_mtime):
+    # Only freshly reported identities can populate the displayed eligible pool.
+    eligible = outer['_eligible']
+    outer['_pool'] = set()
+    try:
+        if path.stat().st_mtime_ns < config_mtime:
+            return
+        report = json.loads(path.read_text(encoding='utf-8'), parse_constant=_reject_constant)
+        if (not node or not 0 <= time.time() - report['at'] < 150
+                or report['route'] != hashlib.sha256(node.encode()).hexdigest()):
+            return
+        rows = report['regions']
+        for name, item in eligible.items():
+            if item in outer['_excluded']:
+                continue
+            key = '\0'.join((name, item['provider'], item['type']))
+            row = rows.get(hashlib.sha256(key.encode()).hexdigest(), {})
+            code = row.get('code', '')
+            if not isinstance(code, str) or not re.fullmatch('[A-Z]{2}', code) or code == 'XX':
+                continue
+            if row.get('allowed') is True:
+                outer['_regions'][name] = code + ' · 地区符合'
+                outer['_pool'].add(name)
+            elif row.get('allowed') is False:
+                outer['_regions'][name] = code + ' · 地区不符'
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        outer['_pool'].clear()
+        outer['_regions'].clear()
+
+
 def attach(proxies, group, inventory, directory):
     outer = proxies[group]
-    available = choices(outer, inventory)
+    v4 = group + '-v4' in proxies
+    available = _region_members(proxies, group, inventory) if v4 else choices(outer, inventory)
+    outer['_regions'], outer['_pin'] = {}, None
     outer['_eligible'] = available
     path = directory / (group + '.json')
     outer['_pool'] = available
     outer['_excluded'] = []
     report = directory / (group + '.probe.json')
-    node = proxies.get(group + AUTO, {}).get('now')
+    node = proxies.get(group + (GEO_AUTO if v4 else AUTO), {}).get('now')
     outer['_probe'], outer['_healthy'] = '', None
     config_mtime = 0
     v3 = group + '-v3' in proxies
     try:
-        if v3:
+        if v3 or v4:
             pairs = _read_pairs(path)
             # The editor needs the full list, even while repairing an invalid target.
             outer['_excluded'] = _v3_exclusions(pairs)
-            cfg = _pool_fields(pairs, {'target'}, exact=True)
+            cfg = _pool_fields(pairs, {'target', 'pin'}, exact=True)
+            if v4 and 'pin' in cfg:
+                outer['_pin'] = _v3_exclusions((('excluded', [cfg['pin']]),))[0]
         else:
             cfg = json.loads(path.read_text(encoding='utf-8'), parse_constant=_reject_constant)
         if origin(cfg['target']) != cfg['target']:
@@ -218,10 +271,49 @@ def attach(proxies, group, inventory, directory):
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         outer['_pool'] = None
         return
+    if v4:
+        _attach_regions(outer, report, node, config_mtime)
     outer['_probe'], outer['_healthy'] = _probe_state(report, node, config_mtime)
 
 
+def _region_status(proxies, group, listening, display):
+    outer = proxies.get(group, {})
+    auto = group + GEO_AUTO
+    slot = proxies.get(auto, {})
+    options = slot.get('all')
+    node = slot.get('now')
+    invalid = '请检查地区分组并重新加载 Magpie.js', False
+    if (group + '-v2' in proxies or group + '-v3' in proxies or outer.get('type') != 'Selector'
+            or outer.get('hidden') or outer.get('all') != [auto, 'REJECT']
+            or not isinstance(options, list) or options[:1] != ['REJECT'] or node not in options):
+        return invalid
+    for suffix in (GEO_AUTO, '-检测', '-检测2', '-检测3', '-检测4'):
+        item = proxies.get(group + suffix, {})
+        if (item.get('type') != 'Selector' or not item.get('hidden') or item.get('all') != options
+                or item.get('now') not in options):
+            return invalid
+    if not listening:
+        return '未确认核心监听，请检查端口冲突后刷新', False
+    if outer.get('now') != auto:
+        return '专线已关闭，请选择「地区优选」', False
+    pool = outer.get('_pool')
+    if pool is None:
+        return '配置无效，请检查专线设置', False
+    excluded = sum(n in outer['_excluded'] for n in outer['_eligible'].values())
+    blocked = len(outer['_regions']) - len(pool)
+    unknown = len(outer['_eligible']) - excluded - len(outer['_regions'])
+    counts = f'地区符合 {len(pool)} · 不符 {blocked} · 未知 {unknown} · 排除 {excluded}'
+    pin = outer['_pin']
+    detail = outer.get('_probe') or '等待地区核验，请检查检测通道或刷新状态'
+    if node not in pool or (pin and pin != outer['_eligible'].get(node)):
+        return counts + '\n' + ('当前拒绝连接' if node == 'REJECT' else '出口未核验') + ' · ' + detail, False
+    mode = '已固定' if pin else '智能优选'
+    return f'{mode}：{display(auto)} · {outer["_regions"][node]}\n{counts}\n{detail}', True
+
+
 def status(proxies, group, listening, display):
+    if group + '-v4' in proxies:
+        return _region_status(proxies, group, listening, display)
     if (group + '-v3' in proxies) == (group + '-v2' in proxies):
         return '请检查分组并重载覆写', False
     marker = proxies.get(group + '-v3', proxies.get(group + '-v2'))

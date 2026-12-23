@@ -517,17 +517,25 @@ for (const out of [magpie(main(copy(input))), main(magpie(copy(input)))]) {
   assert.deepStrictEqual(out.tun, original.tun)
   assert.deepStrictEqual(out.listeners[0], userListener)
   assert.deepStrictEqual(magpie(copy(out)), out)
-  assert.strictEqual(out.listeners.length, normal.listeners.length + 3)
+  assert.strictEqual(out.listeners.length, normal.listeners.length + 11)
   for (const [service, port] of Object.entries(magpiePorts)) {
     const group = 'RM-Magpie-' + service
     const get = suffix => out['proxy-groups'].find(g => g.name === group + suffix)
     assert.deepStrictEqual(out.listeners.find(l => l.port === port), {
       name: group.toLowerCase(), port, type: 'mixed', listen: '127.0.0.1', proxy: group, udp: false
     })
-    assert.deepStrictEqual(get('').proxies, [group + '-智能优选', 'node'])
+    assert.deepStrictEqual(get('').proxies, [group + '-地区优选', 'REJECT'])
     assert(!get('').hidden)
-    assert(get('-v3').hidden)
-    for (const suffix of ['-智能优选', '-检测', '-检测2', '-检测3', '-检测4']) {
+    assert(get('-v4').hidden)
+    assert.deepStrictEqual(get('-v4').proxies, ['REJECT', 'SMART-NEXUS'])
+    for (let lane = 0; lane < 4; lane++) {
+      const p = 47900 + (port - 47898) * 4 + lane
+      assert.deepStrictEqual(out.listeners.find(l => l.port === p), {
+        name: 'rm-magpie-geo-' + p, port: p, type: 'mixed', listen: '127.0.0.1',
+        proxy: group + '-检测' + (lane ? lane + 1 : ''), udp: false
+      })
+    }
+    for (const suffix of ['-地区优选', '-检测', '-检测2', '-检测3', '-检测4']) {
       assert(get(suffix).hidden)
       assert.deepStrictEqual(get(suffix).proxies, ['REJECT', 'node'])
       assert.strictEqual(get(suffix)['empty-fallback'], 'REJECT')
@@ -543,19 +551,32 @@ for (const out of [magpie(copy(combined)), ai('Claude')(magpie(copy(original)))]
 const subOnly = magpie({ 'proxy-providers': { feed: {}, other: {} }, 'proxy-groups': [
   { name: 'smart', type: 'smart', use: ['feed'], 'exclude-filter': 'REJECT' }
 ] })
-assert.strictEqual(subOnly.listeners.length, 2)
-for (const g of subOnly['proxy-groups'].filter(g => !g.name.endsWith('-v3') && g.type === 'select')) {
+assert.strictEqual(subOnly.listeners.length, 10)
+for (const g of subOnly['proxy-groups'].filter(g => g.hidden && !g.name.endsWith('-v4') && g.type === 'select')) {
   assert.deepStrictEqual(g.use, ['feed'])
-  assert.deepStrictEqual(g.proxies, [g.hidden ? 'REJECT' : g.name + '-智能优选'])
+  assert.deepStrictEqual(g.proxies, ['REJECT'])
   assert(!g['exclude-filter'])
+}
+// The visible group must never expose unverified leaf choices. Its marker
+// binds the hidden transport inventory to the core-filtered Smart membership.
+const geoSource = { type: 'smart', name: 'custom', 'include-all-proxies': true, filter: '^A$', 'exclude-filter': '^C$', 'exclude-type': 'ss' }
+const gated = magpie({ proxies: ['A','B','C'].map(name => ({name, type: 'http'})), 'proxy-groups': [copy(geoSource)] })
+assert.deepStrictEqual(gated['proxy-groups'][0], geoSource)
+for (const service of Object.keys(magpiePorts)) {
+  const name = 'RM-Magpie-' + service
+  const slot = suffix => gated['proxy-groups'].find(g => g.name === name + suffix)
+  assert.deepStrictEqual(slot('').proxies, [name + '-地区优选', 'REJECT'])
+  assert(!slot('').use && !slot('')['include-all-proxies'])
+  assert.deepStrictEqual(slot('-v4').proxies, ['REJECT', geoSource.name])
+  assert(slot('-检测').hidden && slot('-检测')['include-all-proxies'])
 }
 for (const override of [
   { listeners: {} }, { listeners: [null] }, { rules: 'bad' }, { proxies: {} }, { 'proxy-groups': [] },
   { 'proxy-providers': [] }, { 'proxy-providers': { 'RM-Magpie-OpenAI-v1': {} } },
   { 'proxy-groups': [...base['proxy-groups'], { name: 'RM-Magpie-OpenAI-备' }] },
-  ...['', '-v2', '-v3', '-智能优选', '-检测', '-检测2', '-检测3', '-检测4'].map(s => ({ proxies: [...base.proxies, { name: 'RM-Magpie-Claude' + s }] })),
+  ...['', '-v2', '-v3', '-v4', '-地区优选', '-智能优选', '-检测', '-检测2', '-检测3', '-检测4'].map(s => ({ proxies: [...base.proxies, { name: 'RM-Magpie-Claude' + s }] })),
   { listeners: [{ name: 'rm-magpie-openai', port: 7654 }] },
-  ...[47898, '47899', '7/47899', '7,47897-47900'].map(port => ({ listeners: [{ name: 'mine', port }] })),
+  ...[47900, 47907, '47905-47909', 47898, '47899', '7/47899', '7,47897-47900'].map(port => ({ listeners: [{ name: 'mine', port }] })),
   ...['mixed-port', 'port', 'socks-port', 'tproxy-port', 'redir-port'].map(key => ({ [key]: '47899' })),
   { 'external-controller': '127.0.0.1:47898' }, { dns: { listen: ':47899' } }
 ]) {
