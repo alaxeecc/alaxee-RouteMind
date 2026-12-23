@@ -26,7 +26,7 @@ import updater
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
 FONT = 'Microsoft YaHei UI'
-VERSION = '25.1'
+VERSION = '25.2'
 AB_VERSIONS = ('24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', '24.10', '24.11')
 PAUSE_VERSIONS = ('24.1', *AB_VERSIONS)
 
@@ -79,8 +79,8 @@ def helper_status():
 
 
 OVERRIDE_MAJOR = 25
-OVERRIDE_REVISION = f'v{OVERRIDE_MAJOR}.1'
-OVERRIDE_MARKER = ['REJECT', 'DIRECT']
+OVERRIDE_REVISION = f'v{OVERRIDE_MAJOR}.2'
+OVERRIDE_MARKER = ['REJECT', 'DIRECT', 'PASS']
 OVERRIDE_REFRESH = '覆写需要更新：请在 Clash Party「覆写」页刷新 RouteMind.js 卡片（右上角圆形箭头）。'
 
 

@@ -181,9 +181,9 @@ func TestMagpieCore(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !overrideRevisionCurrent(base) {
-		t.Fatal("Smart did not expose the current v25.1 marker to the helper")
+		t.Fatal("Smart did not expose the current v25.2 marker to the helper")
 	}
-	t.Log("Smart returned the embedded RouteMind.js v25.1 marker")
+	t.Log("Smart returned the embedded RouteMind.js v25.2 marker")
 	e := testEngine(t, time.Now())
 	e.logf = t.Logf
 	e.now = time.Now

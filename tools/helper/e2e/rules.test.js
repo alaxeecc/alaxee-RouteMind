@@ -61,6 +61,8 @@ assert.deepStrictEqual(main(copy(disabled)), dnsOff(copy(normal)))
 assert.deepStrictEqual(dnsOff(copy(disabled)), disabled)
 assert.deepStrictEqual(dnsOff({}), { dns: { enable: false } })
 const result = main(copy(base))
+assert(result['proxy-groups'].filter(g => g.type === 'smart').every(g => g.collectdata === true), '所有 Smart 组必须开启数据采集')
+assert(result['proxy-groups'].filter(g => g.type === 'smart').every(g => g.uselightgbm === true), '所有 Smart 组必须启用 LightGBM')
 const again = main(copy(result))
 assert.deepStrictEqual(again.rules, result.rules, '重复覆写不应重复插入规则')
 assertWellFormedNot(result.rules, '基础覆写')
@@ -241,16 +243,16 @@ assert(!repairedOut['proxy-groups'].some(x => x.name === 'RM-RouteMind-ProviderC
 assert(repairedOut.rules.some(x => /^RULE-SET,rm-heavy,/i.test(x)), 'provider 容器修复后重新启用动态规则')
 
 const versionGroups = profile => profile['proxy-groups'].filter(g => /^RM-覆写版本-\d+$/.test(g.name))
-const currentMarker = { name: 'RM-覆写版本-25', type: 'select', hidden: true, proxies: ['REJECT', 'DIRECT'] }
+const currentMarker = { name: 'RM-覆写版本-25', type: 'select', hidden: true, proxies: ['REJECT', 'DIRECT', 'PASS'] }
 const legacyMarker = { ...currentMarker, proxies: ['DIRECT', 'REJECT'] }
 const v250Marker = { ...currentMarker, proxies: ['DIRECT'] }
 for (const profile of [result, again, reservedLikeOut]) {
-  assert.deepStrictEqual(versionGroups(profile), [currentMarker], 'v25 只保留一个隐藏标记')
+  assert.deepStrictEqual(versionGroups(profile), [currentMarker], 'v25.2 只保留一个隐藏标记')
 }
 for (const old of [legacyMarker, v250Marker]) {
   const cleanUpgrade = copy(base)
   cleanUpgrade['proxy-groups'].push(copy(old))
-  assert.deepStrictEqual(versionGroups(main(cleanUpgrade)), [currentMarker], '旧标记须升级为 v25.1 形状')
+  assert.deepStrictEqual(versionGroups(main(cleanUpgrade)), [currentMarker], '旧标记须升级为 v25.2 形状')
 }
 
 // v25 覆写会清理旧版竞速规则和旧标记，而不是保留旧卡片产生的不确定路径。
@@ -261,7 +263,7 @@ stacked.rules.unshift(broadRace)
 stacked.rules.splice(stacked.rules.indexOf(broadRace) + 1, 0, 'DOMAIN,personal.example,DIRECT')
 const stale = main(copy(stacked))
 assert(stale.rules.includes(broadRace), '不删除用户原有的 443 规则')
-assert.deepStrictEqual(versionGroups(stale), [currentMarker], '旧标记须升级为 v25.1 形状')
+assert.deepStrictEqual(versionGroups(stale), [currentMarker], '旧标记须升级为 v25.2 形状')
 assert(stale.rules.includes('DOMAIN,personal.example,DIRECT'), '用户规则须保留')
 // 竞速分组会被删除，指向它们的规则会悬空引用，必须一并清理。
 const customRace = copy(base)

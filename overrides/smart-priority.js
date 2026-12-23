@@ -107,13 +107,13 @@ function main(config) {
   if (Array.isArray(config.listeners)) config.listeners = config.listeners.filter((l) => !l || !RACE_LISTENERS.includes(l.name))
   if (Array.isArray(config.proxies)) config.proxies = config.proxies.filter((p) => !p || !RACE_PROXIES.includes(p.port) || p.server !== '127.0.0.1')
 
-  // v22：不再收集数据（smart_weight_data.csv 只给人分析用，内核自己从不读它；分析已做完，网页体检由测速助手量）
+  // 启用 Smart 的 LightGBM 与数据采集，供后续本机分析使用。
   for (let i = groups.length - 1; i >= 0; i--) {
     const g = groups[i]
     if (RACE_GROUPS.includes(g?.name)) { groups.splice(i, 1); continue }
     if (isSmart(g)) {
       g.uselightgbm = true
-      g.collectdata = false
+      g.collectdata = true
     }
   }
 
@@ -143,10 +143,10 @@ function main(config) {
   const OVERRIDE_VERSION = 25
   const PROVIDER_CONFLICT_PREFIX = 'RM-RouteMind-ProviderConflict-'
   const ROUTEMIND_CONFLICT_MARKERS = ['all', 'rm-heavy', 'rm-medium', 'rm-direct'].map(name => PROVIDER_CONFLICT_PREFIX + name)
-  // v25.1 标记形状为 REJECT,DIRECT，区别于旧 v25.0（DIRECT）和 v24 遗留（DIRECT,REJECT）；
+  // v25.2 标记形状加入 PASS，便于助手识别需升级的采集开关版本。
   // 沿用组名，让旧卡片后执行时也能覆盖新标记。
   const versionName = 'RM-覆写版本-' + OVERRIDE_VERSION
-  const revision = ['REJECT', 'DIRECT']
+  const revision = ['REJECT', 'DIRECT', 'PASS']
   for (let i = groups.length - 1; i >= 0; i--) {
     const g = groups[i]
     if (!g || typeof g.name !== 'string') continue
