@@ -4,18 +4,21 @@ package main
 //
 // 默认调度：
 //   完整轮：启动后首次进行；被中断时继续。之后需累计观察到至少 20 MiB 的下载使用量，并到 12 小时周期才触发。
-//   快速轮：有足够使用量后每 60 分钟触发；默认取前 6 个有分节点、2 个探索节点，并补上当前浏览器候选。
+//   快速轮：有足够使用量后每 60 分钟触发；默认取前 6 个有分节点、2 个探索节点。
 //   两类测速都尽量避开可见下载活动；通常等待 5 分钟低流量，但节点成绩不足或轮次久未执行时会跳过这段等待。
 //   过程中的活动检查是抽样，可能漏掉短连接，不能保证测速完全不占网或绝不影响用户流量。
-// 打分：下载速度取指数滑动平均（新结果占 50%）；超过 6/24 小时后分档折扣，两次连续失败后不参与正分排序。
-// 选优：下载池按测速成绩排序，第 1 名有防抖；IDM 相对速率仅作诊断报告，不参与路线决策。浏览器候选还结合吞吐量门槛与延迟（见 browse.go）。
+// 打分：下载速度取指数滑动平均（新结果占 50%）；超过 6/24 小时后折扣，两次连续失败后不参与正分排序。
+// 选优：下载池按测速成绩排序，第 1 名有防抖；网页、视频、图片全部交给 Smart。
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
+	"net/url"
 	"math"
 	"os"
 	"path/filepath"
@@ -54,22 +57,13 @@ type Config struct {
 	Gap          time.Duration
 	QuietRate    float64       // 每分钟平均低于这个（字节/秒）才算「安静」
 	QuietFor     time.Duration // 要连续安静这么久才开始测（读网页时停几秒不算空闲）
-	HungryMin    int           // 有成绩的节点少于这个数 = 「还没测出来」：不再等连续安静，只要此刻没在下载就一个一个地测（第 9 版）
+	HungryMin    int           // 有成绩的节点少于这个数 = 「还没测出来」：不再等连续安静，只要此刻没在下载就一个一个地测
 	YieldBytes   int64         // 测速进行中，用户连接 0.4 秒内下载超过这么多就立刻停（新开连接也算）
 	StartupDelay time.Duration
 	Tick         time.Duration
 	TopK         int
 	Explore      int
-
-	aiBootstrapURL    string  // 独立的专线 204 验证端点；不沿用自定义网页测速协议
-	aiGenericProbes   []aiProbeEndpoint
-	aiGeo             geoEndpoint // zero value uses the production HTTPS trace
-	LatencyURL        string  // 量延迟用的小网址
-	CFCheckURL        string  // 托管在 Cloudflare 上的小网址：连不上的节点不放进分档（见 tiers.go）
-	BrowseFloorMin    float64 // 浏览器节点的下载速度门槛（Mbps）：至少这么多
-	BrowseFloorFrac   float64 // ……并且不低于最快节点的这个比例
-	BrowseFloorMax    float64 // ……但门槛最高到这里
-	BrowsePerProvider int     // 6 个浏览位置里，同一个订阅源最多占几个
+	LatencyURL   string // 量延迟用的小网址
 }
 
 func DefaultConfig() Config {
@@ -100,15 +94,7 @@ func DefaultConfig() Config {
 		Tick:         time.Minute,
 		TopK:         6,
 		Explore:      2,
-
-		aiBootstrapURL:    "https://www.gstatic.com/generate_204",
-		aiGenericProbes:   defaultAIGenericProbes,
-		LatencyURL:        "https://www.gstatic.com/generate_204",
-		CFCheckURL:        "https://cp.cloudflare.com/generate_204",
-		BrowseFloorMin:    8,
-		BrowseFloorFrac:   0.2,
-		BrowseFloorMax:    20,
-		BrowsePerProvider: 3,
+		LatencyURL:   "https://www.gstatic.com/generate_204",
 	}
 }
 
@@ -123,12 +109,9 @@ type NodeStat struct {
 	LatMs        float64   `json:"lat_ms"`                       // 实测延迟（毫秒，滑动平均）
 	LatFails     int       `json:"lat_fails"`                    // 连续几次量不出延迟
 	TTFBMs       float64   `json:"ttfb_ms"`                      // 测速时的首字节时间（毫秒，滑动平均）；量不出延迟时拿它代替
-	CFBad        bool      `json:"cf_bad"`                       // 连续 2 次检查都连不上托管在 Cloudflare 上的网站（第 11 版起要 2 次）
-	CFFails      int       `json:"cf_fails"`                     // 连续几次 Cloudflare 检查失败
-	CFAt         time.Time `json:"cf_at"`                        // 上次做 Cloudflare 检查的时间
 }
 
-const downloadPoolPolicyVersion = 1
+const downloadPoolPolicyVersion = 2
 
 type State struct {
 	Nodes          map[string]*NodeStat `json:"nodes"`
@@ -137,14 +120,10 @@ type State struct {
 	LastRound      time.Time            `json:"last_round"`
 	DownMark       int64                `json:"down_mark"`
 	Top            []string             `json:"top"`
-	Browse         []string             `json:"browse"`
-	BrowseOn       bool                 `json:"browse_on"`                 // 已经把 PROXY 之类的分组切到「浏览优选」
-	Tiers          map[string][]string  `json:"tiers"`                     // 均衡优选 / 大流量优选 的位置（见 tiers.go）
 	DownloadPolicy int                  `json:"download_policy,omitempty"` // 选路策略版本：变更时使旧下载池 incumbent 失效
 }
 
 type Engine struct {
-	learning aiLearning
 	cfg   Config
 	ctlMu sync.RWMutex
 	ctl   *Ctl
@@ -159,10 +138,8 @@ type Engine struct {
 	prevAt     time.Time
 	quietSince time.Time // 从什么时候开始一直没在用网
 
-	raceBackups atomic.Value                // []string：网页竞速的替补（= 均衡优选的前两名），见 race.go
-	statusExtra func() string               // 体检报告（race.go），写在 status.txt 最前面
-	raceLat     func(string) (float64, int) // 节点在真实网页上的回应时间（race.go NodeLatency）
-	statusBody  string                      // 上次写的测速部分
+	statusExtra func() string // 覆写检查报告，写在 status.txt 最前面
+	statusBody  string        // 上次写的测速部分
 	statusAt    time.Time
 	lastSteer   time.Time
 	lastErr     string // 最近一次测速出的问题（写进 status.txt）
@@ -171,9 +148,8 @@ type Engine struct {
 	urlAt       time.Time
 
 	banMu    sync.Mutex
-	banned   map[string]time.Time // 经常卡住的节点（guard.go 报告）：到这个时间之前不放进分档
-	dlBanned map[string]time.Time // IDM 下载中途掉速的节点（dlwatch.go 报告）：到这个时间之前不进下载池和大流量优选
-	topSnap  atomic.Value         // []string：下载池现在的三个节点
+	dlBanned map[string]time.Time // IDM 下载中途掉速的节点：到这个时间之前不进下载池
+	topSnap  atomic.Value         // []string：下载池现在的节点
 	wake     chan struct{}
 }
 
@@ -206,11 +182,6 @@ func (e *Engine) loadState() *State {
 		_ = json.Unmarshal(b, st)
 		if st.Nodes == nil {
 			st.Nodes = map[string]*NodeStat{}
-		}
-		for _, ns := range st.Nodes {
-			if ns != nil && ns.CFBad && ns.CFFails == 0 { // 第 10 版以前一次失败就标记（3 秒超时，常误判）：当作 1 次，再查一次确认
-				ns.CFBad, ns.CFFails = false, 1
-			}
 		}
 	}
 	if st.DownloadPolicy != downloadPoolPolicyVersion {
@@ -304,14 +275,6 @@ type groupsView struct {
 	fallback  string         // 测速第1名 的第一个成员（SMART-NEXUS），助手不工作时的默认值
 	topAll    map[string]map[string]bool
 	topNow    map[string]string
-	provider  map[string]string  // 节点 → 订阅源
-	selectors map[string]selInfo // 用户自己的 select 分组（例如 PROXY）
-	dlType    string             // 下载优选 分组的类型（覆写 v19 起是 Selector；Fallback = 旧覆写）
-}
-
-type selInfo struct {
-	has map[string]bool
-	now string
 }
 
 var ErrNoGroups = errors.New("没找到 RM-测速 / 测速第1名 分组，请全局启用 RouteMind 覆写并检查 Smart 组")
@@ -350,10 +313,8 @@ func groupsViewFrom(px map[string]ProxyInfo) (*groupsView, error) {
 		return nil, ErrNoGroups
 	}
 	fallback := smartFallback(px, t1.All)
-	v := &groupsView{alive: map[string]bool{}, delay: map[string]int{}, fallback: fallback, topAll: map[string]map[string]bool{}, topNow: map[string]string{},
-		provider: map[string]string{}, selectors: map[string]selInfo{}}
+	v := &groupsView{alive: map[string]bool{}, delay: map[string]int{}, fallback: fallback, topAll: map[string]map[string]bool{}, topNow: map[string]string{}}
 	ours := map[string]bool{GroupProbe: true}
-	v.dlType = px[GroupDL].Type
 	for _, n := range pg.All {
 		info, ok := px[n]
 		if !ok {
@@ -362,9 +323,8 @@ func groupsViewFrom(px map[string]ProxyInfo) (*groupsView, error) {
 		v.nodes = append(v.nodes, n)
 		v.alive[n] = info.IsAlive()
 		v.delay[n] = info.LastDelay()
-		v.provider[n] = info.Provider
 	}
-	for _, g := range append(append(append([]string{}, TopGroups...), BrowseSlots...), allTierSlots()...) {
+	for _, g := range TopGroups {
 		ours[g] = true
 		info, ok := px[g]
 		if !ok {
@@ -376,18 +336,6 @@ func groupsViewFrom(px map[string]ProxyInfo) (*groupsView, error) {
 		}
 		v.topAll[g] = set
 		v.topNow[g] = info.Now
-	}
-	for name, info := range px {
-		if ours[name] || !strings.EqualFold(info.Type, "Selector") {
-			continue
-		}
-		set := map[string]bool{}
-		for _, n := range info.All {
-			set[n] = true
-		}
-		if set[GroupBrowse] {
-			v.selectors[name] = selInfo{has: set, now: info.Now}
-		}
 	}
 	return v, nil
 }
@@ -515,13 +463,6 @@ func (e *Engine) chooseTargets(v *groupsView, full bool) []string {
 	for i := 0; i < e.cfg.Explore && i < len(rest); i++ {
 		out = append(out, rest[i])
 		picked[rest[i]] = true
-	}
-	// 当前浏览器候选也会复测（它们按浏览器条件挑选，未必在下载测速排名里）。
-	for _, n := range e.st.Browse {
-		if n != "" && !picked[n] && v.alive[n] {
-			out = append(out, n)
-			picked[n] = true
-		}
 	}
 	return out
 }
@@ -689,7 +630,7 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 		return err
 	}
 	e.logf("%s开始：%d 个节点，测试文件 %s", kind, len(targets), u)
-	measureLat := len(e.browseSlots(v)) > 0
+	measureLat := true
 	okCount, done := 0, 0
 	for _, n := range targets {
 		if ctx.Err() != nil {
@@ -713,7 +654,7 @@ func (e *Engine) Round(ctx context.Context, full bool) error {
 		if err := ctl.Select(GroupProbe, n); err != nil {
 			return err
 		}
-		if (measureLat && e.latProbe(ctx, n)) || e.cfProbe(ctx, n) {
+		if e.latProbe(ctx, n) {
 			e.st.LastRound = e.now()
 			if err := e.Steer(nil); err != nil {
 				return err
@@ -776,21 +717,10 @@ func (e *Engine) Steer(v *groupsView) error {
 		}
 	}
 	rank := e.Ranking(v.nodes)
-	if err := e.steerTiers(v); err != nil {
-		return err
-	}
 	// 下载池只接收内核可用、未暂停的节点。空位回退给 Smart。
-	// 网页竞速的替补（均衡优选的节点）也不给 IDM 用：IDM 跑满它的带宽，网页就跟着慢
-	// （第 16 版；v15 时 VPS-B 给 IDM 下了 945 MB，网页实测从 0.9 秒变成 2 秒）。
-	backup := map[string]bool{}
-	for i, n := range e.st.Tiers[Tiers[0].Group] {
-		if i < 2 && n != "" { // 网页竞速用均衡优选的前两名当替补
-			backup[n] = true
-		}
-	}
 	dlRank := make([]string, 0, len(rank))
 	for _, n := range rank {
-		if !e.isDLBanned(n) && v.alive[n] && !backup[n] {
+		if !e.isDLBanned(n) && v.alive[n] {
 			dlRank = append(dlRank, n)
 		}
 	}
@@ -804,7 +734,7 @@ func (e *Engine) Steer(v *groupsView) error {
 	want := make([]string, len(TopGroups))
 	// 第 1 名防抖：现任还在前列，且挑战者快不到 20%，就不换
 	cur := ""
-	if len(e.st.Top) > 0 && e.st.Top[0] != v.fallback && !e.isDLBanned(e.st.Top[0]) && v.alive[e.st.Top[0]] && !backup[e.st.Top[0]] {
+	if len(e.st.Top) > 0 && e.st.Top[0] != v.fallback && !e.isDLBanned(e.st.Top[0]) && v.alive[e.st.Top[0]] {
 		cur = e.st.Top[0]
 	}
 	if len(dlRank) > 0 {
@@ -881,9 +811,6 @@ func (e *Engine) Steer(v *groupsView) error {
 	}
 	e.st.Top = want
 	e.topSnap.Store(append([]string(nil), want...))
-	if err := e.steerBrowse(v); err != nil {
-		return err
-	}
 	e.saveState()
 	e.writeStatus(v, rank)
 	e.lastSteer = e.now()
@@ -924,8 +851,6 @@ func (e *Engine) Reset() {
 			_ = ctl.Select(g, v.fallback)
 		}
 	}
-	e.resetBrowse(v)
-	e.resetTiers(v)
 	if e.cfg.DataDir != "" && e.st != nil {
 		e.saveState()
 	}
@@ -940,9 +865,6 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 		b.WriteString("主动测速已暂停，可在面板中恢复。\r\n")
 	} else if e.hungry() {
 		b.WriteString("还没测出足够的下载成绩：只要你此刻没在下载，就会一个节点一个节点地测（你一用网就停）。在这之前，均衡优选和网页竞速的替补先按内核测出的延迟挑。\r\n")
-	}
-	if strings.EqualFold(v.dlType, "Fallback") {
-		b.WriteString("注意：覆写还是旧版——「下载优选」还会被内核的健康检查切到 Smart 选的慢节点上。请换上覆写 v19。\r\n")
 	}
 	if e.lastErr != "" {
 		fmt.Fprintf(&b, "最近一次测速的问题（%s）：%s\r\n", fmtTime(e.lastErrAt), e.lastErr)
@@ -960,47 +882,6 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 		}
 		fmt.Fprintf(&b, "  %2d. %-30s %7.1f Mbps   （测过 %d 次，最近一次 %s）%s\r\n", i+1, n, e.Score(n), ns.Samples, fmtTime(ns.LastTested), mark)
 	}
-	if len(e.st.Browse) > 0 {
-		fmt.Fprintf(&b, "\r\n浏览器用的节点（下载速度至少 %.0f Mbps，再挑延迟低的；每个网站具体用哪个由 Smart 决定）：\r\n", e.browseFloor(v.nodes))
-		for i, n := range e.st.Browse {
-			if n == "" {
-				fmt.Fprintf(&b, "  %d. （空，交给 Smart）\r\n", i+1)
-				continue
-			}
-			fmt.Fprintf(&b, "  %d. %-30s 延迟 %4.0f ms   下载 %6.1f Mbps\r\n", i+1, n, e.latOf(n), e.Score(n))
-		}
-	}
-	if mw := e.st.Tiers[Tiers[0].Group]; len(rank) > 0 {
-		if s := e.excludedReasons(v, rank, mw); s != "" {
-			b.WriteString("\r\n" + s + "\r\n")
-		}
-	}
-	for _, t := range Tiers {
-		want := e.st.Tiers[t.Group]
-		if len(want) == 0 || want[0] == "" {
-			if t.Class != ClassMedium && len(e.st.Tiers[Tiers[0].Group]) > 0 && e.st.Tiers[Tiers[0].Group][0] != "" {
-				fmt.Fprintf(&b, "\r\n%s：交给 Smart（除了网页竞速的替补，没有别的合适节点；替补不接大流量，免得网页跟着慢）\r\n", t.Group)
-			}
-			continue
-		}
-		fmt.Fprintf(&b, "\r\n%s（按「延迟 + %s ÷ 下载速度」最短来挑）：\r\n", t.Group, sizeLabel(t.Bytes))
-		for i, n := range want {
-			if n == "" {
-				continue
-			}
-			speed := fmt.Sprintf("下载 %6.1f Mbps", e.Score(n))
-			if e.Score(n) <= 0 {
-				speed = fmt.Sprintf("下载未测（按 %.0f Mbps 估）", e.guessMbps(v))
-			}
-			lat := fmt.Sprintf("延迟约 %4.0f ms", e.latFor(v, n))
-			if e.raceLat != nil {
-				if _, cnt := e.raceLat(n); cnt >= raceTrustN {
-					lat = fmt.Sprintf("网页实测 %4.0f ms", e.latFor(v, n))
-				}
-			}
-			fmt.Fprintf(&b, "  %d. %-30s %s   %s   预计 %.1f 秒\r\n", i+1, n, lat, speed, e.costFor(v, n, t))
-		}
-	}
 	e.statusBody = b.String()
 	e.flushStatus()
 }
@@ -1013,14 +894,6 @@ func (e *Engine) flushStatus() {
 	}
 	e.statusAt = e.now()
 	_ = os.WriteFile(filepath.Join(e.cfg.DataDir, "status.txt"), []byte(out), 0o644)
-}
-
-// RaceBackups：网页竞速现在的替补节点。
-func (e *Engine) RaceBackups() []string {
-	if v, ok := e.raceBackups.Load().([]string); ok {
-		return v
-	}
-	return nil
 }
 
 func fmtTime(t time.Time) string {
@@ -1162,14 +1035,8 @@ func (e *Engine) Run(ctx context.Context) {
 					break
 				}
 			}
-			if e.tiersDrifted(v) || e.tiersHaveBanned(v) || e.topHasDLBanned() || e.now().Sub(e.lastSteer) > 10*time.Minute {
+			if e.topHasDLBanned() || e.now().Sub(e.lastSteer) > 10*time.Minute {
 				_ = e.Steer(v) // 每 10 分钟也重新挑一次（还没有下载成绩时按内核延迟挑，延迟会变）
-			}
-			for i, g := range e.browseSlots(v) {
-				if i < len(e.st.Browse) && e.st.Browse[i] != "" && v.topNow[g] != e.st.Browse[i] {
-					_ = e.Steer(v)
-					break
-				}
 			}
 		} else if errors.Is(err, ErrNoGroups) {
 			e.resetQuietObservation()
@@ -1180,21 +1047,6 @@ func (e *Engine) Run(ctx context.Context) {
 		if e.paused() {
 			e.resetQuietObservation()
 			continue
-		}
-		if v, err := e.view(); err == nil {
-			changed := false
-			for k := 0; k < 3 && ctx.Err() == nil; k++ { // 每分钟最多查 3 个节点（每个几 KB，不占带宽）
-				c, did := e.cfRecheck(ctx, v)
-				changed = changed || c
-				if !did {
-					break
-				}
-			}
-			if changed {
-				if v2, err := e.view(); err == nil {
-					_ = e.Steer(v2)
-				}
-			}
 		}
 		down, err := ctl.DownloadTotal()
 		if err != nil {
@@ -1246,4 +1098,90 @@ func (e *Engine) hungry() bool {
 // 这仍须通过后面的低流量检查；测量期间的活动保护也是抽样，不能保证完全不占网。
 func (e *Engine) needMeasure() bool {
 	return e.hungry() || e.now().Sub(e.st.LastRound) > e.cfg.FullEvery
+}
+
+// isDLBanned：IDM 下载中途掉速的节点，到 until 之前不进下载池。
+func (e *Engine) isDLBanned(n string) bool {
+	e.banMu.Lock()
+	defer e.banMu.Unlock()
+	until, ok := e.dlBanned[n]
+	return ok && e.now().Before(until)
+}
+
+func (e *Engine) topHasDLBanned() bool {
+	for _, n := range e.st.Top {
+		if n != "" && e.isDLBanned(n) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) wakeCh() chan struct{} {
+	e.banMu.Lock()
+	defer e.banMu.Unlock()
+	if e.wake == nil {
+		e.wake = make(chan struct{}, 1)
+	}
+	return e.wake
+}
+
+// latProbe：经过测速入口（此时 RM-测速 已切到要测的节点），用全新连接访问 2 次很小的网址，
+// 量新连接延迟。返回 true 表示安全监控要求让路；被取消或不可信的结果不改变节点记录。
+func (e *Engine) latProbe(ctx context.Context, name string) bool {
+	if e.cfg.LatencyURL == "" {
+		return false
+	}
+	var sum float64
+	var okN int
+	var attempted bool
+	yielded := e.guardedOperation(ctx, func(probeCtx context.Context) {
+		pu, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", e.cfg.ProbePort))
+		tr := &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		cl := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+		for k := 0; k < 2; k++ {
+			req, err := http.NewRequestWithContext(probeCtx, "GET", e.cfg.LatencyURL, nil)
+			if err != nil {
+				return
+			}
+			attempted = true
+			t0 := time.Now()
+			resp, err := cl.Do(req)
+			if err != nil {
+				continue
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			if resp.StatusCode < 500 {
+				sum += float64(time.Since(t0).Milliseconds())
+				okN++
+			}
+		}
+	})
+	if yielded || ctx.Err() != nil {
+		return true
+	}
+	if !attempted {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ns := e.st.Nodes[name]
+	if ns == nil {
+		ns = &NodeStat{}
+		e.st.Nodes[name] = ns
+	}
+	if okN == 0 {
+		ns.LatFails++
+		return false
+	}
+	ns.LatFails = 0
+	ms := sum / float64(okN)
+	if ns.LatMs == 0 {
+		ns.LatMs = ms
+	} else {
+		ns.LatMs = 0.5*ns.LatMs + 0.5*ms
+	}
+	return false
 }

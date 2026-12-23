@@ -1,15 +1,8 @@
 // RouteMind 测速助手
 //
-// 在电脑空闲时，经过每个节点真实下载一小段数据、并量一次新连接的延迟：
-//   - 下载（IDM）：「测速第1名 / RM-第2名 / RM-第3名」设成下载最快的三个节点；
-//   - 网站分档（第 5 版起，见 heavy.go / tiers.go）：按实际下载量自动把网站分成「均衡」（图片类）和「大流量」（视频、大文件），
-//     各档按「新连接延迟 + 典型大小 ÷ 下载速度」最短挑节点（覆写 v16 的「均衡优选」「大流量优选」）；普通网页仍由 Smart 选。
-//   - 能连上优先（第 7 版起，见 guard.go）：走这两档的网站一卡住就马上交还给 Smart；经常卡住的节点、
-//     连不上 Cloudflare 上的网站的节点，都不放进这两档。
-//   - 网页竞速（第 8 版起，见 race.go，配合覆写 v17）：每条加密网页连接先走 Smart，迟迟没回应就马上经过替补节点再发一次，
-//     谁先回应用谁；并量出每条连接的等待时间，写进 status.txt 的「网页体检」。
-//   - 直连竞速（第 21 版起，见 direct.go，配合覆写 v21）：经 Clash 直连出口做过证书校验和 HEAD 状态/跳转比较的网站，
-//     网页连接可同时尝试直连和 Smart，首个回应路径可能胜出；这里只比较响应特征，不核对页面正文。直连会暴露真实 IP。
+// 在电脑空闲时，经过每个节点真实下载一小段数据并量一次新连接的延迟：
+//   - 下载（IDM）：「测速第1名 / RM-第2名 / RM-第3名」设成下载最快的节点；
+//   - 网页、视频、图片全部交给 Smart；不再做网站分档、网页竞速、自动直连或 AI 专线。
 // 助手没在运行时，这些分组默认就是 SMART-NEXUS。
 //
 // 用法（Windows）：
@@ -40,10 +33,8 @@ import (
 const title = "RouteMind 测速助手"
 const exeName = "routemind-helper.exe"
 
-var flagHeavyPort *int
-
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "25.2"
+const Version = "26.0"
 
 func main() {
 	var (
@@ -56,9 +47,7 @@ func main() {
 		probePort = flag.Int("probe-port", 0, "测速入口端口（默认 47890）")
 		fast      = flag.Bool("fast", false, "测试用：缩短所有间隔")
 		latURL    = flag.String("latency-url", "", "量延迟用的网址（默认 https://www.gstatic.com/generate_204）")
-		cfURL     = flag.String("cf-url", "", "托管在 Cloudflare 上的小网址（默认 https://cp.cloudflare.com/generate_204；none = 不检查）")
 	)
-	flagHeavyPort = flag.Int("heavy-port", 0, "大流量网站列表的本机端口（默认 47891）")
 	flag.StringVar(&flagController, "controller", "", "HTTP 控制地址，例如 http://127.0.0.1:9090")
 	flag.StringVar(&flagSecret, "secret", "", "控制接口 secret")
 	flag.Parse()
@@ -70,11 +59,6 @@ func main() {
 	}
 	if *latURL != "" {
 		cfg.LatencyURL = *latURL
-	}
-	if *cfURL == "none" {
-		cfg.CFCheckURL = ""
-	} else if *cfURL != "" {
-		cfg.CFCheckURL = *cfURL
 	}
 	if *probePort > 0 {
 		cfg.ProbePort = *probePort
@@ -175,35 +159,18 @@ func runBackground(cfg Config, self string, once bool) {
 	logger.Printf("已连上内核：%s", ctl.Desc)
 	e := NewEngine(cfg, ctl, logger)
 	if !once {
-		hc := DefaultHeavyConfig()
-		if *flagHeavyPort > 0 {
-			hc.Port = *flagHeavyPort
-		}
-		h := NewHeavy(hc, cfg.DataDir, ctl, logger.Printf)
-		h.OnBadNode = e.BanNode
-		h.OnConnections = e.learning.observe
-		dl := NewDLWatch(DefaultDLWatchConfig(), cfg.DataDir, logger.Printf)
-		for n, until := range dl.ActiveBans() {
-			e.DLBan(n, until)
-		}
-		h.DL, h.OnDLBan, h.TopHas = dl, e.DLBan, e.TopHas
-		// v25：不再注入网页 TLS 竞速、网站级自动直连和基于竞速的节点延迟。
-		// 自适应学习只决定 AI 专线和下载池的节点选择，不改变直连/代理决策。
-		directReport := func() string { return "v25 已禁用助手直连竞速。\r\n" }
-		rulesStopped := h.startRules(ctx)
+		stopped := serveOverrides(ctx, logger.Printf)
 		defer func() {
 			cancel()
-			<-rulesStopped // 进程退出前等内核完成在途的规则回读。
+			<-stopped // 进程退出前等内核完成在途的规则读取。
 		}()
-		go h.poll(ctx)
-		go e.watchAI(ctx)
 		e.statusExtra = func() string {
 			ctl := e.controller()
 			if ctl == nil {
 				return Advice(nil, errors.New("控制器未连接"))
 			}
 			px, err := ctl.BaseProxies()
-			return Advice(px, err) + "\r\n" + directReport() + "\r\n" + h.TransferReport() + "\r\n" + dl.Report()
+			return Advice(px, err)
 		}
 	}
 	if once {
@@ -252,7 +219,7 @@ func interactive(cfg Config, self string) {
 		case 1:
 			openStatus(cfg)
 		case 2:
-			if messageBox(title, "请先关闭 RouteMind、AI 专线及 DNS-off 覆写。确定卸载助手吗？", true) {
+			if messageBox(title, "请先关闭 RouteMind 和 DNS-off 覆写。确定卸载助手吗？", true) {
 				doUninstall(cfg, self)
 			}
 		}
