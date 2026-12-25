@@ -1,5 +1,16 @@
-# RouteMind 26.0
+# RouteMind 26.2
 
-v26 移除 AI 专线/Magpie、网站分档、网页竞速、自动直连、Cloudflare 分档探测和 provider 冲突刷新。助手只负责空闲测速并选择 IDM 下载池；网页、视频、图片由 Smart 决定。覆写标记形状 `REJECT,DIRECT,PASS`，面板/助手/覆写版本均为 26.0 / v26。
+v26 移除 AI 专线/Magpie、网站分档、网页竞速、自动直连、Cloudflare 分档探测和 provider 冲突刷新。助手只负责空闲测速并选择 IDM 下载池；网页、视频、图片由 Smart 决定。覆写标记形状 `REJECT,DIRECT,PASS,DNS`，面板/助手/覆写版本均为 26.2 / v26.2。
 
-当前分支 `fix/simplify-core`：Go、Python、JS 规则测试和 `go vet` 全量通过。分支 CI 只测试/构建，不创建 Release；发布仍需 main 上手动 workflow_dispatch 且 `release=true`。未改动安装中的本机应用，未执行 Release 发布。
+## 26.1（已发布）
+
+- 下载池评分：超过 24 小时的成绩不参与排名；最近一次测速低于平滑值四分之一（严重掉速）的节点退出正分排序并优先复测；一次失败即不计分；旧数据不参与混合。
+- 面板「下载评分」与后台选路同一标准；诊断窗口返回 6 项时快照读取修正。
+
+## 26.2（开发中，分支 `feature/26.2-dns-routing`）
+
+- `RouteMind.js` 在 `dns.enable: true` 时补充 `nameserver-policy`：`geosite:private` → 系统解析，`geosite:cn` → 腾讯/阿里 DoH 直连，`geosite:geolocation-!cn` → Google DoH（8.8.8.8、8.8.4.4）经 `SMART-NEXUS`；`direct-nameserver` 默认补国内 DoH。用户已有条目优先，只补缺失；DNS 关闭、格式异常、无 Smart 分组时降级处理；重复加载幂等。
+- 覆写标记改为 `REJECT,DIRECT,PASS,DNS`，面板/助手/覆写版本升至 26.2，旧 26.0/26.1 卡片会提示刷新。
+- 背景：2026-12-25 本机对照发现 Windows 与 Mihomo 当前直连 DNS 对 `huggingface.co` 返回的地址 TLS 证书不匹配，而同服务商 DoH 经代理返回的地址通过验证；下载 CDN `us.aws.cdn.hf.co` 各路径一致。
+
+当前分支 `feature/26.2-dns-routing`：本地 Go、Python、JS 规则测试和 `go vet` 通过，云端 CI 待确认。分支 CI 只测试/构建，不创建 Release；发布仍需 main 上手动 workflow_dispatch 且 `release=true`。未改动安装中的本机应用，未执行 Release 发布，未用真实 Smart 内核加载 26.2 配置验证。
