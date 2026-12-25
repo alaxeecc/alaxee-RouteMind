@@ -11,7 +11,7 @@ func TestOverrideEmbedVersion(t *testing.T) {
 	if strings.Split(Version, ".")[0] != strconv.Itoa(OverrideVersion) {
 		t.Fatalf("assistant version %s and override version %d do not match", Version, OverrideVersion)
 	}
-	if !strings.Contains(overrideJS, "const OVERRIDE_VERSION = 26") || OverrideVersion != 26 || Version != "26.1" {
+	if !strings.Contains(overrideJS, "const OVERRIDE_VERSION = 26") || OverrideVersion != 26 || Version != "26.2" {
 		t.Fatal("内置覆写版本和 OverrideVersion 不一致")
 	}
 	if !strings.Contains(overrideJS, "function main") {
@@ -43,7 +43,7 @@ func TestOverrideVersionOnlyAcceptsCanonicalNumericMarkers(t *testing.T) {
 }
 
 func TestAdvice(t *testing.T) {
-	current := map[string]ProxyInfo{"RM-覆写版本-26": {Type: "Selector", Hidden: true, All: []string{"REJECT", "DIRECT", "PASS"}}}
+	current := map[string]ProxyInfo{"RM-覆写版本-26": {Type: "Selector", Hidden: true, All: []string{"REJECT", "DIRECT", "PASS", "DNS"}}}
 	if !overrideRevisionCurrent(current) {
 		t.Fatal("v26 marker not recognized")
 	}
@@ -51,6 +51,7 @@ func TestAdvice(t *testing.T) {
 		t.Fatal(a)
 	}
 	for _, px := range []map[string]ProxyInfo{
+		{"RM-覆写版本-26": {Type: "Selector", Hidden: true, All: []string{"REJECT", "DIRECT", "PASS"}}},
 		{"RM-覆写版本-26": {Type: "Selector", Hidden: true, All: []string{"DIRECT"}}},
 		{"RM-覆写版本-26": {Type: "Selector", Hidden: true, All: []string{"DIRECT", "REJECT"}}},
 		{"RM-覆写版本-26": {Type: "Selector", Hidden: true, All: []string{"DIRECT", "REJECT", "REJECT"}}},
