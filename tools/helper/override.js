@@ -1,4 +1,4 @@
-// RouteMind v26
+// RouteMind v26（26.2：DNS 分流）
 //
 // 安装：Clash Party「覆写」页顶部「输入覆写 URL」粘贴 http://127.0.0.1:47891/RouteMind.js → 导入 → 打开「全局启用」，
 //   旧覆写关掉「全局启用」。以后助手升级带来新覆写，status.txt 提示后在卡片右上角点刷新即可。
@@ -8,7 +8,7 @@
 //   - 配合 tools/helper（测速助手 v26：空闲时经每个节点真实测速，按吞吐挑出下载池；网页/视频/图片全部交给 Smart）。
 // 撤销：覆写页关掉本项的「全局启用」（并双击测速助手卸载）。
 //
-// 做了什么（v26 只保留四件事）：
+// 做了什么（v26 只保留五件事）：
 //   1. 不动用户原有 Smart 分组与自定义规则。
 //   2. 测速助手分组：RM-测速（隐藏）+ 127.0.0.1:47890 测速入口；
 //      测速第1名 / RM-第2名 … RM-第6名 → RM-下载池（轮流）→ 下载优选 = select [RM-下载池, SMART-NEXUS]，只给 IDM。
@@ -16,6 +16,8 @@
 //   3. 浏览器、视频、图片全部交给 SMART-NEXUS（Smart 按网站积累经验挑节点），不建均衡/大流量/竞速/直连分组。
 //   4. 分流：内网/本机/国内域名/IP → DIRECT；IDM 国内目标 → DIRECT、国外目标 → 下载优选；
 //      其余按用户原有规则与兜底。订阅源测速间隔 ≥ 900 秒。
+//   5. DNS 分流（26.2）：内置 DNS 开启时，国内域名走国内 DoH 直连，内网域名走系统解析，
+//      需要代理的域名经 SMART-NEXUS 解析，直连出口固定用国内 DoH；用户已有的解析策略优先。
 //
 // 历史：v10–v25 陆续试过视频固定节点、浏览优选、网站分档、网页竞速、自动直连、AI 专线；
 //       v26 移除这些自动改写，只保留「测速 → IDM 下载池」和「Smart 兜底」。
@@ -101,10 +103,10 @@ function main(config) {
   const OVERRIDE_VERSION = 26
   const PROVIDER_CONFLICT_PREFIX = 'RM-RouteMind-ProviderConflict-'
   const ROUTEMIND_CONFLICT_MARKERS = ['all', 'rm-heavy', 'rm-medium'].map(name => PROVIDER_CONFLICT_PREFIX + name)
-  // v26 标记形状为 REJECT,DIRECT,PASS；旧版本标记均需刷新卡片。
+  // 26.2 标记形状为 PASS,DIRECT,REJECT（只用内核内置名）；旧版本（含 26.0/26.1 的 REJECT,DIRECT,PASS）标记均需刷新卡片。
   // 沿用组名，让旧卡片后执行时也能覆盖新标记。
   const versionName = 'RM-覆写版本-' + OVERRIDE_VERSION
-  const revision = ['REJECT', 'DIRECT', 'PASS']
+  const revision = ['PASS', 'DIRECT', 'REJECT']
   for (let i = groups.length - 1; i >= 0; i--) {
     const g = groups[i]
     if (!g || typeof g.name !== 'string') continue
@@ -186,6 +188,44 @@ function main(config) {
     log('规则容器无效：保留输入值，不注入 RouteMind 自动规则')
   }
 
+  // ---- DNS 分流（26.2）----
+  // 只在内置 DNS 已开启时补充解析策略；关闭 DNS（含 DNS-off 覆写）或格式异常时原样保留。
+  // 用户已有的 nameserver-policy / direct-nameserver 优先，不覆盖、不重复添加。
+  const DNS_CN = ['https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query']
+  const proxyName = (nexus && typeof nexus.name === 'string' && nexus.name) ? nexus.name : ''
+  const DNS_PROXY = proxyName ? ['https://8.8.8.8/dns-query#' + proxyName, 'https://8.8.4.4/dns-query#' + proxyName] : []
+  const dns = config.dns
+  if (dns && typeof dns === 'object' && !Array.isArray(dns) && dns.enable === true) {
+    const policy = dns['nameserver-policy']
+    const policyOK = policy === undefined || (policy && typeof policy === 'object' && !Array.isArray(policy))
+    if (!policyOK) {
+      log('DNS 分流跳过：nameserver-policy 不是映射，保留原 DNS 设置')
+    } else {
+      if (policy === undefined) dns['nameserver-policy'] = {}
+      const map = dns['nameserver-policy']
+      const keys = new Set(Object.keys(map).map((k) => String(k).toLowerCase()))
+      let added = 0
+      const put = (key, servers) => {
+        if (keys.has(key)) return
+        map[key] = servers.slice()
+        keys.add(key)
+        added++
+      }
+      put('geosite:private', ['system'])
+      put('geosite:cn', DNS_CN)
+      if (DNS_PROXY.length) put('geosite:geolocation-!cn', DNS_PROXY)
+      let directAdded = false
+      if (dns['direct-nameserver'] === undefined) {
+        dns['direct-nameserver'] = DNS_CN.slice()
+        directAdded = true
+      }
+      log('DNS 分流：新增 ' + added + ' 条解析策略' + (directAdded ? '，直连出口用国内 DoH' : '') +
+        (DNS_PROXY.length ? '，代理域名经 ' + proxyName + ' 解析' : '，未找到代理组，跳过代理侧解析'))
+    }
+  } else {
+    log('DNS 未开启或格式异常：保留原 DNS 设置，不注入 DNS 分流')
+  }
+
   let slowed = 0
   for (const p of Object.values(config['proxy-providers'] || {})) {
     const hc = p && p['health-check']
@@ -196,6 +236,6 @@ function main(config) {
   }
   if (slowed) log('订阅源测速间隔改为 900 秒：' + slowed + ' 个')
 
-  log('完成（v26）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭，可按需搭配 DNS-off 覆写')
+  log('完成（v26.2）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭；DNS-off 覆写会关闭内置 DNS，DNS 分流随之停用')
   return config
 }

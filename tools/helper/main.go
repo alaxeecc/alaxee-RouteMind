@@ -34,7 +34,7 @@ const title = "RouteMind 测速助手"
 const exeName = "routemind-helper.exe"
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "26.1"
+const Version = "26.2"
 
 func main() {
 	var (

@@ -49,13 +49,15 @@ const assertWellFormedNot = (rules, label) => {
 const dnsOff = new Function(fs.readFileSync(path.join(__dirname, '../DNS-off.js'), 'utf8') + ';return main')()
 const original = { ...copy(base), dns: { enable: true, nameserver: ['192.0.2.1'] }, tun: { enable: true, 'dns-hijack': ['any:53'] } }
 const result = main(copy(original))
-assert.deepStrictEqual(result.dns, original.dns, '不改写 DNS')
+assert.strictEqual(result.dns.enable, true, '保持 DNS 开启')
+assert.deepStrictEqual(result.dns.nameserver, ['192.0.2.1'], '不改写原 nameserver')
+assert.deepStrictEqual(result.dns['nameserver-policy']['geosite:cn'], ['https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query'], 'DNS 开启时补充分流策略')
 assert.deepStrictEqual(result.tun, original.tun, '不改写 TUN')
 assert.deepStrictEqual(result['proxy-groups'][0], base['proxy-groups'][0], '不改写 Smart 的 LightGBM/采集设置')
 const disabled = dnsOff(copy(original))
 assert.deepStrictEqual(disabled.dns, { enable: false, nameserver: ['192.0.2.1'] })
 assert.deepStrictEqual(disabled.tun, { enable: true, 'dns-hijack': [] })
-assert.deepStrictEqual(main(copy(disabled)), dnsOff(copy(normal = result)))
+assert.deepStrictEqual(main(copy(disabled)).dns, disabled.dns, 'DNS 关闭时覆写不改 DNS')
 assert.deepStrictEqual(dnsOff(copy(disabled)), disabled)
 assert.deepStrictEqual(dnsOff({}), { dns: { enable: false } })
 const again = main(copy(result))
@@ -72,7 +74,7 @@ for (const removed of ['均衡优选', '大流量优选', '网页竞速', '浏�
 assert(!result.rules.some(r => /RM-Magpie-|RM-AI-|RULE-SET,rm-|网页竞速|均衡优选|大流量优选/.test(r)), '不得生成 AI/分档/竞速规则')
 assert(!result.listeners.some(l => /rm-magpie|rm-race/.test(l.name)), '不得生成 AI/竞速监听')
 assert(!result['rule-providers'], '不生成动态规则集 provider')
-assert(result['proxy-groups'].some(g => g.name === 'RM-覆写版本-26' && g.hidden && g.proxies.join(',') === 'REJECT,DIRECT,PASS'), 'v26 隐藏标记正确')
+assert(result['proxy-groups'].some(g => g.name === 'RM-覆写版本-26' && g.hidden && g.proxies.join(',') === 'PASS,DIRECT,REJECT'), 'v26.2 隐藏标记正确')
 assert.deepStrictEqual(result.listeners.filter(l => l.name === 'rm-probe'), [{ name: 'rm-probe', type: 'mixed', listen: '127.0.0.1', port: 47890, proxy: 'RM-测速', udp: false }])
 assert.deepStrictEqual(result['proxy-groups'].find(g => g.name === '下载优选').proxies, ['RM-下载池', 'SMART-NEXUS'])
 assert.strictEqual(result['find-process-mode'], undefined, '已有进程匹配时不改写')
@@ -136,3 +138,46 @@ try {
 assert(logs.some(x => x.includes('proxy-groups 格式不是数组')))
 assert(logs.some(x => x.includes('rules 格式不是数组')))
 assert(logs.some(x => x.includes('规则容器无效：保留输入值')))
+
+// ---- DNS 分流（26.2）----
+const dnsBase = { enable: true, 'enhanced-mode': 'fake-ip', nameserver: ['https://doh.pub/dns-query'], fallback: [] }
+const withDns = copy(base)
+withDns.dns = copy(dnsBase)
+const dnsOut = main(copy(withDns))
+const pol = dnsOut.dns['nameserver-policy']
+assert.deepStrictEqual(pol['geosite:private'], ['system'], '内网域名走系统解析')
+assert.deepStrictEqual(pol['geosite:cn'], ['https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query'], '国内域名走国内 DoH')
+assert.deepStrictEqual(pol['geosite:geolocation-!cn'], ['https://8.8.8.8/dns-query#SMART-NEXUS', 'https://8.8.4.4/dns-query#SMART-NEXUS'], '代理域名经 SMART-NEXUS 解析')
+assert.deepStrictEqual(dnsOut.dns['direct-nameserver'], ['https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query'], '直连出口用国内 DoH')
+assert.deepStrictEqual(dnsOut.dns.nameserver, dnsBase.nameserver, '不改写原 nameserver')
+assert.strictEqual(dnsOut.dns['enhanced-mode'], 'fake-ip', '不改写 Fake-IP')
+assert.deepStrictEqual(main(copy(dnsOut)).dns, dnsOut.dns, 'DNS 分流重复覆写幂等')
+
+const custom = copy(withDns)
+custom.dns['nameserver-policy'] = { 'geosite:cn': ['https://my.doh/dns-query'], 'custom.example': ['https://x/dns-query'] }
+custom.dns['direct-nameserver'] = ['system']
+const customOut = main(copy(custom))
+assert.deepStrictEqual(customOut.dns['nameserver-policy']['geosite:cn'], ['https://my.doh/dns-query'], '用户已有策略不被覆盖')
+assert.deepStrictEqual(customOut.dns['nameserver-policy']['custom.example'], ['https://x/dns-query'], '用户自定义策略保留')
+assert.deepStrictEqual(customOut.dns['direct-nameserver'], ['system'], '用户 direct-nameserver 不被覆盖')
+assert.deepStrictEqual(customOut.dns['nameserver-policy']['geosite:private'], ['system'], '缺失的策略仍会补齐')
+
+const dnsOffInput = copy(withDns)
+dnsOffInput.dns = { ...dnsBase, enable: false }
+assert.deepStrictEqual(main(copy(dnsOffInput)).dns, dnsOffInput.dns, 'DNS 关闭时不注入策略')
+const dnsBad = copy(withDns)
+dnsBad.dns = 'broken'
+assert.strictEqual(main(copy(dnsBad)).dns, 'broken', 'DNS 非对象时原样保留')
+const dnsBadPolicy = copy(withDns)
+dnsBadPolicy.dns['nameserver-policy'] = ['not-a-map']
+assert.deepStrictEqual(main(copy(dnsBadPolicy)).dns, dnsBadPolicy.dns, '策略格式异常时原样保留')
+const noNexus = copy(withDns)
+noNexus['proxy-groups'] = [{ name: 'PROXY', type: 'select', proxies: ['n'] }]
+noNexus.proxies = copy(base.proxies)
+const noNexusOut = main(copy(noNexus))
+assert.deepStrictEqual(noNexusOut.dns['nameserver-policy']['geosite:cn'], ['https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query'], '无 Smart 组仍保留国内解析策略')
+assert.strictEqual(noNexusOut.dns['nameserver-policy']['geosite:geolocation-!cn'], undefined, '无代理组时不写代理侧解析')
+
+const dnsOffThenMain = main(copy(disabled))
+assert.strictEqual(dnsOffThenMain.dns.enable, false, 'DNS-off 之后仍保持关闭')
+assert.strictEqual(dnsOffThenMain.dns['nameserver-policy'], undefined, 'DNS 关闭时不写解析策略')

@@ -25,8 +25,8 @@ import updater
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
 FONT = 'Microsoft YaHei UI'
-VERSION = '26.1'
-PAUSE_VERSIONS = ('24.1', '24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', '24.10', '24.11', '25.0', '25.1', '25.2', '26.0', VERSION)
+VERSION = '26.2'
+PAUSE_VERSIONS = ('24.1', '24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', '24.10', '24.11', '25.0', '25.1', '25.2', '26.0', '26.1', VERSION)
 
 
 def speeds(path, now):
@@ -66,14 +66,14 @@ def helper_status():
 
 
 OVERRIDE_MAJOR = 26
-OVERRIDE_REVISION = f'v{OVERRIDE_MAJOR}'
-OVERRIDE_MARKER = ['REJECT', 'DIRECT', 'PASS']
+OVERRIDE_REVISION = 'v26.2'
+OVERRIDE_MARKER = ['PASS', 'DIRECT', 'REJECT']
 OVERRIDE_REFRESH = '覆写需要更新：请在 Clash Party「覆写」页刷新 RouteMind.js 卡片（右上角圆形箭头）。'
 
 
 def override_version(proxies):
     versions = [int(key.split('-')[-1]) for key in proxies if re.fullmatch('RM-覆写版本-[1-9][0-9]*', key)]
-    # 单一 v26 标记且形状为 REJECT,DIRECT,PASS；旧版本标记均需刷新。
+    # 单一 v26 标记且形状为 PASS,DIRECT,REJECT；旧版本（含 26.0/26.1 的 REJECT,DIRECT,PASS）标记均需刷新。
     group = proxies.get(f'RM-覆写版本-{OVERRIDE_MAJOR}')
     if (versions == [OVERRIDE_MAJOR] and isinstance(group, dict) and group.get('type') == 'Selector'
             and group.get('hidden') is True and group.get('all') == OVERRIDE_MARKER):
