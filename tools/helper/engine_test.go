@@ -141,7 +141,7 @@ func TestScoreDecayAndFails(t *testing.T) {
 	e.st.Nodes["b"] = &NodeStat{EWMA: 40, Samples: 3, LastTested: now.Add(-7 * time.Hour)}
 	e.st.Nodes["c"] = &NodeStat{EWMA: 40, Samples: 3, LastTested: now.Add(-25 * time.Hour)}
 	e.st.Nodes["d"] = &NodeStat{EWMA: 40, Samples: 3, Fails: 2, LastTested: now}
-	if e.Score("a") != 40 || e.Score("b") != 30 || e.Score("c") != 20 || e.Score("d") != 0 {
+	if e.Score("a") != 40 || e.Score("b") != 30 || e.Score("c") != 0 || e.Score("d") != 0 {
 		t.Fatalf("scores: %v %v %v %v", e.Score("a"), e.Score("b"), e.Score("c"), e.Score("d"))
 	}
 	if e.Score("missing") != 0 {
@@ -348,11 +348,11 @@ func TestFailedProbeDoesNotRefreshOldSpeedScore(t *testing.T) {
 	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
 	e := testEngine(t, now)
 	e.st.Nodes["old"] = &NodeStat{EWMA: 40, Samples: 3, LastTested: now.Add(-25 * time.Hour)} // legacy state
-	if got := e.Score("old"); got != 20 {
+	if got := e.Score("old"); got != 0 {
 		t.Fatalf("old score %v", got)
 	}
 	e.record("old", ProbeResult{Err: errTest})
-	if got := e.Score("old"); got != 20 {
+	if got := e.Score("old"); got != 0 {
 		t.Fatalf("failure must not refresh score: %v", got)
 	}
 	b, err := json.Marshal(e.st.Nodes["old"])
@@ -364,11 +364,11 @@ func TestFailedProbeDoesNotRefreshOldSpeedScore(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.st.Nodes["old"] = &saved
-	if got := e.Score("old"); got != 20 {
+	if got := e.Score("old"); got != 0 {
 		t.Fatalf("persisted score %v", got)
 	}
 	e.record("old", ProbeResult{Mbps: 20})
-	if got := e.Score("old"); got != 30 {
+	if got := e.Score("old"); got != 20 {
 		t.Fatalf("success should update score: %v", got)
 	}
 }
