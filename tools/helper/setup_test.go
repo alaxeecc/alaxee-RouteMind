@@ -43,7 +43,7 @@ func TestOverrideVersionOnlyAcceptsCanonicalNumericMarkers(t *testing.T) {
 }
 
 func TestAdvice(t *testing.T) {
-	current := map[string]ProxyInfo{"RM-覆写版本-26": {Type: "Selector", Hidden: true, All: []string{"REJECT", "DIRECT", "PASS", "DNS"}}}
+	current := map[string]ProxyInfo{"RM-覆写版本-26": {Type: "Selector", Hidden: true, All: []string{"PASS", "DIRECT", "REJECT"}}}
 	if !overrideRevisionCurrent(current) {
 		t.Fatal("v26 marker not recognized")
 	}

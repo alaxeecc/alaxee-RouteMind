@@ -67,13 +67,13 @@ def helper_status():
 
 OVERRIDE_MAJOR = 26
 OVERRIDE_REVISION = 'v26.2'
-OVERRIDE_MARKER = ['REJECT', 'DIRECT', 'PASS', 'DNS']
+OVERRIDE_MARKER = ['PASS', 'DIRECT', 'REJECT']
 OVERRIDE_REFRESH = '覆写需要更新：请在 Clash Party「覆写」页刷新 RouteMind.js 卡片（右上角圆形箭头）。'
 
 
 def override_version(proxies):
     versions = [int(key.split('-')[-1]) for key in proxies if re.fullmatch('RM-覆写版本-[1-9][0-9]*', key)]
-    # 单一 v26 标记且形状为 REJECT,DIRECT,PASS,DNS；旧版本（含 26.0/26.1）标记均需刷新。
+    # 单一 v26 标记且形状为 PASS,DIRECT,REJECT；旧版本（含 26.0/26.1 的 REJECT,DIRECT,PASS）标记均需刷新。
     group = proxies.get(f'RM-覆写版本-{OVERRIDE_MAJOR}')
     if (versions == [OVERRIDE_MAJOR] and isinstance(group, dict) and group.get('type') == 'Selector'
             and group.get('hidden') is True and group.get('all') == OVERRIDE_MARKER):

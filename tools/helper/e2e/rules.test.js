@@ -74,7 +74,7 @@ for (const removed of ['均衡优选', '大流量优选', '网页竞速', '浏�
 assert(!result.rules.some(r => /RM-Magpie-|RM-AI-|RULE-SET,rm-|网页竞速|均衡优选|大流量优选/.test(r)), '不得生成 AI/分档/竞速规则')
 assert(!result.listeners.some(l => /rm-magpie|rm-race/.test(l.name)), '不得生成 AI/竞速监听')
 assert(!result['rule-providers'], '不生成动态规则集 provider')
-assert(result['proxy-groups'].some(g => g.name === 'RM-覆写版本-26' && g.hidden && g.proxies.join(',') === 'REJECT,DIRECT,PASS,DNS'), 'v26.2 隐藏标记正确')
+assert(result['proxy-groups'].some(g => g.name === 'RM-覆写版本-26' && g.hidden && g.proxies.join(',') === 'PASS,DIRECT,REJECT'), 'v26.2 隐藏标记正确')
 assert.deepStrictEqual(result.listeners.filter(l => l.name === 'rm-probe'), [{ name: 'rm-probe', type: 'mixed', listen: '127.0.0.1', port: 47890, proxy: 'RM-测速', udp: false }])
 assert.deepStrictEqual(result['proxy-groups'].find(g => g.name === '下载优选').proxies, ['RM-下载池', 'SMART-NEXUS'])
 assert.strictEqual(result['find-process-mode'], undefined, '已有进程匹配时不改写')

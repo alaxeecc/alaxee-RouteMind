@@ -103,10 +103,10 @@ function main(config) {
   const OVERRIDE_VERSION = 26
   const PROVIDER_CONFLICT_PREFIX = 'RM-RouteMind-ProviderConflict-'
   const ROUTEMIND_CONFLICT_MARKERS = ['all', 'rm-heavy', 'rm-medium'].map(name => PROVIDER_CONFLICT_PREFIX + name)
-  // 26.2 标记形状为 REJECT,DIRECT,PASS,DNS；旧版本（含 26.0/26.1 的 REJECT,DIRECT,PASS）标记均需刷新卡片。
+  // 26.2 标记形状为 PASS,DIRECT,REJECT（只用内核内置名）；旧版本（含 26.0/26.1 的 REJECT,DIRECT,PASS）标记均需刷新卡片。
   // 沿用组名，让旧卡片后执行时也能覆盖新标记。
   const versionName = 'RM-覆写版本-' + OVERRIDE_VERSION
-  const revision = ['REJECT', 'DIRECT', 'PASS', 'DNS']
+  const revision = ['PASS', 'DIRECT', 'REJECT']
   for (let i = groups.length - 1; i >= 0; i--) {
     const g = groups[i]
     if (!g || typeof g.name !== 'string') continue

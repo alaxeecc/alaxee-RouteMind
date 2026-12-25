@@ -52,12 +52,13 @@ class OverridePanelTests(unittest.TestCase):
 
     def test_override_revision_requires_a_single_exact_marker(self):
         name = 'RM-覆写版本-26'
-        current = dict(type='Selector', hidden=True, all=['REJECT', 'DIRECT', 'PASS', 'DNS'])
+        current = dict(type='Selector', hidden=True, all=['PASS', 'DIRECT', 'REJECT'])
         for proxies, expected in [
             ({}, ''), ({'RM-覆写版本-0': {}, 'RM-覆写版本-025': {}}, ''),
             ({name: current, 'RM-覆写版本-custom': {}, 'RM-覆写版本-+26': {}}, desktop.OVERRIDE_REVISION),
             ({name: dict(current, all=['REJECT', 'DIRECT', 'PASS'])}, 'v26'),
-            ({name: dict(current, all=['REJECT', 'DIRECT', 'PASS', 'DNS', 'DNS'])}, 'v26'),
+            ({name: dict(current, all=['REJECT', 'DIRECT', 'PASS', 'DNS'])}, 'v26'),
+            ({name: dict(current, all=['PASS', 'DIRECT', 'REJECT', 'REJECT'])}, 'v26'),
             ({name: dict(current, all=['DIRECT'])}, 'v26'),
             ({name: dict(current, all=['DIRECT', 'REJECT'])}, 'v26'),
             ({name: dict(current, all=['DIRECT', 'REJECT', 'REJECT'])}, 'v26'),
