@@ -25,8 +25,8 @@ import updater
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
 FONT = 'Microsoft YaHei UI'
-VERSION = '26.0'
-PAUSE_VERSIONS = ('24.1', '24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', '24.10', '24.11', VERSION)
+VERSION = '26.1'
+PAUSE_VERSIONS = ('24.1', '24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', '24.10', '24.11', '25.0', '25.1', '25.2', '26.0', VERSION)
 
 
 def speeds(path, now):
@@ -39,12 +39,17 @@ def speeds(path, now):
         return results
     for name, item in nodes.items():
         try:
-            stamp = item.get('last_success') if item.get('success_time_known') else item.get('last_tested')
+            stamp = item.get('last_success')
+            if not item.get('success_time_known') and (not stamp or stamp.startswith('0001-')):
+                stamp = item.get('last_tested')
             last = datetime.fromisoformat(stamp)
             speed = float(item['ewma'])
-            if last.tzinfo and 0 <= now - last.timestamp() <= 86400 and item['samples'] > 0:
-                if math.isfinite(speed) and speed > 0 and not item['fails']:
-                    results[name] = speed
+            recent = float(item.get('last_mbps', 0))
+            if not last.tzinfo or not math.isfinite(speed) or speed <= 0 or 0 < recent < speed / 4:
+                continue
+            age = now - last.timestamp()
+            if 0 <= age <= 86400 and item['samples'] > 0 and not item['fails']:
+                results[name] = speed * (0.75 if age > 21600 else 1)
         except (KeyError, TypeError, ValueError, OSError, OverflowError, AttributeError):
             continue
     return results
@@ -53,20 +58,11 @@ def speeds(path, now):
 def helper_status():
     try:
         path = DATA / 'status.txt'
-        lines = path.read_text(encoding='utf-8-sig').splitlines()
         modified = path.stat().st_mtime
         stamp = datetime.fromtimestamp(modified).strftime('%m-%d %H:%M')
     except (OSError, ValueError):
         return '暂无助手报告'
-    metrics = []
-    for line in lines:
-        if line.strip().startswith(('现在实际', '同批连接的 Smart')):
-            match = re.search(r'90% 在 ([\d.]+) 秒内', line)
-            if match:
-                metrics.append(match[1])
-    if len(metrics) == 2:
-        return f'网页握手 P90    实际 {metrics[0]} 秒    ·    同批 Smart {metrics[1]} 秒    |    助手报告 {stamp}'
-    return f'助手报告 {stamp}    ·    暂无网页握手对比'
+    return f'助手报告 {stamp}'
 
 
 OVERRIDE_MAJOR = 26
@@ -102,7 +98,8 @@ def load(diagnose=False):
     DATA.mkdir(exist_ok=True, parents=True)
     now = time.time_ns() // 1000
     marker = override_version(proxies)
-    download = speeds(DATA / 'state.json', now / 1e6) if marker else {}
+    download = speeds(DATA / 'state.json', now / 1e6) if marker == OVERRIDE_REVISION else {}
+    members = set(proxies.get('RM-测速', {}).get('all') or [])
     with closing(sqlite3.connect(DATA / 'history.sqlite3')) as db, db:
         salt = rm.initialize(db)
         db.execute('DELETE FROM samples WHERE observed_us < ?', (now - 3600_000_000,))
@@ -111,7 +108,9 @@ def load(diagnose=False):
                 continue
             rows = rm.evaluate(db, salt, 'default', group, nodes, now, True)
             for row in rows:
-                row.speed = download.get(row.name, 0)
+                info = nodes.get(row.name, ())
+                if row.name in members and len(info) == 1 and info[0][1].get('alive') is not False:
+                    row.speed = download.get(row.name, 0)
             groups[group['name']] = rows
     result = version, proxies, groups, marker, helper_status()
     if not diagnose:
@@ -259,7 +258,7 @@ class Panel(tk.Tk):
         self.group = ttk.Combobox(bar, state='readonly', width=20)
         self.group.pack(side='left')
         self.group.bind('<<ComboboxSelected>>', self.draw)
-        self.mode = ttk.Combobox(bar, state='readonly', width=14, values=('综合稳定性', '低延迟优先', '下载实测', '排查异常'))
+        self.mode = ttk.Combobox(bar, state='readonly', width=14, values=('综合稳定性', '低延迟优先', '下载评分', '排查异常'))
         self.mode.current(0)
         self.mode.pack(side='left', padx=10)
         self.mode.bind('<<ComboboxSelected>>', self.draw)
@@ -276,7 +275,7 @@ class Panel(tk.Tk):
         style.map('Treeview', background=[('selected', '#c9ede8')], foreground=[('selected', INK)])
         frame = tk.Frame(self)
         frame.pack(fill='both', expand=True)
-        columns = ('节点', '健康状态', '成功率', '中位 ms', 'P90 ms', '下载 Mbps', '样本', '距今')
+        columns = ('节点', '健康状态', '成功率', '中位 ms', 'P90 ms', '评分 Mbps', '样本', '距今')
         self.table = ttk.Treeview(frame, show='headings', columns=columns, selectmode='browse')
         for col, width in zip(columns, (280, 102, 78, 86, 78, 103, 60, 78)):
             self.table.heading(col, text=col)
@@ -394,8 +393,8 @@ class Panel(tk.Tk):
             self.group.config(values=())
         else:
             version, self.proxies, self.groups, self.marker, metrics = result[:5]
-            if self.diagnostic and len(result) == 7:
-                self.snapshot = result[6]
+            if self.diagnostic and len(result) == 6:
+                self.snapshot = result[5]
             if self.diagnostic and self.snapshot is None:
                 self.update_data()
             self.updated = time.strftime('%H:%M:%S')
@@ -436,6 +435,7 @@ class Panel(tk.Tk):
         if self.group.get() not in self.groups:
             return
         rows = self.groups[self.group.get()]
+        # metrics label is refreshed in poll(); do not mutate it here.
         good = sum(n.status == '达标' for n in rows)
         measured = sum(n.speed > 0 for n in rows)
         mode = self.mode.current()
@@ -456,6 +456,8 @@ class Panel(tk.Tk):
             text = '当前仅显示 Smart 健康检查，打开助手管理查看启用步骤。'
         elif mode == 2 and not measured:
             text = '暂无近 24 小时有效下载成绩，助手会在空闲时分批测速。'
+        elif mode == 2:
+            text = '评分按测速时效折算，不是文件下载速度。过期、离线、失败或严重掉速时显示 —。'
         elif mode == 3:
             text = f'共 {len(rows)} 个未达标节点，点击任意一行查看最近记录。'
         elif mode != 2 and not rm.sufficient(good, len(rows)):

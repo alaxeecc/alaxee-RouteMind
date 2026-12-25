@@ -111,7 +111,8 @@ type NodeStat struct {
 	TTFBMs       float64   `json:"ttfb_ms"`                      // 测速时的首字节时间（毫秒，滑动平均）；量不出延迟时拿它代替
 }
 
-const downloadPoolPolicyVersion = 2
+const downloadPoolPolicyVersion = 3
+const scoreLifetime = 24 * time.Hour
 
 type State struct {
 	Nodes          map[string]*NodeStat `json:"nodes"`
@@ -207,10 +208,16 @@ func (ns *NodeStat) successTime() time.Time {
 	return ns.LastTested
 }
 
-// Score：用来排名的分数（Mbps）。无效或未来时间的记录视为未知。
+// Compare with the smoothed value including this sample. Legacy snapshots
+// without a last rate are not evidence of a collapse.
+func (ns *NodeStat) collapsed() bool {
+	return ns.LastMbps > 0 && ns.LastMbps < ns.EWMA/4
+}
+
+// Score is a time-discounted probe estimate, not an IDM throughput guarantee.
 func (e *Engine) Score(name string) float64 {
 	ns := e.st.Nodes[name]
-	if ns == nil || ns.Samples <= 0 || ns.Fails >= 2 || ns.EWMA <= 0 || math.IsNaN(ns.EWMA) || math.IsInf(ns.EWMA, 0) {
+	if ns == nil || ns.Samples <= 0 || ns.Fails != 0 || ns.EWMA <= 0 || math.IsNaN(ns.EWMA) || math.IsInf(ns.EWMA, 0) || ns.collapsed() {
 		return 0
 	}
 	at, now := ns.successTime(), e.now()
@@ -220,8 +227,8 @@ func (e *Engine) Score(name string) float64 {
 	age := now.Sub(at)
 	f := 1.0
 	switch {
-	case age > 24*time.Hour:
-		f = 0.5
+	case age > scoreLifetime:
+		return 0
 	case age > 6*time.Hour:
 		f = 0.75
 	}
@@ -247,7 +254,7 @@ func (e *Engine) record(name string, r ProbeResult) {
 		ns.LastMbps = 0
 		return
 	}
-	if previous.IsZero() || previous.After(now) || ns.EWMA <= 0 || math.IsNaN(ns.EWMA) || math.IsInf(ns.EWMA, 0) || ns.Samples < 0 {
+	if previous.IsZero() || previous.After(now) || now.Sub(previous) > scoreLifetime || ns.collapsed() || ns.EWMA <= 0 || math.IsNaN(ns.EWMA) || math.IsInf(ns.EWMA, 0) || ns.Samples < 0 {
 		ns.Samples, ns.EWMA = 0, 0
 	}
 	ns.LastSuccess = now
@@ -460,6 +467,18 @@ func (e *Engine) chooseTargets(v *groupsView, full bool) []string {
 		}
 	}
 	sort.SliceStable(rest, func(i, j int) bool { return e.lastTested(rest[i]).Before(e.lastTested(rest[j])) })
+	// Reserve at most one exploration slot for a recent drop. Keep at least
+	// one for new/oldest members, and never exceed the quick-round budget.
+	if e.cfg.Explore >= 2 {
+		for i, n := range rest {
+			ns := e.st.Nodes[n]
+			if ns != nil && (ns.collapsed() || ns.Fails == 1) && e.now().Sub(ns.successTime()) <= scoreLifetime {
+				copy(rest[1:i+1], rest[:i])
+				rest[0] = n
+				break
+			}
+		}
+	}
 	for i := 0; i < e.cfg.Explore && i < len(rest); i++ {
 		out = append(out, rest[i])
 		picked[rest[i]] = true
@@ -863,14 +882,14 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 	fmt.Fprintf(&b, "上次完整测速：%s；上次测速：%s\r\n", fmtTime(e.st.LastFull), fmtTime(e.st.LastRound))
 	if e.paused() {
 		b.WriteString("主动测速已暂停，可在面板中恢复。\r\n")
-	} else if e.hungry() {
-		b.WriteString("还没测出足够的下载成绩：只要你此刻没在下载，就会一个节点一个节点地测（你一用网就停）。在这之前，均衡优选和网页竞速的替补先按内核测出的延迟挑。\r\n")
+	} else if e.hungry(v) {
+		b.WriteString("当前可用节点的有效成绩不足，等待空闲复测。没有合格成绩时由原分组兜底。\r\n")
 	}
 	if e.lastErr != "" {
 		fmt.Fprintf(&b, "最近一次测速的问题（%s）：%s\r\n", fmtTime(e.lastErrAt), e.lastErr)
 	}
 	b.WriteString("\r\n")
-	b.WriteString("当前下载最快的节点（数字越大越快）：\r\n")
+	b.WriteString("近 24 小时测速评分（非实际文件下载速度，离线节点不入池）：\r\n")
 	for i, n := range rank {
 		if i >= 15 {
 			break
@@ -1025,23 +1044,26 @@ func (e *Engine) Run(ctx context.Context) {
 			continue
 		}
 		// 分组被重置（比如 Clash Party 重新加载了配置）时，补回上次的选择
-		if v, err := e.view(); err == nil {
+		v, err := e.view()
+		if err == nil {
 			for i, g := range TopGroups {
 				if _, ok := v.topAll[g]; !ok {
 					continue // 旧覆写没有这个位置
 				}
-				if i < len(e.st.Top) && e.st.Top[i] != "" && (v.topNow[g] != e.st.Top[i] || (e.st.Top[i] != v.fallback && !v.alive[e.st.Top[i]])) {
+				if i < len(e.st.Top) && e.st.Top[i] != "" && (v.topNow[g] != e.st.Top[i] || (e.st.Top[i] != v.fallback && (!v.alive[e.st.Top[i]] || e.Score(e.st.Top[i]) == 0))) {
 					_ = e.Steer(v)
 					break
 				}
 			}
 			if e.topHasDLBanned() || e.now().Sub(e.lastSteer) > 10*time.Minute {
-				_ = e.Steer(v) // 每 10 分钟也重新挑一次（还没有下载成绩时按内核延迟挑，延迟会变）
+				_ = e.Steer(v)
 			}
-		} else if errors.Is(err, ErrNoGroups) {
+		} else {
 			e.resetQuietObservation()
 			e.logf("%v", err)
-			backoff = 15 * time.Second
+			if errors.Is(err, ErrNoGroups) {
+				backoff = 15 * time.Second
+			}
 			continue
 		}
 		if e.paused() {
@@ -1059,7 +1081,7 @@ func (e *Engine) Run(ctx context.Context) {
 		if !run {
 			continue
 		}
-		if e.now().Sub(e.quietSince) < e.cfg.QuietFor && !e.needMeasure() {
+		if e.now().Sub(e.quietSince) < e.cfg.QuietFor && !e.needMeasure(v) {
 			continue // 要连续安静几分钟才测；读网页时停几秒不算。还没测出成绩时不等（每个节点测之前、测的途中都会看你在不在用网）
 		}
 		rate, _, err := e.trafficRate(ctx)
@@ -1084,10 +1106,10 @@ func (e *Engine) Run(ctx context.Context) {
 }
 
 // hungry：当前有正分的节点少于配置的 HungryMin；这是调度信号，不代表所有其余节点都不可用。
-func (e *Engine) hungry() bool {
+func (e *Engine) hungry(v *groupsView) bool {
 	n := 0
-	for name := range e.st.Nodes {
-		if e.Score(name) > 0 {
+	for name, alive := range v.alive {
+		if alive && e.Score(name) > 0 {
 			n++
 		}
 	}
@@ -1096,8 +1118,8 @@ func (e *Engine) hungry() bool {
 
 // needMeasure：节点正分不足，或距上次测速尝试已超过完整轮周期时，跳过 5 分钟安静等待。
 // 这仍须通过后面的低流量检查；测量期间的活动保护也是抽样，不能保证完全不占网。
-func (e *Engine) needMeasure() bool {
-	return e.hungry() || e.now().Sub(e.st.LastRound) > e.cfg.FullEvery
+func (e *Engine) needMeasure(v *groupsView) bool {
+	return e.hungry(v) || e.now().Sub(e.st.LastRound) > e.cfg.FullEvery
 }
 
 // isDLBanned：IDM 下载中途掉速的节点，到 until 之前不进下载池。
