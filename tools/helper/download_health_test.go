@@ -5,10 +5,22 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func setNodeEndpointConfig(t *testing.T, e *Engine, body string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.ctl = newHTTPCtl("http://127.0.0.1:1", "")
+	e.ctl.configPath = func() string { return path }
+}
 
 func TestStreamLogsUsesUnboundedHTTPClient(t *testing.T) {
 	called := false
@@ -77,20 +89,11 @@ func TestStreamLogsCancellationClosesHTTPStream(t *testing.T) {
 
 func TestObserveDownloadLogAttributesAndDeduplicatesAttempts(t *testing.T) {
 	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/proxies" {
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = fmt.Fprint(w, `{"proxies":{
-			"node-a":{"type":"VLESS","server":"edge-a.example","port":443},
-			"node-b":{"type":"VLESS","server":"edge-b.example","port":8443}
-		}}`)
-	}))
-	defer server.Close()
-
 	e := testEngine(t, now)
-	e.ctl = newHTTPCtl(server.URL, "")
+	setNodeEndpointConfig(t, e, `proxies:
+  - {name: node-a, type: vless, server: edge-a.example, port: 443}
+  - {name: node-b, type: vless, server: edge-b.example, port: 8443}
+`)
 	e.wake = make(chan struct{}, 1)
 	e.topSnap.Store([]string{"node-a", "node-a", "node-b", "node-a", "node-b", "node-a"})
 	logLine := func(srcPort, endpoint string) string {
@@ -128,12 +131,10 @@ func TestObserveDownloadLogAttributesAndDeduplicatesAttempts(t *testing.T) {
 
 func TestObserveDownloadLogIgnoresOtherProcessesAndRoutes(t *testing.T) {
 	now := time.Now()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprint(w, `{"proxies":{"node-a":{"server":"edge-a.example","port":443}}}`)
-	}))
-	defer server.Close()
 	e := testEngine(t, now)
-	e.ctl = newHTTPCtl(server.URL, "")
+	setNodeEndpointConfig(t, e, `proxies:
+  - {name: node-a, type: vless, server: edge-a.example, port: 443}
+`)
 	e.topSnap.Store([]string{"node-a", "node-a"})
 	for _, line := range []string{
 		"[TCP] dial PROXY (match rule) 127.0.0.1:51001(IDMan.exe) --> x:443 error: edge-a.example:443 connect error: timeout",
@@ -144,6 +145,46 @@ func TestObserveDownloadLogIgnoresOtherProcessesAndRoutes(t *testing.T) {
 	}
 	if len(e.dlObs) != 0 || e.isDLBanned("node-a") {
 		t.Fatalf("unqualified logs changed download health state: %+v", e.dlObs)
+	}
+}
+
+// Smart Mihomo's /proxies response omits server and port. Attribution must
+// not silently fall back to a controller payload that happens to include them
+// when the generated config is unavailable.
+func TestObserveDownloadLogDoesNotUseProxiesEndpointForEndpoints(t *testing.T) {
+	now := time.Now()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/proxies" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"proxies":{"node-a":{"type":"VLESS","server":"edge-a.example","port":443}}}`)
+	}))
+	defer server.Close()
+	e := testEngine(t, now)
+	e.ctl = newHTTPCtl(server.URL, "")
+	e.topSnap.Store([]string{"node-a", "node-a", "node-a"})
+	for port := 51001; port <= 51003; port++ {
+		e.observeDownloadLog(fmt.Sprintf("[TCP] dial 下载优选 (match rule) 127.0.0.1:%d(IDMan.exe) --> edge-a.example:443 error: edge-a.example:443 connect error: dial tcp edge-a.example:443: i/o timeout", port))
+	}
+	if len(e.dlObs) != 0 || e.isDLBanned("node-a") {
+		t.Fatalf("attribution used /proxies endpoints instead of the generated config: obs=%+v", e.dlObs)
+	}
+}
+
+func TestObserveDownloadLogRejectsAmbiguousEndpointsAcrossPool(t *testing.T) {
+	now := time.Now()
+	e := testEngine(t, now)
+	setNodeEndpointConfig(t, e, `proxies:
+  - {name: node-a, type: vless, server: edge-same.example, port: 443}
+  - {name: node-b, type: vless, server: edge-same.example, port: 443}
+`)
+	e.topSnap.Store([]string{"node-a", "node-b"})
+	for port := 51001; port <= 51004; port++ {
+		e.observeDownloadLog(fmt.Sprintf("[TCP] dial 下载优选 (match rule) 127.0.0.1:%d(IDMan.exe) --> edge-same.example:443 error: edge-same.example:443 connect error: dial tcp edge-same.example:443: i/o timeout", port))
+	}
+	if len(e.dlObs) != 0 || e.isDLBanned("node-a") || e.isDLBanned("node-b") {
+		t.Fatalf("ambiguous endpoint mapping was attributed: obs=%+v", e.dlObs)
 	}
 }
 

@@ -1,15 +1,12 @@
 """On-demand Clash Party diagnostics. Never persist connection metadata."""
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import http.client
 import os
 from pathlib import Path
 import socket
-import ssl
 import struct
 from statistics import median
-import time
 
 import yaml
 
@@ -179,62 +176,3 @@ def node_summary(rows, counts, now_us, *, hide_names=False):
     if not compared:
         return prefix + '\n同一目标、相近时间的可比样本不足。'
     return prefix + f'\n{compared} 个可比在用节点未见明显异常。检测目标与实际访问站点可能不同。'
-
-
-def measure(port, host, context):
-    conn = http.client.HTTPSConnection('127.0.0.1', port, timeout=5, context=context)
-    conn.set_tunnel(host, 443, headers={'X-RouteMind-Diagnostic': '1'} if port == 47892 else {})
-    start = time.monotonic()
-    try:
-        conn.request('GET', '/generate_204', headers={'Connection': 'close'})
-        with conn.getresponse() as response:
-            if response.status == 204:
-                return (time.monotonic() - start) * 1000
-    except (OSError, http.client.HTTPException):
-        pass
-    finally:
-        conn.close()
-    return None
-
-
-def compare(cancel, progress):
-    return 'v25 已移除网页竞速对照；确定性分流下无需此诊断。'
-
-
-def legacy_compare(cancel, progress):
-    context = ssl.create_default_context()
-    pairs = []
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        for i, host in enumerate(('www.gstatic.com', 'cp.cloudflare.com') * 3):
-            if cancel.is_set():
-                return None
-            progress(f'正在对照第 {i + 1}/6 组…')
-            # Alternate submission order across rounds for each target.
-            ports = (47893, 47892) if i // 2 != 1 else (47892, 47893)
-            jobs = {port: pool.submit(measure, port, host, context) for port in ports}
-            pairs.append((jobs[47893].result(), jobs[47892].result()))
-    return comparison_summary(pairs)
-
-
-def comparison_summary(pairs):
-    def stats(values):
-        ok = [v for v in values if v is not None]
-        middle = f'{median(ok):.0f} ms' if ok else '无成功响应'
-        return f'{middle}，失败 {len(values) - len(ok)}/{len(values)}'
-
-    def slower(a, b):
-        return b is not None and (a is None or a >= max(b * 1.3, b + 150))
-
-    base, race = zip(*pairs)
-    slow = sum(slower(r, b) for b, r in pairs)
-    fast = sum(slower(b, r) for b, r in pairs)
-    if slow >= 5:
-        verdict = 'RouteMind 网页路径疑似拖慢，建议复测并核对首页 A/B。'
-    elif fast >= 5 and race.count(None) <= base.count(None):
-        verdict = '本轮 RouteMind 网页路径更快。'
-    elif sum((b is None or b >= 2000) and (r is None or r >= 2000) for b, r in pairs) >= 4:
-        verdict = '两路都慢或失败，先排查节点、共同网络及测试站点。'
-    else:
-        verdict = '差异不稳定或较小，暂时无法归因。'
-    return (f'{verdict}\n成功中位耗时    原路径 {stats(base)}    ·    RouteMind {stats(race)}'
-            f'\nRouteMind 明显较慢 {slow} 组，明显较快 {fast} 组。仅反映本轮两个站点。')

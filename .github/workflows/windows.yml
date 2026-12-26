@@ -13,7 +13,7 @@ permissions:
 jobs:
   test-build:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -23,6 +23,28 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
+      - name: Build pinned Mihomo Meta in runner temp
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          $src = Join-Path $env:RUNNER_TEMP 'mihomo-meta-src'
+          $rev = '6a80483318c964efe400c92565038335c0c80e41'
+          git init -q $src
+          git -C $src fetch --depth=1 https://github.com/vernesong/mihomo.git $rev
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C $src switch --detach $rev
+          if ((git -C $src rev-parse HEAD) -ne $rev) { throw 'Unexpected Mihomo revision' }
+          go build -C $src -mod=readonly -tags with_gvisor -trimpath -o "$env:RUNNER_TEMP\mihomo-meta.exe" .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Test isolated Smart routing with PowerShell and Edge
+        env:
+          RM_TEST_EDGE: '1'
+        run: |
+          npm ci --prefix tools/helper/e2e/edge --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:RM_TEST_CORE = Join-Path $env:RUNNER_TEMP 'mihomo-meta.exe'
+          go -C tools/helper test -run '^TestRouteMindOverrideLoadsInIsolatedMihomo$' -count=1 -timeout=120s -v .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - run: go -C tools/helper test ./...
       - run: go -C tools/helper vet ./...
       - run: node tools/helper/e2e/rules.test.js

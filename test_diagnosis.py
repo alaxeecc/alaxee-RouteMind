@@ -1,7 +1,6 @@
 from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -54,23 +53,6 @@ class DiagnosticsTests(unittest.TestCase):
             row.history = ((now, 0),)
         self.assertIn('共同网络', diag.node_summary(rows + [node], counts, now))
 
-    def test_paired_outcomes(self):
-        for pair, expected in [((120, 700), '疑似拖慢'), ((120, None), '疑似拖慢'),
-                               ((700, 120), '更快'), ((None, 120), '更快'),
-                               ((None, None), '两路都慢'), ((3100, 3000), '两路都慢'),
-                               ((100, 200), '无法归因')]:
-            self.assertIn(expected, diag.comparison_summary([pair] * 6))
-        mixed = [(100, 900)] * 4 + [(100, 100)] * 2
-        self.assertIn('无法归因', diag.comparison_summary(mixed))
-        mixed = [(900, 100)] * 5 + [(100, None)]
-        self.assertNotIn('路径更快', diag.comparison_summary(mixed))
-
-    def test_legacy_compare_is_not_used_for_current_routing(self):
-        cancel = threading.Event()
-        with patch.object(diag.ssl, 'create_default_context'), patch.object(diag, 'measure') as measure:
-            measure.side_effect = lambda port, *_: 300 if port == 47893 else 900
-            message = diag.compare(cancel, lambda _: None)
-            self.assertIn('v25 已移除网页竞速对照', message)
-            measure.assert_not_called()
-            cancel.set()
-            self.assertEqual(diag.compare(cancel, lambda _: None), message)
+    def test_removed_web_race_diagnostics_are_absent(self):
+        for name in ('compare', 'legacy_compare', 'comparison_summary', 'measure'):
+            self.assertFalse(hasattr(diag, name), name)

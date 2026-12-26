@@ -23,12 +23,13 @@ import (
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 type Ctl struct {
-	base     string // 例如 http://127.0.0.1:9090 ；管道模式下是 http://mihomo
-	secret   string
-	rt       roundTripFunc
-	openFn   func(context.Context) (io.ReadWriteCloser, error) // 管道模式：用于 /logs 这类长连接流
-	streamRT roundTripFunc                                     // HTTP /logs 专用：不能继承普通请求的总时限
-	Desc     string                                            // 日志里显示用，不含 secret
+	base       string // 例如 http://127.0.0.1:9090 ；管道模式下是 http://mihomo
+	secret     string
+	rt         roundTripFunc
+	openFn     func(context.Context) (io.ReadWriteCloser, error) // 管道模式：用于 /logs 这类长连接流
+	streamRT   roundTripFunc                                     // HTTP /logs 专用：不能继承普通请求的总时限
+	Desc       string                                            // 日志里显示用，不含 secret
+	configPath func() string                                     // 当前核心生成的 Clash Party 配置路径（只读节点端点）
 }
 
 type ProxyInfo struct {
@@ -46,6 +47,11 @@ type ProxyInfo struct {
 	History  []struct {
 		Delay int `json:"delay"`
 	} `json:"history"`
+}
+
+type ProxyPorts struct {
+	MixedPort int `json:"mixedPort"`
+	HTTPPort  int `json:"httpPort"`
 }
 
 func (p ProxyInfo) IsAlive() bool { return p.Alive == nil || *p.Alive }
@@ -454,6 +460,25 @@ func (c *Ctl) TunEnabled() (bool, error) {
 	}
 	err := c.do("GET", "/configs", nil, &v)
 	return v.Tun.Enable, err
+}
+
+// LocalProxyPorts returns the active HTTP-compatible inbound ports for shell clients.
+// Prefer mixed-port because it accepts both HTTP and SOCKS proxy handshakes.
+func (c *Ctl) LocalProxyPorts() (ProxyPorts, error) {
+	var v struct {
+		MixedPort int `json:"mixed-port"`
+		HTTPPort  int `json:"port"`
+	}
+	if err := c.do("GET", "/configs", nil, &v); err != nil {
+		return ProxyPorts{}, err
+	}
+	if v.MixedPort < 0 || v.MixedPort > 65535 || v.HTTPPort < 0 || v.HTTPPort > 65535 {
+		return ProxyPorts{}, errors.New("内核返回了无效的本地代理端口")
+	}
+	if v.MixedPort == 0 && v.HTTPPort == 0 {
+		return ProxyPorts{}, errors.New("内核没有启用 mixed-port 或 HTTP port")
+	}
+	return ProxyPorts{MixedPort: v.MixedPort, HTTPPort: v.HTTPPort}, nil
 }
 
 // CloseConnection：关掉一条连接（DELETE /connections/<id>）。

@@ -8,7 +8,7 @@ package main
 //   两类测速都尽量避开可见下载活动；通常等待 5 分钟低流量，但节点成绩不足或轮次久未执行时会跳过这段等待。
 //   过程中的活动检查是抽样，可能漏掉短连接，不能保证测速完全不占网或绝不影响用户流量。
 // 打分：下载速度取指数滑动平均（新结果占 50%）；超过 6/24 小时后折扣，两次连续失败后不参与正分排序。
-// 选优：下载池按测速成绩排序，第 1 名有防抖；网页、视频、图片全部交给 Smart。
+// 选优：下载池按测速成绩排序，第 1 名有防抖；网页、视频、图片遵循用户规则和系统兜底。
 
 import (
 	"context"
@@ -157,6 +157,8 @@ type Engine struct {
 
 	dlMu  sync.Mutex
 	dlObs map[string]*dlObs // 下载池真实连接结果（按节点，短窗口统计）
+
+	dlAttrOnce sync.Once // 端点读取不可用时只提示一次
 }
 
 // dlObs tracks only explicit dial failures observed on IDM connections routed
@@ -1277,17 +1279,22 @@ func (e *Engine) observeDownloadLog(payload string) {
 	if ctl == nil {
 		return
 	}
-	proxies, err := ctl.BaseProxies()
+	// Mihomo's /proxies omits server/port for outbound nodes. Resolve the
+	// endpoint from the generated Clash Party config and provider files.
+	endpoints, err := ctl.NodeEndpoints()
 	if err != nil {
+		e.dlAttrOnce.Do(func() {
+			e.logf("无法读取节点端点，IDM 失败隔离暂不可用")
+		})
 		return
 	}
 	var node string
 	for _, name := range top {
-		p, ok := proxies[name]
-		if !ok || p.Server == "" || p.Port == 0 {
+		ep, ok := endpoints[name]
+		if !ok || ep.Server == "" || ep.Port == 0 {
 			continue
 		}
-		if strings.EqualFold(p.Server, targetHost) && strconv.Itoa(p.Port) == targetPort {
+		if strings.EqualFold(ep.Server, targetHost) && strconv.Itoa(ep.Port) == targetPort {
 			if node != "" && node != name {
 				return // ambiguous server endpoint: fail closed
 			}

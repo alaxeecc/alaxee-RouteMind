@@ -3,6 +3,9 @@ const assert = require('assert')
 const fs = require('fs')
 const path = require('path')
 const source = fs.readFileSync(path.join(__dirname, '../../../overrides/smart-priority.js'), 'utf8')
+const embedded = fs.readFileSync(path.join(__dirname, '../override.js'), 'utf8')
+assert.strictEqual(embedded, source, '内嵌覆写必须与源覆写逐字同步')
+assert(source.includes("'PASS', 'REJECT', 'DIRECT'"), '新版本标记必须区别于 v26.0–26.3')
 const main = new Function(source + ';return main')()
 const copy = x => JSON.parse(JSON.stringify(x))
 const base = {
@@ -66,6 +69,36 @@ assert.deepStrictEqual(again['proxy-groups'].filter(g => !/^RM-覆写版本-/.te
 assertWellFormedNot(result.rules, '基础覆写')
 assertWellFormedNot(again.rules, '重复覆写')
 
+// ---- 纯 IP 入站域名恢复：缺省补齐，用户显式选项不覆盖 ----
+assert.deepStrictEqual(result.sniffer, {
+  enable: true,
+  'parse-pure-ip': true,
+  'force-dns-mapping': true,
+  'override-destination': true,
+  sniff: {
+    HTTP: { ports: [80, 443], 'override-destination': true },
+    TLS: { ports: [443], 'override-destination': true },
+    QUIC: { ports: [443], 'override-destination': true },
+  },
+}, '缺少 sniffer 时启用域名恢复')
+assert.deepStrictEqual(main(copy(result)).sniffer, result.sniffer, 'sniffer 配置幂等')
+const userSniffer = copy(base)
+userSniffer.sniffer = {
+  enable: false,
+  'parse-pure-ip': false,
+  'force-dns-mapping': false,
+  'override-destination': false,
+  sniff: { TLS: { ports: [8443], 'override-destination': false } },
+  'skip-domain': ['private.example'],
+}
+assert.deepStrictEqual(main(copy(userSniffer)).sniffer, userSniffer.sniffer, '已有 sniffer 原样保留，不覆盖用户显式设置')
+const malformedSniffer = copy(base)
+malformedSniffer.sniffer = 'leave-me'
+assert.strictEqual(main(copy(malformedSniffer)).sniffer, 'leave-me', '异常用户 sniffer 原样保留')
+const partialSniffer = copy(base)
+partialSniffer.sniffer = { enable: true, sniff: { TLS: { ports: [8443] } } }
+assert.deepStrictEqual(main(copy(partialSniffer)).sniffer, partialSniffer.sniffer, '仅补齐缺失的 sniffer，不扩张已有设置')
+
 // ---- v26 分组：只有测速入口与 IDM 下载池，无 AI 专线、无网站分档 ----
 const groupNames = result['proxy-groups'].map(g => g.name)
 for (const removed of ['均衡优选', '大流量优选', '网页竞速', '浏览优选', 'RM-竞速入口', 'RM-Magpie-Claude', 'RM-Magpie-OpenAI', 'RM-AI-Claude']) {
@@ -74,7 +107,7 @@ for (const removed of ['均衡优选', '大流量优选', '网页竞速', '浏�
 assert(!result.rules.some(r => /RM-Magpie-|RM-AI-|RULE-SET,rm-|网页竞速|均衡优选|大流量优选/.test(r)), '不得生成 AI/分档/竞速规则')
 assert(!result.listeners.some(l => /rm-magpie|rm-race/.test(l.name)), '不得生成 AI/竞速监听')
 assert(!result['rule-providers'], '不生成动态规则集 provider')
-assert(result['proxy-groups'].some(g => g.name === 'RM-覆写版本-26' && g.hidden && g.proxies.join(',') === 'PASS,DIRECT,REJECT'), 'v26.3 隐藏标记正确')
+assert(result['proxy-groups'].some(g => g.name === 'RM-覆写版本-26' && g.hidden && g.proxies.join(',') === 'PASS,REJECT,DIRECT'), 'v26.4 隐藏标记正确')
 assert.deepStrictEqual(result.listeners.filter(l => l.name === 'rm-probe'), [{ name: 'rm-probe', type: 'mixed', listen: '127.0.0.1', port: 47890, proxy: 'RM-测速', udp: false }])
 assert.deepStrictEqual(result['proxy-groups'].find(g => g.name === '下载优选').proxies, ['RM-下载池', 'SMART-NEXUS'])
 assert.strictEqual(result['find-process-mode'], undefined, '已有进程匹配时不改写')
@@ -91,6 +124,91 @@ const idmHead = [
 assert.deepStrictEqual(result.rules.filter(r => /IDMan\.exe/i.test(r)), idmHead, 'IDM 国内直连、国外走下载优选')
 const idmForeign = result.rules.findIndex(r => r === idmHead[2])
 assert(idmForeign < geoIdx, 'IDM 国外规则必须在通用国外兜底之前')
+assert(result.rules.indexOf('GEOSITE,private,DIRECT') < result.rules.findIndex(r => /^GEOSITE,geolocation-!cn,/i.test(r)), '内网规则先于国外默认路由')
+const psRules = result.rules.filter(r => /PROCESS-NAME,(pwsh|powershell)\.exe/i.test(r))
+assert.deepStrictEqual(psRules, [
+  'PROCESS-NAME,pwsh.exe,PROXY',
+  'PROCESS-NAME,powershell.exe,PROXY',
+], 'PowerShell 终端规则尊重既有系统兜底组')
+assertWellFormedNot(psRules, 'PowerShell 规则')
+const browserRules = result.rules.filter(r => /PROCESS-NAME,(chrome|msedge|firefox|brave|opera|vivaldi)\.exe/i.test(r))
+assert.strictEqual(browserRules.length, 6, '浏览器进程境外流量有 Smart 兜底')
+assert(browserRules.every(r => r.endsWith(',PROXY')), '浏览器规则尊重既有系统兜底组')
+assertWellFormedNot(browserRules, '浏览器规则')
+
+const directFallback = copy(base)
+directFallback.rules = ['MATCH,DIRECT']
+const directFallbackOut = main(directFallback)
+assert(!directFallbackOut.rules.some(r => /PROCESS-NAME,(pwsh|powershell|chrome|msedge|firefox|brave|opera|vivaldi)\.exe/i.test(r)), 'DIRECT terminal fallback must not be replaced by SMART-NEXUS process rules')
+
+const changedFallback = copy(base)
+changedFallback['proxy-groups'].push({ name: 'ALT', type: 'select', proxies: ['node'] })
+changedFallback['proxy-groups'].push({ name: 'RM-覆写版本-26', type: 'select', hidden: true, proxies: ['PASS', 'REJECT', 'DIRECT'] })
+changedFallback.rules = [
+  'PROCESS-NAME,pwsh.exe,PROXY',
+  'PROCESS-NAME,powershell.exe,PROXY',
+  'PROCESS-NAME,chrome.exe,PROXY',
+  'PROCESS-NAME,msedge.exe,PROXY',
+  'PROCESS-NAME,firefox.exe,PROXY',
+  'PROCESS-NAME,brave.exe,PROXY',
+  'PROCESS-NAME,opera.exe,PROXY',
+  'PROCESS-NAME,vivaldi.exe,PROXY',
+  'MATCH,ALT',
+]
+const changedFallbackOut = main(changedFallback)
+const movedProcessRules = changedFallbackOut.rules.filter(r => /PROCESS-NAME,(pwsh|powershell|chrome|msedge|firefox|brave|opera|vivaldi)\.exe/i.test(r))
+assert.strictEqual(movedProcessRules.length, 8, 'managed process block is rebuilt once after terminal fallback changes')
+assert(movedProcessRules.every(r => r.endsWith(',ALT')), 'managed process block follows the new terminal fallback')
+assert(!changedFallbackOut.rules.some(r => /PROCESS-NAME,(pwsh|powershell|chrome|msedge|firefox|brave|opera|vivaldi)\.exe.*PROXY/i.test(r)), 'stale managed process rules for the old fallback are removed')
+
+const legacyFallback = copy(base)
+legacyFallback['proxy-groups'].push({ name: 'ALT', type: 'select', proxies: ['node'] })
+legacyFallback['proxy-groups'].push({ name: 'RM-覆写版本-26', type: 'select', hidden: true, proxies: ['PASS', 'DIRECT', 'REJECT'] })
+legacyFallback.rules = [
+  'PROCESS-NAME,pwsh.exe,PROXY',
+  'PROCESS-NAME,powershell.exe,PROXY',
+  'MATCH,ALT',
+]
+const legacyFallbackOut = main(legacyFallback)
+assert.deepStrictEqual(legacyFallbackOut.rules.filter(r => /^PROCESS-NAME,/.test(r)), [
+  'PROCESS-NAME,pwsh.exe,PROXY', 'PROCESS-NAME,powershell.exe,PROXY',
+  'PROCESS-NAME,pwsh.exe,ALT', 'PROCESS-NAME,powershell.exe,ALT',
+  'PROCESS-NAME,chrome.exe,ALT', 'PROCESS-NAME,msedge.exe,ALT',
+  'PROCESS-NAME,firefox.exe,ALT', 'PROCESS-NAME,brave.exe,ALT',
+  'PROCESS-NAME,opera.exe,ALT', 'PROCESS-NAME,vivaldi.exe,ALT',
+], '旧修订的散落用户进程规则不被归为旧块')
+
+const guardedFallback = copy(base)
+guardedFallback.rules = [
+  'GEOSITE,geolocation-!cn,PROXY',
+  'DOMAIN,exception.example,DIRECT',
+  'MATCH,PROXY',
+]
+const guardedOut = main(guardedFallback)
+assert(guardedOut.rules.indexOf('GEOSITE,geolocation-!cn,PROXY') < guardedOut.rules.indexOf('DOMAIN,exception.example,DIRECT'), '通用国外兜底不抢占用户后续例外')
+assert(guardedOut.rules.indexOf('DOMAIN,exception.example,DIRECT') < guardedOut.rules.indexOf('PROCESS-NAME,pwsh.exe,PROXY'), '进程规则放在用户例外之后、MATCH 之前')
+assert(guardedOut.rules.indexOf('PROCESS-NAME,vivaldi.exe,PROXY') < guardedOut.rules.indexOf('MATCH,PROXY'), '进程规则位于终端兜底之前')
+
+const genericTerminal = copy(base)
+genericTerminal.rules = ['GEOSITE,geolocation-!cn,PROXY', 'MATCH,PROXY']
+const genericOut = main(genericTerminal)
+assert.deepStrictEqual(genericOut.rules.slice(-10), [
+  'PROCESS-NAME,pwsh.exe,PROXY', 'PROCESS-NAME,powershell.exe,PROXY',
+  'PROCESS-NAME,chrome.exe,PROXY', 'PROCESS-NAME,msedge.exe,PROXY',
+  'PROCESS-NAME,firefox.exe,PROXY', 'PROCESS-NAME,brave.exe,PROXY',
+  'PROCESS-NAME,opera.exe,PROXY', 'PROCESS-NAME,vivaldi.exe,PROXY',
+  'GEOSITE,geolocation-!cn,PROXY', 'MATCH,PROXY',
+], '进程规则先于通用 geosite 兜底')
+
+const customRules = copy(base)
+customRules.rules = ['GEOSITE,cn,DIRECT', 'MATCH,PROXY']
+const customRulesOut = main(customRules)
+for (const rule of ['GEOSITE,private,DIRECT', 'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve']) {
+  assert(customRulesOut.rules.includes(rule), '用户已有国内规则时仍保护内网：' + rule)
+  assert(customRulesOut.rules.indexOf(rule) < customRulesOut.rules.indexOf('PROCESS-NAME,msedge.exe,PROXY'))
+}
+assert(customRulesOut.rules.indexOf('PROCESS-NAME,msedge.exe,PROXY') < customRulesOut.rules.indexOf('MATCH,PROXY'))
+assert.deepStrictEqual(main(copy(customRulesOut)).rules, customRulesOut.rules, '用户规则与进程兜底顺序幂等')
 
 // ---- 升级清理旧规则与旧标记，保留用户规则 ----
 const upgrade = copy(base)
