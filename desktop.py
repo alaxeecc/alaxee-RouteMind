@@ -20,13 +20,14 @@ from tkinter import ttk, messagebox
 
 import diagnosis
 import routemind as rm
+import shell_integration
 import updater
 
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
 FONT = 'Microsoft YaHei UI'
-VERSION = '26.3'
-PAUSE_VERSIONS = ('24.1', '24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', '24.10', '24.11', '25.0', '25.1', '25.2', '26.0', '26.1', VERSION)
+VERSION = '26.4'
+PAUSE_VERSIONS = ('24.1', '24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', '24.10', '24.11', '25.0', '25.1', '25.2', '26.0', '26.1', '26.2', '26.3', VERSION)
 
 
 def speeds(path, now):
@@ -66,14 +67,14 @@ def helper_status():
 
 
 OVERRIDE_MAJOR = 26
-OVERRIDE_REVISION = 'v26.3'
-OVERRIDE_MARKER = ['PASS', 'DIRECT', 'REJECT']
+OVERRIDE_REVISION = 'v26.4'
+OVERRIDE_MARKER = ['PASS', 'REJECT', 'DIRECT']
 OVERRIDE_REFRESH = '覆写需要更新：请在 Clash Party「覆写」页刷新 RouteMind.js 卡片（右上角圆形箭头）。'
 
 
 def override_version(proxies):
     versions = [int(key.split('-')[-1]) for key in proxies if re.fullmatch('RM-覆写版本-[1-9][0-9]*', key)]
-    # 单一 v26 标记且形状为 PASS,DIRECT,REJECT；旧版本（含 26.0/26.1 的 REJECT,DIRECT,PASS）标记均需刷新。
+    # 单一 v26 标记且形状为 PASS,REJECT,DIRECT；26.0–26.3 的旧标记均需刷新。
     group = proxies.get(f'RM-覆写版本-{OVERRIDE_MAJOR}')
     if (versions == [OVERRIDE_MAJOR] and isinstance(group, dict) and group.get('type') == 'Selector'
             and group.get('hidden') is True and group.get('all') == OVERRIDE_MARKER):
@@ -203,9 +204,9 @@ def installed():
         return '未知'
 
 
-def label(parent, text='', size=10, fg=INK, bold=False):
+def label(parent, text='', size=10, fg=INK, bold=False, **options):
     return tk.Label(parent, text=text, font=(FONT, size, 'bold' if bold else 'normal'),
-                    anchor='w', fg=fg, bg=parent['bg'])
+                    anchor='w', fg=fg, bg=parent['bg'], **options)
 
 
 def button(parent, text, action, primary=False):
@@ -518,7 +519,7 @@ class Panel(tk.Tk):
         if self.manager and self.manager.winfo_exists():
             self.manager.lift()
             return
-        win = self.manager = tk.Toplevel(self, bg=BG, padx=22, pady=18)
+        win = self.manager = tk.Toplevel(self, bg=BG, padx=22, pady=12)
         win.title('助手管理')
         win.transient(self)
         win.resizable(False, False)
@@ -543,7 +544,7 @@ class Panel(tk.Tk):
         label(win, guide).pack(fill='x', pady=8)
         label(win, '内核选择 Smart，关闭「使用自动 Smart 规则覆写」，避免重复覆写。\n面板显示核心实际值，可能与设置页的保存值不同。', fg=MUTED).pack(fill='x')
         line = tk.Frame(win, bg=BG)
-        line.pack(fill='x', pady=10)
+        line.pack(fill='x', pady=5)
         label(line, OVERRIDE).pack(side='left')
 
         def copy(address, btn):
@@ -571,19 +572,65 @@ class Panel(tk.Tk):
 
             def refresh_copy():
                 serving = can_copy_override()
-                for btn, title in ((copy_btn, '复制地址'), (dns_btn, '复制 DNS 关闭地址')):
+                for btn, title in ((copy_btn, '复制地址'), (dns_btn, '复制 DNS 关闭地址'),
+                                   (shell_btn, '复制当前代理命令')):
                     btn.config(state='normal' if serving else 'disabled')
                     if not serving or btn['text'] == '服务未就绪':
                         btn.config(text=title)
                 notice.config(text='' if serving else unavailable)
                 win.after(1000, refresh_copy)
-
-            refresh_copy()
         else:
             label(line, f'启动 {VERSION} 助手后可复制 DNS 关闭地址。', fg=MUTED).pack(side='left')
-        label(win, '安装会开启登录自启，后台测速会消耗流量。关闭面板后助手继续运行。\n网页、视频和图片由 Smart 处理，IDM 仅使用测速后的下载池。', fg='#884420').pack(fill='x')
+        ttk.Separator(win).pack(fill='x', pady=8)
+        shell_line = tk.Frame(win, bg=BG)
+        shell_line.pack(fill='x')
+        label(shell_line, 'PowerShell 代理', 11, TEAL, True).pack(side='left')
+
+        def copy_shell(btn):
+            if not can_copy_override():
+                btn.config(state='disabled', text='服务未就绪')
+                return
+            try:
+                port = shell_integration.fetch_active_port()
+                script = shell_integration.session_script_for_port(port)
+            except shell_integration.ShellIntegrationError as error:
+                messagebox.showerror('读取 PowerShell 代理端口失败', str(error), parent=win)
+                return
+            try:
+                win.clipboard_clear()
+                win.clipboard_append(script)
+            except tk.TclError as error:
+                messagebox.showerror('复制 PowerShell 代理命令失败', str(error), parent=win)
+                return
+            btn.config(text='已复制 · 在 PowerShell 粘贴执行')
+
+        shell_btn = button(shell_line, '复制当前代理命令', lambda: copy_shell(shell_btn))
+        shell_btn.config(state='disabled')
+        if version == VERSION and live:
+            refresh_copy()
+        label(win, '执行策略限制加载 profile（如 Restricted）时，复制命令粘贴到当前窗口执行。\n仅设置会话代理，不改系统代理、TUN 或执行策略。', fg=MUTED, justify='left').pack(fill='x', pady=4)
+        integration = tk.Frame(win, bg=BG)
+        integration.pack(fill='x', pady=(0, 8))
+        profile_note = ('写入 PowerShell 5.1 / 7 用户 profile，新窗口自动读取端口' if version == VERSION
+                        else f'请先安装 {VERSION} 助手。撤销自动接入无需助手。')
+        label(integration, profile_note, fg=MUTED).pack(side='left')
+
+        def shell_profile(action):
+            try:
+                if action == 'enable':
+                    detail = shell_integration.enable() + '\n若执行策略禁止加载 profile，请改用「复制当前代理命令」。'
+                else:
+                    detail = shell_integration.disable()
+                messagebox.showinfo('PowerShell 代理配置', detail, parent=win)
+            except shell_integration.ShellIntegrationError as error:
+                messagebox.showerror('PowerShell 代理配置失败', str(error), parent=win)
+
+        if version == VERSION:
+            button(integration, '启用自动接入', lambda: shell_profile('enable'))
+        button(integration, '撤销自动接入', lambda: shell_profile('disable'))
+        label(win, '安装会开启登录自启，后台测速会消耗流量。关闭面板后助手继续运行。\n网页、视频和图片遵循现有用户规则和系统兜底；IDM 使用测速后的下载池。', fg='#884420').pack(fill='x')
         actions = tk.Frame(win, bg=BG)
-        actions.pack(fill='x', pady=(20, 0))
+        actions.pack(fill='x', pady=(8, 0))
         if reinstall or version != VERSION or not live:
             if version == VERSION:
                 action = '重装助手' if reinstall else '启动助手'
@@ -604,7 +651,7 @@ class Panel(tk.Tk):
             messagebox.showerror('打开失败', str(error), parent=self.manager)
 
     def execute(self, action):
-        if action == '--uninstall' and not messagebox.askyesno('卸载助手', '先关闭 RouteMind 和 DNS-off 覆写。\n确定停止助手并移除自启？本地历史会保留。', parent=self.manager):
+        if action == '--uninstall' and not messagebox.askyesno('卸载助手', '先关闭 RouteMind 和 DNS-off 覆写。\n卸载不会改动 PowerShell 配置，可在助手管理中单独撤销自动接入。\n确定停止助手并移除自启？本地历史会保留。', parent=self.manager):
             return
         if not HELPER.exists():
             messagebox.showerror('缺少助手', '请运行打包好的 RouteMind.exe。', parent=self.manager)
@@ -641,9 +688,6 @@ class Diagnostic(tk.Toplevel):
         self.title('网络诊断')
         self.transient(panel)
         self.protocol('WM_DELETE_WINDOW', self.close)
-        self.cancel = threading.Event()
-        self.messages = queue.Queue()
-        self.testing = False
         self.ready = False
         self.heading = label(self, '正在读取当前连接…', 14, TEAL, True)
         self.heading.pack(fill='x')
@@ -651,14 +695,9 @@ class Diagnostic(tk.Toplevel):
         self.activity = self.paragraph()
         self.dns = self.paragraph()
         ttk.Separator(self).pack(fill='x', pady=8)
-        label(self, '网页路径对照', 13, TEAL, True).pack(fill='x')
-        self.paragraph('同一时刻分别通过原兜底组和 RouteMind 网页入口请求两个 HTTPS 检测站点。\n共 6 组，测到收到响应头为止。两路共享网络和后台负载，实际出口可能不同。')
         self.guide = self.paragraph()
-        self.outcome = self.paragraph()
         bar = tk.Frame(self, bg=BG)
         bar.pack(fill='x', pady=(8, 0))
-        self.start = button(bar, '开始对照', self.compare, True)
-        self.start.config(state='disabled')
         button(bar, '刷新诊断', panel.update_data)
         button(bar, '助手管理', panel.manage)
 
@@ -669,7 +708,6 @@ class Diagnostic(tk.Toplevel):
         return obj
 
     def close(self):
-        self.cancel.set()
         self.panel.diagnostic = None
         self.panel.snapshot = None
         self.destroy()
@@ -677,7 +715,6 @@ class Diagnostic(tk.Toplevel):
     def render(self):
         panel = self.panel
         self.ready = False
-        self.start.config(state='disabled')
         if panel.snapshot is None:
             self.heading.config(text='正在读取当前连接…' if panel.busy else '无法读取核心，请检查 Clash Party。')
             for item in (self.nodes, self.activity, self.dns, self.guide):
@@ -701,42 +738,8 @@ class Diagnostic(tk.Toplevel):
             guide = '当前未处于规则模式，无法代表正常分流路径。'
         else:
             self.ready = True
-            guide = 'v26 已移除 AI 专线、网站分档和网页竞速；网页、视频、图片交给 Smart，IDM 按国内直连/国外下载池分流。'
+            guide = 'v26 已移除 AI 专线、网站分档和网页竞速；网页、视频、图片遵循用户规则和系统兜底，IDM 按国内直连/国外下载池分流。'
         self.guide.config(text=guide)
-        if self.ready and not self.testing:
-            self.start.config(state='normal')
-
-    def compare(self):
-        self.testing = True
-        self.start.config(state='disabled')
-        self.outcome.config(text='准备检测…')
-
-        def worker():
-            try:
-                text = diagnosis.compare(self.cancel, lambda msg: self.messages.put((False, msg)))
-            except Exception:
-                text = '对照检测未完成，请检查助手和核心状态。'
-            self.messages.put((True, text))
-
-        threading.Thread(target=worker, daemon=True).start()
-        self.after(100, self.poll)
-
-    def poll(self):
-        try:
-            finished, text = self.messages.get_nowait()
-        except queue.Empty:
-            self.after(100, self.poll)
-            return
-        if finished:
-            self.testing = False
-            if self.ready and running() and installed() == VERSION:
-                self.start.config(state='normal')
-                text = time.strftime('%H:%M:%S  ') + text
-            else:
-                text = '助手或核心状态变化，请刷新诊断后重试。'
-        else:
-            self.after(100, self.poll)
-        self.outcome.config(text=text)
 
 
 if __name__ == '__main__':

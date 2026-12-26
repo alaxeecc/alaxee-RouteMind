@@ -59,10 +59,45 @@ func configFileCandidates() []*Ctl {
 				ctl = "127.0.0.1" + ctl
 			}
 			ctl = strings.Replace(ctl, "0.0.0.0", "127.0.0.1", 1)
-			out = append(out, newHTTPCtl("http://"+ctl, sec))
+			c := newHTTPCtl("http://"+ctl, sec)
+			configFile := f
+			c.configPath = func() string { return configFile }
+			out = append(out, c)
 		}
 	}
 	return out
+}
+
+// clashPartyConfigForCore maps the running core executable to the generated
+// configuration it is serving. Portable installs keep data next to the app;
+// regular installs use APPDATA. Ambiguous layouts return no path.
+func clashPartyConfigForCore(exePath, appData string) string {
+	if exePath == "" {
+		return ""
+	}
+	exe := filepath.Clean(exePath)
+	parent := filepath.Dir(exe)
+	root := filepath.Dir(filepath.Dir(parent))
+	if filepath.Base(parent) == "sidecar" && filepath.Base(filepath.Dir(parent)) == "resources" {
+		if _, err := os.Stat(filepath.Join(root, "PORTABLE")); err == nil {
+			return filepath.Join(root, "data", "work", "config.yaml")
+		}
+		if appData == "" {
+			return ""
+		}
+		var found []string
+		for _, name := range []string{"mihomo-party", "Clash Party", "clash-party"} {
+			dir := filepath.Join(appData, name)
+			if info, err := os.Stat(filepath.Join(dir, "profile.yaml")); err == nil && info.Mode().IsRegular() {
+				found = append(found, dir)
+			}
+		}
+		if len(found) != 1 {
+			return ""
+		}
+		return filepath.Join(found[0], "work", "config.yaml")
+	}
+	return ""
 }
 
 func readControllerFromYAML(path string) (ctl, secret string) {

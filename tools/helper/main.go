@@ -2,7 +2,7 @@
 //
 // 在电脑空闲时，经过每个节点真实下载一小段数据并量一次新连接的延迟：
 //   - 下载（IDM）：「测速第1名 / RM-第2名 / RM-第3名」设成下载最快的节点；
-//   - 网页、视频、图片全部交给 Smart；不再做网站分档、网页竞速、自动直连或 AI 专线。
+//   - 网页、视频、图片按用户规则和系统兜底；不再做网站分档、网页竞速、自动直连或 AI 专线。
 // 助手没在运行时，这些分组默认就是 SMART-NEXUS。
 //
 // 用法（Windows）：
@@ -34,7 +34,7 @@ const title = "RouteMind 测速助手"
 const exeName = "routemind-helper.exe"
 
 // Version：每次改动行为都 +1。安装时写进 version.txt，新版双击时据此判断是「升级」还是「卸载」。
-const Version = "26.3"
+const Version = "26.4"
 
 func main() {
 	var (
@@ -159,7 +159,7 @@ func runBackground(cfg Config, self string, once bool) {
 	logger.Printf("已连上内核：%s", ctl.Desc)
 	e := NewEngine(cfg, ctl, logger)
 	if !once {
-		stopped := serveOverrides(ctx, logger.Printf)
+		stopped := serveOverrides(ctx, e.controller, logger.Printf)
 		defer func() {
 			cancel()
 			<-stopped // 进程退出前等内核完成在途的规则读取。

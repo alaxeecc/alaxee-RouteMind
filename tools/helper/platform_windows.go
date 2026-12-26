@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -31,11 +32,13 @@ const (
 )
 
 var (
-	kernel32         = syscall.NewLazyDLL("kernel32.dll")
-	user32           = syscall.NewLazyDLL("user32.dll")
-	procCreateMutexW = kernel32.NewProc("CreateMutexW")
-	procOpenMutexW   = kernel32.NewProc("OpenMutexW")
-	procMessageBoxW  = user32.NewProc("MessageBoxW")
+	kernel32                        = syscall.NewLazyDLL("kernel32.dll")
+	user32                          = syscall.NewLazyDLL("user32.dll")
+	procCreateMutexW                = kernel32.NewProc("CreateMutexW")
+	procOpenMutexW                  = kernel32.NewProc("OpenMutexW")
+	procMessageBoxW                 = user32.NewProc("MessageBoxW")
+	procGetNamedPipeServerProcessId = kernel32.NewProc("GetNamedPipeServerProcessId")
+	procQueryFullProcessImageNameW  = kernel32.NewProc("QueryFullProcessImageNameW")
 )
 
 func hidden(cmd *exec.Cmd) *exec.Cmd {
@@ -57,7 +60,7 @@ func dataDir() string {
 // ---------- 找 Clash Party 的命名管道 ----------
 
 func pipeCtl(path string) *Ctl {
-	return newStreamCtl("pipe "+path, func(ctx context.Context) (io.ReadWriteCloser, error) {
+	c := newStreamCtl("pipe "+path, func(ctx context.Context) (io.ReadWriteCloser, error) {
 		var lastErr error
 		for i := 0; i < 20; i++ {
 			if err := ctx.Err(); err != nil {
@@ -85,6 +88,56 @@ func pipeCtl(path string) *Ctl {
 		}
 		return nil, lastErr
 	})
+	var mu sync.Mutex
+	var configPath string
+	c.configPath = func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		if configPath == "" {
+			configPath = pipeConfigPath(path)
+		}
+		return configPath
+	}
+	return c
+}
+
+// pipeConfigPath resolves the generated Clash Party config for the core
+// process serving this pipe. The core executable has no config path argument,
+// so derive it from the process image and the Clash Party layout.
+func pipeConfigPath(path string) string {
+	var f *os.File
+	var err error
+	for i := 0; i < 5; i++ {
+		f, err = os.OpenFile(path, os.O_RDWR|syscall.FILE_FLAG_OVERLAPPED, 0)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errorPipeBusy) {
+			return ""
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	var pid uint32
+	ok, _, _ := procGetNamedPipeServerProcessId.Call(uintptr(syscall.Handle(f.Fd())), uintptr(unsafe.Pointer(&pid)))
+	if ok == 0 || pid == 0 {
+		return ""
+	}
+	process, err := syscall.OpenProcess(0x1000, false, pid) // PROCESS_QUERY_LIMITED_INFORMATION
+	if err != nil {
+		return ""
+	}
+	defer syscall.CloseHandle(process)
+	buf := make([]uint16, 32768)
+	size := uint32(len(buf))
+	ok, _, _ = procQueryFullProcessImageNameW.Call(uintptr(process), 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
+	if ok == 0 || size == 0 || size > uint32(len(buf)) {
+		return ""
+	}
+	return clashPartyConfigForCore(syscall.UTF16ToString(buf[:size]), os.Getenv("APPDATA"))
 }
 
 func listPipes() []string {
