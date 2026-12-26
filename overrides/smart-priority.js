@@ -1,4 +1,4 @@
-// RouteMind v26（26.2：DNS 分流）
+// RouteMind v26（26.3：下载连接健康隔离）
 //
 // 安装：Clash Party「覆写」页顶部「输入覆写 URL」粘贴 http://127.0.0.1:47891/RouteMind.js → 导入 → 打开「全局启用」，
 //   旧覆写关掉「全局启用」。以后助手升级带来新覆写，status.txt 提示后在卡片右上角点刷新即可。
@@ -236,6 +236,6 @@ function main(config) {
   }
   if (slowed) log('订阅源测速间隔改为 900 秒：' + slowed + ' 个')
 
-  log('完成（v26.2）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭；DNS-off 覆写会关闭内置 DNS，DNS 分流随之停用')
+  log('完成（v26.3）。请确认：内核设置里的「使用自动 Smart 规则覆写」已关闭；DNS-off 覆写会关闭内置 DNS，DNS 分流随之停用')
   return config
 }

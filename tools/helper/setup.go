@@ -71,7 +71,7 @@ func overrideVersionIn(px map[string]ProxyInfo) int {
 	return version
 }
 
-// 当前 v26 修订（26.2）：唯一 v26 标记，且形状为 PASS,DIRECT,REJECT（隐藏 Selector）。
+// 当前 v26 修订（26.3）：唯一 v26 标记，且形状为 PASS,DIRECT,REJECT（隐藏 Selector）。
 func overrideRevisionCurrent(px map[string]ProxyInfo) bool {
 	version, count := overrideMarkersIn(px)
 	if version != OverrideVersion || count != 1 {
