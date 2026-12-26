@@ -17,9 +17,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
-	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -152,14 +152,33 @@ type Engine struct {
 	dlBanned map[string]time.Time // IDM 下载中途掉速的节点：到这个时间之前不进下载池
 	topSnap  atomic.Value         // []string：下载池现在的节点
 	wake     chan struct{}
+
+	dlMu      sync.Mutex
+	dlObs     map[string]*dlObs // 下载池真实连接结果（按节点，短窗口统计）
+	dlSiteLog time.Time
 }
+
+// dlObs tracks only explicit dial failures observed on IDM connections routed
+// through the managed download pool. A short rolling window avoids banning a
+// node for a single transient failure.
+type dlObs struct {
+	windowStart time.Time
+	failures    int
+}
+
+const (
+	dlFailureWindow = 2 * time.Minute
+	dlFailureLimit  = 3
+	dlBanDuration   = 30 * time.Minute
+)
 
 // ErrYield：测到一半发现用户在用网，主动让路。
 var ErrYield = errors.New("你在用网，先暂停测速，等你空闲了再接着测")
 
 func NewEngine(cfg Config, ctl *Ctl, logger *log.Logger) *Engine {
-	e := &Engine{cfg: cfg, ctl: ctl, logf: logger.Printf, now: time.Now, probe: Probe, yield: true}
+	e := &Engine{cfg: cfg, ctl: ctl, logf: logger.Printf, now: time.Now, probe: Probe, yield: true, wake: make(chan struct{}, 1)}
 	e.st = e.loadState()
+	e.topSnap.Store(append([]string(nil), e.st.Top...))
 	return e
 }
 
@@ -260,6 +279,7 @@ func (e *Engine) record(name string, r ProbeResult) {
 	ns.LastSuccess = now
 	ns.Fails = 0
 	ns.LastMbps = r.Mbps
+	e.clearDLBan(name)
 	if t := float64(r.TTFB.Milliseconds()); t > 0 {
 		if ns.TTFBMs == 0 {
 			ns.TTFBMs = t
@@ -276,12 +296,12 @@ func (e *Engine) record(name string, r ProbeResult) {
 }
 
 type groupsView struct {
-	nodes     []string // RM-测速 里的全部节点
-	alive     map[string]bool
-	delay     map[string]int // 内核最近一次测出的延迟（毫秒，0 = 没有）
-	fallback  string         // 测速第1名 的第一个成员（SMART-NEXUS），助手不工作时的默认值
-	topAll    map[string]map[string]bool
-	topNow    map[string]string
+	nodes    []string // RM-测速 里的全部节点
+	alive    map[string]bool
+	delay    map[string]int // 内核最近一次测出的延迟（毫秒，0 = 没有）
+	fallback string         // 测速第1名 的第一个成员（SMART-NEXUS），助手不工作时的默认值
+	topAll   map[string]map[string]bool
+	topNow   map[string]string
 }
 
 var ErrNoGroups = errors.New("没找到 RM-测速 / 测速第1名 分组，请全局启用 RouteMind 覆写并检查 Smart 组")
@@ -450,6 +470,13 @@ func (e *Engine) chooseTargets(v *groupsView, full bool) []string {
 	sort.SliceStable(ranked, func(i, j int) bool { return e.Score(ranked[i]) > e.Score(ranked[j]) })
 	picked := map[string]bool{}
 	var out []string
+	// 因下载连接异常暂停的节点优先复测，测速通过后才回到下载池。
+	for _, n := range ranked {
+		if e.isDLBanned(n) && !picked[n] && len(out) < e.cfg.TopK {
+			out = append(out, n)
+			picked[n] = true
+		}
+	}
 	for _, n := range ranked {
 		if len(out) >= e.cfg.TopK {
 			break
@@ -897,7 +924,7 @@ func (e *Engine) writeStatus(v *groupsView, rank []string) {
 		ns := e.st.Nodes[n]
 		mark := ""
 		if e.isDLBanned(n) {
-			mark = "  ← IDM 下载时中途掉速，暂停中"
+			mark = "  ← 下载连接异常，暂停中（优先复测）"
 		}
 		fmt.Fprintf(&b, "  %2d. %-30s %7.1f Mbps   （测过 %d 次，最近一次 %s）%s\r\n", i+1, n, e.Score(n), ns.Samples, fmtTime(ns.LastTested), mark)
 	}
@@ -1018,6 +1045,7 @@ func (e *Engine) acceptQuietTrafficRate(rate float64, err error, at time.Time) b
 func (e *Engine) Run(ctx context.Context) {
 	started := e.now()
 	backoff := time.Duration(0)
+	go e.watchDownloadLogs(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -1127,7 +1155,116 @@ func (e *Engine) isDLBanned(n string) bool {
 	e.banMu.Lock()
 	defer e.banMu.Unlock()
 	until, ok := e.dlBanned[n]
-	return ok && e.now().Before(until)
+	if !ok {
+		return false
+	}
+	if !e.now().Before(until) {
+		delete(e.dlBanned, n)
+		return false
+	}
+	return true
+}
+
+// clearDLBan restores a node after an explicit successful probe.
+func (e *Engine) clearDLBan(n string) {
+	e.banMu.Lock()
+	delete(e.dlBanned, n)
+	e.banMu.Unlock()
+	e.dlMu.Lock()
+	delete(e.dlObs, n)
+	e.dlMu.Unlock()
+}
+
+// watchDownloadLogs consumes Mihomo's warning stream. Mihomo does not report
+// TLS handshake or remote HTTP status failures as dial errors, so those are
+// intentionally not inferred here.
+func (e *Engine) watchDownloadLogs(ctx context.Context) {
+	for ctx.Err() == nil {
+		ctl := e.controller()
+		if ctl == nil {
+			if !waitContext(ctx, time.Second) {
+				return
+			}
+			continue
+		}
+		err := ctl.StreamLogs(ctx, "warning", func(_ string, payload string) {
+			e.observeDownloadLog(payload)
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			e.logf("下载连接日志订阅中断：%v", err)
+		}
+		if !waitContext(ctx, 2*time.Second) {
+			return
+		}
+	}
+}
+
+func waitContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (e *Engine) observeDownloadLog(payload string) {
+	lower := strings.ToLower(payload)
+	if !strings.Contains(lower, "idman.exe") || !strings.Contains(lower, "error:") {
+		return
+	}
+	// Require the exact managed-pool route and a dial/connect failure. Merely
+	// seeing a node name, HTTP status, or unrelated IDM warning is not evidence.
+	if !strings.Contains(payload, "下载优选") ||
+		!(strings.Contains(lower, "connect error:") || strings.Contains(lower, "dial tcp ")) {
+		return
+	}
+	top, _ := e.topSnap.Load().([]string)
+	if len(top) == 0 {
+		return
+	}
+	now := e.now()
+	for _, name := range top {
+		if name == "" || !strings.Contains(payload, name) {
+			continue
+		}
+		banned := false
+		e.dlMu.Lock()
+		if e.dlObs == nil {
+			e.dlObs = make(map[string]*dlObs)
+		}
+		o := e.dlObs[name]
+		if o == nil || now.Sub(o.windowStart) > dlFailureWindow || now.Before(o.windowStart) {
+			o = &dlObs{windowStart: now}
+			e.dlObs[name] = o
+		}
+		o.failures++
+		if o.failures >= dlFailureLimit {
+			delete(e.dlObs, name)
+			banned = true
+		}
+		e.dlMu.Unlock()
+		if !banned {
+			return
+		}
+		e.banMu.Lock()
+		if e.dlBanned == nil {
+			e.dlBanned = make(map[string]time.Time)
+		}
+		e.dlBanned[name] = now.Add(dlBanDuration)
+		e.banMu.Unlock()
+		e.logf("下载连接连续失败：%s，暂停进入下载池 %s", name, dlBanDuration)
+		select {
+		case e.wakeCh() <- struct{}{}:
+		default:
+		}
+		return
+	}
 }
 
 func (e *Engine) topHasDLBanned() bool {

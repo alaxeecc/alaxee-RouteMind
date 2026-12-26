@@ -26,6 +26,7 @@ type Ctl struct {
 	base   string // 例如 http://127.0.0.1:9090 ；管道模式下是 http://mihomo
 	secret string
 	rt     roundTripFunc
+	openFn func(context.Context) (io.ReadWriteCloser, error) // 管道模式：用于 /logs 这类长连接流
 	Desc   string // 日志里显示用，不含 secret
 }
 
@@ -151,7 +152,7 @@ func newStreamCtlWithTimeout(desc string, open func(context.Context) (io.ReadWri
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 		return resp, nil
 	}
-	return &Ctl{base: "http://mihomo", rt: rt, Desc: desc}
+	return &Ctl{base: "http://mihomo", rt: rt, openFn: open, Desc: desc}
 }
 
 type controllerError struct {
@@ -470,4 +471,73 @@ func (c *Ctl) CheckProxy(name, testURL string) error {
 // RefreshRuleProvider：让内核马上重新读取某个规则集（PUT /providers/rules/<name>）。
 func (c *Ctl) RefreshRuleProvider(name string) error {
 	return c.do("PUT", "/providers/rules/"+url.PathEscape(name), nil, nil)
+}
+
+// LogEvent：控制接口 /logs 的一条日志。
+type LogEvent struct {
+	Type    string `json:"type"`
+	Payload string `json:"payload"`
+}
+
+// StreamLogs 订阅控制接口 /logs（长连接），每条日志调用 fn。连接断开或 ctx 结束时返回。
+// 管道模式用独立的连接，不能走一次性读完整响应的 rt。
+func (c *Ctl) StreamLogs(ctx context.Context, level string, fn func(typ, payload string)) error {
+	path := "/logs?level=" + url.QueryEscape(level)
+	var (
+		resp *http.Response
+		err  error
+	)
+	if c.openFn != nil {
+		conn, openErr := c.openFn(ctx)
+		if openErr != nil {
+			return openErr
+		}
+		var closeOnce sync.Once
+		closeConn := func() { closeOnce.Do(func() { _ = conn.Close() }) }
+		stopClose := context.AfterFunc(ctx, closeConn)
+		defer func() {
+			stopClose()
+			closeConn()
+		}()
+		req, reqErr := http.NewRequestWithContext(ctx, "GET", c.base+path, nil)
+		if reqErr != nil {
+			return reqErr
+		}
+		req.Close = true
+		if writeErr := req.Write(conn); writeErr != nil {
+			return writeErr
+		}
+		resp, err = http.ReadResponse(bufio.NewReader(conn), req)
+		if err != nil {
+			return err
+		}
+	} else {
+		req, reqErr := http.NewRequestWithContext(ctx, "GET", c.base+path, nil)
+		if reqErr != nil {
+			return reqErr
+		}
+		if c.secret != "" {
+			req.Header.Set("Authorization", "Bearer "+c.secret)
+		}
+		resp, err = c.rt(req)
+		if err != nil {
+			return err
+		}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return &controllerError{resp.StatusCode, fmt.Sprintf("GET %s: HTTP %d %s", path, resp.StatusCode, strings.TrimSpace(string(b)))}
+	}
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var ev LogEvent
+		if err := dec.Decode(&ev); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return err
+		}
+		fn(ev.Type, ev.Payload)
+	}
 }
