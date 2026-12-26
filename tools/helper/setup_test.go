@@ -11,7 +11,7 @@ func TestOverrideEmbedVersion(t *testing.T) {
 	if strings.Split(Version, ".")[0] != strconv.Itoa(OverrideVersion) {
 		t.Fatalf("assistant version %s and override version %d do not match", Version, OverrideVersion)
 	}
-	if !strings.Contains(overrideJS, "const OVERRIDE_VERSION = 26") || OverrideVersion != 26 || Version != "26.2" {
+	if !strings.Contains(overrideJS, "const OVERRIDE_VERSION = 26") || OverrideVersion != 26 || Version != "26.3" {
 		t.Fatal("内置覆写版本和 OverrideVersion 不一致")
 	}
 	if !strings.Contains(overrideJS, "function main") {
