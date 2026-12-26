@@ -18,11 +18,13 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -153,9 +155,8 @@ type Engine struct {
 	topSnap  atomic.Value         // []string：下载池现在的节点
 	wake     chan struct{}
 
-	dlMu      sync.Mutex
-	dlObs     map[string]*dlObs // 下载池真实连接结果（按节点，短窗口统计）
-	dlSiteLog time.Time
+	dlMu  sync.Mutex
+	dlObs map[string]*dlObs // 下载池真实连接结果（按节点，短窗口统计）
 }
 
 // dlObs tracks only explicit dial failures observed on IDM connections routed
@@ -164,6 +165,7 @@ type Engine struct {
 type dlObs struct {
 	windowStart time.Time
 	failures    int
+	attempts    map[string]time.Time
 }
 
 const (
@@ -1224,46 +1226,112 @@ func (e *Engine) observeDownloadLog(payload string) {
 		!(strings.Contains(lower, "connect error:") || strings.Contains(lower, "dial tcp ")) {
 		return
 	}
+	// Read only the outbound expression between "dial " and " (match "; the
+	// destination/error suffix may contain arbitrary text and is not attribution.
+	const dialPrefix = "dial "
+	start := strings.Index(lower, dialPrefix)
+	if start < 0 {
+		return
+	}
+	start += len(dialPrefix)
+	endRel := strings.Index(lower[start:], " (match ")
+	if endRel < 0 {
+		return
+	}
+	outbound := strings.TrimSpace(payload[start : start+endRel])
+	if outbound != "下载优选" && !strings.HasPrefix(outbound, "下载优选[") {
+		return
+	}
+	// Mihomo can emit several warnings while retrying one inbound connection.
+	// Count only the first warning for its IDM source socket in the short window.
+	marker := strings.Index(lower, "(idman.exe)")
+	if marker < 0 {
+		return
+	}
+	left := strings.TrimSpace(payload[:marker])
+	space := strings.LastIndexAny(left, " \t")
+	source := left[space+1:]
+	if _, _, err := net.SplitHostPort(source); err != nil {
+		return
+	}
+	// Resolve the failed outbound endpoint to exactly one currently selected
+	// pool member. The route prefix names only the selector group.
+	errAt := strings.Index(lower, " error: ")
+	if errAt < 0 {
+		return
+	}
+	fields := strings.Fields(strings.TrimSpace(payload[errAt+len(" error: "):]))
+	if len(fields) == 0 {
+		return
+	}
+	endpoint := strings.TrimSuffix(fields[0], ":")
+	targetHost, targetPort, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return
+	}
 	top, _ := e.topSnap.Load().([]string)
 	if len(top) == 0 {
 		return
 	}
-	now := e.now()
+	ctl := e.controller()
+	if ctl == nil {
+		return
+	}
+	proxies, err := ctl.BaseProxies()
+	if err != nil {
+		return
+	}
+	var node string
 	for _, name := range top {
-		if name == "" || !strings.Contains(payload, name) {
+		p, ok := proxies[name]
+		if !ok || p.Server == "" || p.Port == 0 {
 			continue
 		}
-		banned := false
-		e.dlMu.Lock()
-		if e.dlObs == nil {
-			e.dlObs = make(map[string]*dlObs)
+		if strings.EqualFold(p.Server, targetHost) && strconv.Itoa(p.Port) == targetPort {
+			if node != "" && node != name {
+				return // ambiguous server endpoint: fail closed
+			}
+			node = name
 		}
-		o := e.dlObs[name]
-		if o == nil || now.Sub(o.windowStart) > dlFailureWindow || now.Before(o.windowStart) {
-			o = &dlObs{windowStart: now}
-			e.dlObs[name] = o
-		}
-		o.failures++
-		if o.failures >= dlFailureLimit {
-			delete(e.dlObs, name)
-			banned = true
-		}
-		e.dlMu.Unlock()
-		if !banned {
-			return
-		}
-		e.banMu.Lock()
-		if e.dlBanned == nil {
-			e.dlBanned = make(map[string]time.Time)
-		}
-		e.dlBanned[name] = now.Add(dlBanDuration)
-		e.banMu.Unlock()
-		e.logf("下载连接连续失败：%s，暂停进入下载池 %s", name, dlBanDuration)
-		select {
-		case e.wakeCh() <- struct{}{}:
-		default:
-		}
+	}
+	if node == "" {
 		return
+	}
+	now := e.now()
+	banned := false
+	e.dlMu.Lock()
+	if e.dlObs == nil {
+		e.dlObs = make(map[string]*dlObs)
+	}
+	o := e.dlObs[node]
+	if o == nil || now.Sub(o.windowStart) > dlFailureWindow || now.Before(o.windowStart) {
+		o = &dlObs{windowStart: now, attempts: make(map[string]time.Time)}
+		e.dlObs[node] = o
+	}
+	if _, exists := o.attempts[source]; exists {
+		e.dlMu.Unlock()
+		return
+	}
+	o.attempts[source] = now
+	o.failures++
+	if o.failures >= dlFailureLimit {
+		delete(e.dlObs, node)
+		banned = true
+	}
+	e.dlMu.Unlock()
+	if !banned {
+		return
+	}
+	e.banMu.Lock()
+	if e.dlBanned == nil {
+		e.dlBanned = make(map[string]time.Time)
+	}
+	e.dlBanned[node] = now.Add(dlBanDuration)
+	e.banMu.Unlock()
+	e.logf("下载连接连续失败：%s，暂停进入下载池 %s", node, dlBanDuration)
+	select {
+	case e.wakeCh() <- struct{}{}:
+	default:
 	}
 }
 

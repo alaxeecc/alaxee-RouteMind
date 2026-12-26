@@ -23,17 +23,20 @@ import (
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 type Ctl struct {
-	base   string // 例如 http://127.0.0.1:9090 ；管道模式下是 http://mihomo
-	secret string
-	rt     roundTripFunc
-	openFn func(context.Context) (io.ReadWriteCloser, error) // 管道模式：用于 /logs 这类长连接流
-	Desc   string // 日志里显示用，不含 secret
+	base     string // 例如 http://127.0.0.1:9090 ；管道模式下是 http://mihomo
+	secret   string
+	rt       roundTripFunc
+	openFn   func(context.Context) (io.ReadWriteCloser, error) // 管道模式：用于 /logs 这类长连接流
+	streamRT roundTripFunc                                     // HTTP /logs 专用：不能继承普通请求的总时限
+	Desc     string                                            // 日志里显示用，不含 secret
 }
 
 type ProxyInfo struct {
 	ID       string   `json:"id"`
 	Name     string   `json:"name"`
 	Type     string   `json:"type"`
+	Server   string   `json:"server"`
+	Port     int      `json:"port"`
 	All      []string `json:"all"`
 	Now      string   `json:"now"`
 	Alive    *bool    `json:"alive"`
@@ -57,10 +60,11 @@ func (p ProxyInfo) LastDelay() int {
 func newHTTPCtl(base, secret string) *Ctl {
 	cl := &http.Client{Timeout: 10 * time.Second}
 	return &Ctl{
-		base:   strings.TrimRight(base, "/"),
-		secret: secret,
-		rt:     cl.Do,
-		Desc:   "HTTP " + base,
+		base:     strings.TrimRight(base, "/"),
+		secret:   secret,
+		rt:       cl.Do,
+		streamRT: (&http.Client{}).Do,
+		Desc:     "HTTP " + base,
 	}
 }
 
@@ -386,10 +390,10 @@ type ConnInfo struct {
 	Rule        string   `json:"rule"`
 	RulePayload string   `json:"rulePayload"`
 	Metadata    struct {
-		Network     string `json:"network"`
-		Host        string `json:"host"`
-		SniffHost   string `json:"sniffHost"`
-		Process     string `json:"process"`
+		Network         string          `json:"network"`
+		Host            string          `json:"host"`
+		SniffHost       string          `json:"sniffHost"`
+		Process         string          `json:"process"`
 		InboundName     string          `json:"inboundName"`
 		SourceIP        string          `json:"sourceIP"`
 		SourcePort      json.RawMessage `json:"sourcePort"`
@@ -519,7 +523,11 @@ func (c *Ctl) StreamLogs(ctx context.Context, level string, fn func(typ, payload
 		if c.secret != "" {
 			req.Header.Set("Authorization", "Bearer "+c.secret)
 		}
-		resp, err = c.rt(req)
+		rt := c.streamRT
+		if rt == nil {
+			rt = c.rt
+		}
+		resp, err = rt(req)
 		if err != nil {
 			return err
 		}
