@@ -26,7 +26,7 @@ import updater
 DATA = Path(os.environ['LOCALAPPDATA']) / 'RouteMind'
 BG, INK, MUTED, TEAL = '#f3f6fa', '#142c43', '#536980', '#006f68'
 FONT = 'Microsoft YaHei UI'
-VERSION = '26.4'
+VERSION = '26.5'
 PAUSE_VERSIONS = ('24.1', '24.2', '24.3', '24.4', '24.5', '24.6', '24.7', '24.8', '24.9', '24.10', '24.11', '25.0', '25.1', '25.2', '26.0', '26.1', '26.2', '26.3', VERSION)
 
 
