@@ -172,8 +172,12 @@ type dlObs struct {
 
 const (
 	dlFailureWindow = 2 * time.Minute
-	dlFailureLimit  = 3
-	dlBanDuration   = 30 * time.Minute
+	// One confirmed dial failure is enough to skip that endpoint on subsequent
+	// IDM connections. A large IDM file fans out many parallel connections;
+	// waiting for three distinct failed sockets lets a dead node be selected
+	// repeatedly and makes the download look like a TLS/request failure.
+	dlFailureLimit = 1
+	dlBanDuration  = 30 * time.Minute
 )
 
 // ErrYield：测到一半发现用户在用网，主动让路。
@@ -1291,6 +1295,16 @@ func (e *Engine) observeDownloadLog(payload string) {
 	var node string
 	for _, name := range top {
 		ep, ok := endpoints[name]
+		// Clash Party can refresh its local provider cache while Mihomo is
+		// still serving connections from the previous provider snapshot. The
+		// warning then names the old endpoint while the current provider file
+		// either no longer contains it or has a new endpoint under the same
+		// node name. Alaxee node names encode the exact server:port after the
+		// final " | "; accept that strict form only when it matches the warning.
+		if named, namedOK := endpointFromProxyName(name); namedOK &&
+			(!ok || !strings.EqualFold(ep.Server, targetHost) || strconv.Itoa(ep.Port) != targetPort) {
+			ep, ok = named, true
+		}
 		if !ok || ep.Server == "" || ep.Port == 0 {
 			continue
 		}
@@ -1340,6 +1354,22 @@ func (e *Engine) observeDownloadLog(payload string) {
 	case e.wakeCh() <- struct{}{}:
 	default:
 	}
+}
+
+func endpointFromProxyName(name string) (NodeEndpoint, bool) {
+	separator := strings.LastIndex(name, " | ")
+	if separator < 0 || separator+3 >= len(name) {
+		return NodeEndpoint{}, false
+	}
+	host, portText, err := net.SplitHostPort(strings.TrimSpace(name[separator+3:]))
+	if err != nil || host == "" {
+		return NodeEndpoint{}, false
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return NodeEndpoint{}, false
+	}
+	return NodeEndpoint{Server: host, Port: port}, true
 }
 
 func (e *Engine) topHasDLBanned() bool {

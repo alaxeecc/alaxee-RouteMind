@@ -102,30 +102,18 @@ func TestObserveDownloadLogAttributesAndDeduplicatesAttempts(t *testing.T) {
 
 	// Node names appearing only in destination/error text must not override endpoint attribution.
 	e.observeDownloadLog(logLine("51001", "edge-b.example:8443") + " node-a")
-	if e.isDLBanned("node-a") || e.isDLBanned("node-b") || e.dlObs["node-b"] == nil || e.dlObs["node-b"].failures != 1 {
+	if e.isDLBanned("node-a") || !e.isDLBanned("node-b") {
 		t.Fatalf("failure was not attributed only to the actual outbound endpoint: obs=%+v bannedA=%t bannedB=%t", e.dlObs, e.isDLBanned("node-a"), e.isDLBanned("node-b"))
 	}
 
-	// Several warning lines for the same source socket are one attempt.
+	// A real dial failure bans the exact node immediately; repeated warnings do
+	// not alter attribution or extend the cooldown.
 	line := logLine("51002", "edge-a.example:443")
 	e.observeDownloadLog(line)
 	e.observeDownloadLog(line)
 	e.observeDownloadLog(line)
-	if e.isDLBanned("node-a") {
-		t.Fatal("duplicate warnings for one source socket counted as multiple failures")
-	}
-
-	// Distinct inbound source sockets count once each; duplicated pool slots do not multiply them.
-	e.observeDownloadLog(logLine("51003", "edge-a.example:443"))
-	if e.isDLBanned("node-a") {
-		t.Fatal("node banned before three distinct attempts")
-	}
-	e.observeDownloadLog(logLine("51004", "edge-a.example:443"))
 	if !e.isDLBanned("node-a") {
-		t.Fatal("three distinct failures did not ban the exact endpoint's pool node")
-	}
-	if e.isDLBanned("node-b") {
-		t.Fatal("unrelated node was banned")
+		t.Fatal("one confirmed dial failure did not ban the exact endpoint's pool node")
 	}
 }
 
@@ -185,6 +173,63 @@ func TestObserveDownloadLogRejectsAmbiguousEndpointsAcrossPool(t *testing.T) {
 	}
 	if len(e.dlObs) != 0 || e.isDLBanned("node-a") || e.isDLBanned("node-b") {
 		t.Fatalf("ambiguous endpoint mapping was attributed: obs=%+v", e.dlObs)
+	}
+}
+
+func TestObserveDownloadLogUsesStrictEndpointEncodedInProviderNodeName(t *testing.T) {
+	now := time.Date(2026, 12, 27, 1, 3, 0, 0, time.UTC)
+	e := testEngine(t, now)
+	// Simulate Clash Party refreshing its local provider cache before the
+	// running Mihomo provider snapshot. The current config no longer contains
+	// this node, but its selected name still carries the exact server:port.
+	setNodeEndpointConfig(t, e, "proxies: []\nproxy-providers: {}\n")
+	node := "[Alaxee] 天诚优选1 | 泡菜欧巴 | KR | 168.107.24.181:443"
+	e.topSnap.Store([]string{node, node, node})
+	for i := 1; i <= dlFailureLimit; i++ {
+		e.observeDownloadLog(fmt.Sprintf(
+			"[TCP] dial 下载优选 (match rule) 127.0.0.1:%d(IDMan.exe) --> us.aws.cdn.hf.co:443 error: 168.107.24.181:443 connect error: dial tcp 168.107.24.181:443: i/o timeout",
+			51000+i,
+		))
+	}
+	if !e.isDLBanned(node) {
+		t.Fatalf("selected stale provider endpoint was not isolated: obs=%+v", e.dlObs)
+	}
+}
+
+func TestEndpointFromProxyNameRequiresExactHostPortSuffix(t *testing.T) {
+	for _, name := range []string{
+		"plain node",
+		"[Alaxee] node | public-ip-example",
+		"[Alaxee] node | public-ip-example:0",
+		"[Alaxee] node | public-ip-example:65536",
+		"[Alaxee] node | public-ip-example:443 extra",
+	} {
+		if ep, ok := endpointFromProxyName(name); ok {
+			t.Errorf("endpointFromProxyName(%q) = %+v, true; want rejection", name, ep)
+		}
+	}
+	ep, ok := endpointFromProxyName("[Alaxee] node | public-ip-example:443")
+	if !ok || ep != (NodeEndpoint{Server: "public-ip-example", Port: 443}) {
+		t.Fatalf("endpointFromProxyName() = %+v, %t", ep, ok)
+	}
+}
+
+func TestObserveDownloadLogPrefersEndpointEncodedInStaleSelectedName(t *testing.T) {
+	now := time.Date(2026, 12, 27, 1, 3, 0, 0, time.UTC)
+	e := testEngine(t, now)
+	node := "[Alaxee] 天诚优选1 | 泡菜欧巴 | KR | public-ip-tafnso:443"
+	// The provider cache has already rotated this name to another server;
+	// Mihomo's active connection still dials the endpoint embedded in the name.
+	setNodeEndpointConfig(t, e, "proxies:\n  - {name: \"[Alaxee] 天诚优选1 | 泡菜欧巴 | KR | public-ip-tafnso:443\", type: trojan, server: replacement.example, port: 443}\n")
+	e.topSnap.Store([]string{node, node, node})
+	for i := 1; i <= dlFailureLimit; i++ {
+		e.observeDownloadLog(fmt.Sprintf(
+			"[TCP] dial 下载优选 (match rule) 127.0.0.1:%d(IDMan.exe) --> us.aws.cdn.hf.co:443 error: public-ip-tafnso:443 connect error: dial tcp public-ip-tafnso:443: i/o timeout",
+			52000+i,
+		))
+	}
+	if !e.isDLBanned(node) {
+		t.Fatalf("stale selected endpoint was not isolated: obs=%+v", e.dlObs)
 	}
 }
 
