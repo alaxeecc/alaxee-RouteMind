@@ -27,7 +27,7 @@ v26 移除了 AI 专线、网站分档、网页竞速、自动直连和 Cloudfla
 
 ## 分流与测速
 
-- **IDM 下载**：`测速第1名 / RM-第2名 … RM-第6名 → RM-下载池 → 下载优选`。IDM 国内目标直连，国外目标走 `下载优选`。下载池按近 24 小时测速评分选节点：过期、离线、失败或最近严重掉速的节点不参与排名，第一名有 20% 换挡门槛；评分是测速结果，不代表实际文件下载速度。IDM 经下载池出现明确 dial/connect 失败时，助手从 Clash Party 当前生成配置及本地 proxy-provider 文件读取节点端点，短窗口内累计后才隔离；配置不可读、端点重复或无法唯一归因时不隔离。TLS 握手失败和 HTTP 状态码不作为此机制的隔离证据。
+- **IDM 下载**：`测速第1名 / RM-第2名 … RM-第6名 → RM-下载池 → 下载优选`。IDM 国内目标直连，国外目标走 `下载优选`。下载池按近 24 小时测速评分选节点：过期、离线、失败或最近严重掉速的节点不参与排名，第一名有 20% 换挡门槛；评分是测速结果，不代表实际文件下载速度。IDM 经下载池发生一条可明确归因的节点拨号失败，助手就隔离对应节点 30 分钟并安排复测，测速成功后恢复；无法唯一归因时不隔离。TLS 握手失败和 HTTP 状态码不作为此机制的隔离证据。
 - **网页、视频、图片**：由原有域名/地域规则优先选路；浏览器进程仅作用户显式代理或 TUN 流量的末级兜底，遵循系统 terminal fallback（常见为 `PROXY`，而非强制绕开用户策略选择 `SMART-NEXUS`）。不按流量类型建立独立网站组。
 - **纯 IP 连接域名恢复（26.4）**：当配置完全没有 `sniffer` 时启用 `parse-pure-ip` 和 HTTP/TLS/QUIC 嗅探；即使应用先把域名解析成 IP 再交给 SOCKS，也会从 TLS SNI/HTTP Host 还原域名后重新匹配规则。已有 `sniffer` 配置（包括关闭、限端口或只嗅探不覆盖）原样保留，不强制改写。ECH 或没有可见 SNI/Host 的连接无法恢复域名。
 - **PowerShell（26.4）**：打开 **助手管理**，可复制当前窗口会话命令，或一次安装/撤销 PowerShell 配置。启用后 Windows PowerShell 5.1 和 PowerShell 7 新开的窗口会从 `http://127.0.0.1:47891/shell-port` 读取当前 `mixed-port`（无则 HTTP `port`），设置进程环境变量和 `Invoke-WebRequest`/`Invoke-RestMethod` 默认代理；核心未运行/端口不可用时保持原环境不变。profile 是否自动加载仍受 PowerShell 执行策略约束。仅显式启用或撤销时修改用户 PowerShell profile；不改系统代理或 TUN。`curl.exe` 等外部程序需支持代理环境变量或使用 `--proxy`。
@@ -66,6 +66,8 @@ Clash Party 2.0.5 开启 TUN 时会一起写入 `dns.enable: true`，包括托�
 升级时程序备份上一版，可从 **助手管理 → 回退旧版** 恢复。退出自动选路时，先在 Clash Party 停用 RouteMind.js 和 DNS-off 卡片并重新加载，再点 **卸载助手**。助手会移除登录自启并保留本地历史。若需要清空数据，关闭面板并卸载助手后可删除 `%LOCALAPPDATA%\RouteMind`。该目录内的 SQLite 仅记录匿名标识、时间与延迟，助手的状态、日志及报告可能包含真实节点名和站点信息。
 
 ## 从源码构建
+
+项目状态和当前范围见 [`PROJECT_STATE.md`](PROJECT_STATE.md)；路线图见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。早期提案与架构草案保存在 [`docs/archive/`](docs/archive/)，仅供历史参考。
 
 在 Windows 安装 Go 1.22+、Python 3.11+（含 Tk）和 PyInstaller。Node.js 用于覆写规则测试。在项目根目录运行以下命令。
 
