@@ -1,8 +1,10 @@
 # 技术架构与数据设计
 
-- 状态：Proposed
-- 目标平台：Windows 11
-- 首期集成对象：Clash Party 2.0.4 / Mihomo-compatible core
+> **归档状态：历史架构草案（Proposed），不是当前实现架构的权威描述。**
+> 当前实现与支持范围以 [PROJECT_STATE.md](../../PROJECT_STATE.md)、[ROADMAP.md](../ROADMAP.md) 和源码为准。下文中的 SQLite、场景排名、模型训练和受控 Selector 等设计只是早期设想，不能据此推断为已实现或承诺交付。
+
+- 编写时目标平台：Windows 11
+- 编写时集成对象：Clash Party 2.0.4 / Mihomo-compatible core
 
 ## 1. 总体结构
 
