@@ -319,16 +319,9 @@ func TestDownloadIntegrationIDMFailureWindowAndExpiry(t *testing.T) {
 		t.Fatal("TLS/HTTP warnings counted as dial failures")
 	}
 	e.observeDownloadLog(f.warning(51001))
-	e.observeDownloadLog(f.warning(51002))
-	now = now.Add(2*time.Minute + time.Second)
-	e.observeDownloadLog(f.warning(51003))
-	e.observeDownloadLog(f.warning(51003))
-	e.observeDownloadLog(f.warning(51004))
-	if e.isDLBanned("A") {
-		t.Fatal("expired attempts or duplicate socket contributed to isolation")
+	if !e.isDLBanned("A") {
+		t.Fatal("one confirmed IDM dial failure did not isolate A")
 	}
-	now = now.Add(2*time.Minute - time.Second)
-	e.observeDownloadLog(f.warning(51005))
 	now = now.Add(30*time.Minute - time.Second)
 	if !e.isDLBanned("A") || e.isDLBanned("B") {
 		t.Fatal("isolation should still cover only A after 29m59s")

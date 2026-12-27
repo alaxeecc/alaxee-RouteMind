@@ -463,10 +463,22 @@ func requestThroughSOCKS(proxyPort, targetPort int, host, requestPath string, ro
 
 func reserveTCPPort(t *testing.T) int {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for attempt := 0; attempt < 100; attempt++ {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		packet, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
+		_ = listener.Close()
+		if err != nil {
+			// Windows can reserve/exclude UDP ports independently. Mihomo's
+			// mixed listener needs the same port available for both protocols.
+			continue
+		}
+		_ = packet.Close()
+		return port
 	}
-	defer listener.Close()
-	return listener.Addr().(*net.TCPAddr).Port
+	t.Fatal("could not reserve a loopback port available for TCP and UDP")
+	return 0
 }
