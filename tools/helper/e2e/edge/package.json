@@ -1,7 +1,0 @@
-{
-  "name": "routemind-edge-fixture",
-  "private": true,
-  "dependencies": {
-    "playwright-core": "1.56.1"
-  }
-}

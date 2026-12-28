@@ -15,7 +15,7 @@ import (
 	"unsafe"
 )
 
-// Never probe or acquire the user's session mutex in setup tests.
+// Never acquire the user's session mutex in setup tests.
 func testSession(t *testing.T) string {
 	t.Helper()
 	return fmt.Sprintf(`Local\RouteMindTest-%d-%p`, os.Getpid(), t)
@@ -521,33 +521,6 @@ func markerVisible(t *testing.T, key string) bool {
 	}
 	syscall.CloseHandle(syscall.Handle(h))
 	return true
-}
-
-func TestOverrideReadyMarkerKeepsItsOwnHandle(t *testing.T) {
-	// Only use this test process's PID, never the single-instance mutex.
-	key := fmt.Sprintf(`Local\RouteMindHelperOverride47891-%d`, os.Getpid())
-	if markerVisible(t, key) {
-		t.Fatal("unexpected marker before startup")
-	}
-	observer, err := holdReadyMarker(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !markerVisible(t, key) {
-		t.Error("new marker is not visible")
-	}
-	release, err := signalOverrideReady() // ERROR_ALREADY_EXISTS is still a valid handle.
-	observer()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !markerVisible(t, key) {
-		t.Error("observer closing its handle revoked listener readiness")
-	}
-	release()
-	if markerVisible(t, key) {
-		t.Error("marker outlived the last handle")
-	}
 }
 
 func TestReadyMarkerFailureReturnsSafeRelease(t *testing.T) {

@@ -39,7 +39,7 @@ func TestLocalProxyPortsPrefersMixedAndFallsBackToHTTP(t *testing.T) {
 }
 
 func TestShellPortUsesActiveMixedPortAndReturnsServiceError(t *testing.T) {
-	handler := overrideHandler(func() (ProxyPorts, error) { return ProxyPorts{MixedPort: 17890, HTTPPort: 17891}, nil })
+	handler := shellHandler(func() (ProxyPorts, error) { return ProxyPorts{MixedPort: 17890, HTTPPort: 17891}, nil })
 	portRec := httptest.NewRecorder()
 	handler.ServeHTTP(portRec, httptest.NewRequest(http.MethodGet, "/shell-port", nil))
 	if portRec.Code != http.StatusOK || portRec.Body.String() != "17890" ||
@@ -49,14 +49,14 @@ func TestShellPortUsesActiveMixedPortAndReturnsServiceError(t *testing.T) {
 		t.Fatalf("active-port endpoint = %d %q", portRec.Code, portRec.Body.String())
 	}
 
-	httpOnly := overrideHandler(func() (ProxyPorts, error) { return ProxyPorts{HTTPPort: 17891}, nil })
+	httpOnly := shellHandler(func() (ProxyPorts, error) { return ProxyPorts{HTTPPort: 17891}, nil })
 	fallbackRec := httptest.NewRecorder()
 	httpOnly.ServeHTTP(fallbackRec, httptest.NewRequest(http.MethodGet, "/shell-port", nil))
 	if fallbackRec.Code != http.StatusOK || fallbackRec.Body.String() != "17891" {
 		t.Fatalf("HTTP-only fallback = %d %q", fallbackRec.Code, fallbackRec.Body.String())
 	}
 
-	errHandler := overrideHandler(func() (ProxyPorts, error) { return ProxyPorts{}, io.EOF })
+	errHandler := shellHandler(func() (ProxyPorts, error) { return ProxyPorts{}, io.EOF })
 	errRec := httptest.NewRecorder()
 	errHandler.ServeHTTP(errRec, httptest.NewRequest(http.MethodGet, "/shell-port", nil))
 	if errRec.Code != http.StatusServiceUnavailable || strings.Contains(errRec.Body.String(), io.EOF.Error()) {
@@ -69,7 +69,7 @@ func TestShellPortUsesActiveMixedPortAndReturnsServiceError(t *testing.T) {
 		"too large": {MixedPort: 65536, HTTPPort: 17891},
 	} {
 		t.Run(name, func(t *testing.T) {
-			invalid := overrideHandler(func() (ProxyPorts, error) { return ports, nil })
+			invalid := shellHandler(func() (ProxyPorts, error) { return ports, nil })
 			rec := httptest.NewRecorder()
 			invalid.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/shell-port", nil))
 			if rec.Code != http.StatusServiceUnavailable {
@@ -79,7 +79,7 @@ func TestShellPortUsesActiveMixedPortAndReturnsServiceError(t *testing.T) {
 	}
 
 	nilRec := httptest.NewRecorder()
-	overrideHandler(nil).ServeHTTP(nilRec, httptest.NewRequest(http.MethodGet, "/shell-port", nil))
+	shellHandler(nil).ServeHTTP(nilRec, httptest.NewRequest(http.MethodGet, "/shell-port", nil))
 	if nilRec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("nil port source status = %d %q", nilRec.Code, nilRec.Body.String())
 	}
@@ -107,7 +107,7 @@ func TestOverrideServeUsesReplacedController(t *testing.T) {
 		}
 		return ProxyPorts{MixedPort: 17002}, nil
 	}
-	handler := overrideHandler(ports)
+	handler := shellHandler(ports)
 	for _, want := range []string{"17001", "17002"} {
 		if want == "17002" {
 			current = second

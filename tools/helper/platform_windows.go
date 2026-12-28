@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -88,56 +87,7 @@ func pipeCtl(path string) *Ctl {
 		}
 		return nil, lastErr
 	})
-	var mu sync.Mutex
-	var configPath string
-	c.configPath = func() string {
-		mu.Lock()
-		defer mu.Unlock()
-		if configPath == "" {
-			configPath = pipeConfigPath(path)
-		}
-		return configPath
-	}
 	return c
-}
-
-// pipeConfigPath resolves the generated Clash Party config for the core
-// process serving this pipe. The core executable has no config path argument,
-// so derive it from the process image and the Clash Party layout.
-func pipeConfigPath(path string) string {
-	var f *os.File
-	var err error
-	for i := 0; i < 5; i++ {
-		f, err = os.OpenFile(path, os.O_RDWR|syscall.FILE_FLAG_OVERLAPPED, 0)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, errorPipeBusy) {
-			return ""
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	var pid uint32
-	ok, _, _ := procGetNamedPipeServerProcessId.Call(uintptr(syscall.Handle(f.Fd())), uintptr(unsafe.Pointer(&pid)))
-	if ok == 0 || pid == 0 {
-		return ""
-	}
-	process, err := syscall.OpenProcess(0x1000, false, pid) // PROCESS_QUERY_LIMITED_INFORMATION
-	if err != nil {
-		return ""
-	}
-	defer syscall.CloseHandle(process)
-	buf := make([]uint16, 32768)
-	size := uint32(len(buf))
-	ok, _, _ = procQueryFullProcessImageNameW.Call(uintptr(process), 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
-	if ok == 0 || size == 0 || size > uint32(len(buf)) {
-		return ""
-	}
-	return clashPartyConfigForCore(syscall.UTF16ToString(buf[:size]), os.Getenv("APPDATA"))
 }
 
 func listPipes() []string {
@@ -213,11 +163,6 @@ func acquireMutex(key string) (bool, func()) {
 	return true, func() { syscall.CloseHandle(syscall.Handle(h)) }
 }
 
-func signalOverrideReady() (func(), error) {
-	// The panel looks up the loopback listener's PID in this Windows session.
-	return holdReadyMarker(fmt.Sprintf("%sOverride47891-%d", mutexName, os.Getpid()))
-}
-
 func holdReadyMarker(key string) (func(), error) {
 	name, err := syscall.UTF16PtrFromString(key)
 	if err != nil {
@@ -282,12 +227,12 @@ func installedRunning(dst string) bool {
 }
 
 var (
-	errHelperConflict     = errors.New("其他助手或单次测速正在占用，请退出后重试")
+	errHelperConflict     = errors.New("其他助手实例正在占用，请退出后重试")
 	errHelperStartTimeout = errors.New("启动助手超时")
 )
 
 // The session lock precedes the run marker. Give a concurrent startup time to
-// publish it, without waiting for the core or the override listener.
+// publish it, without waiting for the core or the PowerShell port listener.
 func waitForInstalledRun(dst, session string, timeout time.Duration) error {
 	key, err := helperRunMarker(dst)
 	if err != nil {
@@ -353,7 +298,7 @@ func messageBox3(title, text string) int {
 func openStatus(cfg Config) {
 	p := filepath.Join(cfg.DataDir, "status.txt")
 	if _, err := os.Stat(p); err != nil {
-		_ = os.WriteFile(p, []byte("测速助手刚开始运行，几分钟后再看。\r\n\r\n"+Advice(nil, errors.New("未连接"))), 0o644)
+		_ = os.WriteFile(p, []byte("RouteMind PowerShell 助手正在运行。"+"\r\n"), 0o644)
 	}
 	_ = exec.Command("notepad.exe", p).Start()
 }
@@ -571,7 +516,7 @@ func replaceHelper(src, dst, session string, start func(string, bool) error, reg
 	// this build; replacing it again would rotate away the real rollback target.
 	if sameHelperBuild(src, dst) {
 		// Matching bytes identify the file, not the holder of the session lock.
-		// Never repair version.txt for a foreign copy or a one-shot probe.
+		// Never repair version.txt for a foreign copy.
 		live := mutexExists(session)
 		if live {
 			err := waitForInstalledRun(dst, session, 250*time.Millisecond)

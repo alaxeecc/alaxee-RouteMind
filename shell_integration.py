@@ -1,4 +1,4 @@
-"""Opt-in PowerShell profile proxy integration for RouteMind 26.4.
+"""Opt-in PowerShell profile proxy integration for RouteMind 26.6.
 
 The module only changes files when ``enable()`` or ``disable()`` is called.
 The managed profile block is ASCII PowerShell, clearly delimited, and is
@@ -25,18 +25,22 @@ from typing import Any
 
 HELPER_PORT = 47891
 
-BLOCK_BEGIN = "# >>> RouteMind 26.4 PowerShell proxy (managed block) >>>"
-BLOCK_END = "# <<< RouteMind 26.4 PowerShell proxy (managed block) <<<"
+BLOCK_BEGIN = "# >>> RouteMind 26.6 PowerShell proxy (managed block) >>>"
+BLOCK_END = "# <<< RouteMind 26.6 PowerShell proxy (managed block) <<<"
+_LEGACY_BLOCK_BEGIN = "# >>> RouteMind 26.4 PowerShell proxy (managed block) >>>"
+_LEGACY_BLOCK_END = "# <<< RouteMind 26.4 PowerShell proxy (managed block) <<<"
 _BLOCK_COMMENT = (
-    "# Managed by RouteMind 26.4. Do not edit inside this block; "
+    "# Managed by RouteMind 26.6. Do not edit inside this block; "
     "use RouteMind to disable it."
 )
 _SIGNATURE_RE = re.compile(
     r"(?im)^\s*#\s*SIG\s*#\s*(?:Begin|End)\s+signature\s+block\s*$"
 )
 _PROFILE_MARKER_PREFIXES = (
-    "# >>> RouteMind 26.4",
-    "# <<< RouteMind 26.4",
+    "# >>> RouteMind 26.6",
+    "# <<< RouteMind 26.6",
+    _LEGACY_BLOCK_BEGIN,
+    _LEGACY_BLOCK_END,
 )
 _STATE_VERSION = 1
 _DEFAULT_EOL = "\r\n"
@@ -168,7 +172,7 @@ def _build_session_script(port: int) -> str:
     url = f"http://127.0.0.1:{port}/shell-port"
     fetch = _SESSION_FETCH_TEMPLATE.replace("@ROUTEMIND_HELPER_URL@", url)
     script = (
-        "# RouteMind 26.4 dynamic shell proxy setup (ASCII-only, direct loopback).\n"
+        "# RouteMind 26.6 dynamic shell proxy setup (ASCII-only, direct loopback).\n"
         "# GET the numeric port directly from the local helper.\n"
         "& {\n"
         + fetch
@@ -512,12 +516,12 @@ def _scan_markers(text: str, info: _EncodingInfo, path: Path) -> tuple[list[tupl
         position += len(line)
         body = line.rstrip("\r\n")
         stripped = body.strip()
-        if stripped == BLOCK_BEGIN:
+        if stripped in (BLOCK_BEGIN, _LEGACY_BLOCK_BEGIN):
             begins.append((start, position))
-        elif stripped == BLOCK_END:
+        elif stripped in (BLOCK_END, _LEGACY_BLOCK_END):
             ends.append((start, position))
         elif stripped.startswith(_PROFILE_MARKER_PREFIXES) or re.search(
-            r"RouteMind\s+26\.4\s+PowerShell\s+proxy", stripped, re.IGNORECASE
+            r"RouteMind\s+(?:26\.4|26\.6)\s+PowerShell\s+proxy", stripped, re.IGNORECASE
         ):
             raise ShellIntegrationError(
                 f"PowerShell 配置文件中的 RouteMind 托管标记损坏，未修改：{path}"
@@ -575,7 +579,8 @@ def _find_block(
         candidate = state_entry.get("block_digest")
         if isinstance(candidate, str):
             state_digest = candidate
-    if normalized != expected and digest != state_digest:
+    legacy_normalized = normalized.replace("26.4", "26.6")
+    if normalized != expected and legacy_normalized != expected and digest != state_digest:
         raise ShellIntegrationError(
             f"PowerShell 配置文件中的 RouteMind 托管块已损坏或被修改，拒绝操作：{path}"
         )

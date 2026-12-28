@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	_ "embed"
 	"errors"
 	"net"
 	"net/http"
@@ -10,23 +9,10 @@ import (
 	"time"
 )
 
-//go:embed override.js
-var overrideJS string
+const shellPort = 47891
 
-//go:embed DNS-off.js
-var dnsOffJS string
-
-const overridePort = 47891
-
-func overrideHandler(shellProxy func() (ProxyPorts, error)) http.Handler {
+func shellHandler(shellProxy func() (ProxyPorts, error)) http.Handler {
 	mux := http.NewServeMux()
-	for path, script := range map[string]string{"/RouteMind.js": overrideJS, "/DNS-off.js": dnsOffJS} {
-		mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
-			_, _ = w.Write([]byte(script))
-		})
-	}
 	mux.HandleFunc("/shell-port", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -59,22 +45,18 @@ func overrideHandler(shellProxy func() (ProxyPorts, error)) http.Handler {
 	return mux
 }
 
-// serveOverrides 在本机提供覆写脚本；不参与选路或连接观测。
-func serveOverrides(ctx context.Context, currentController func() *Ctl, logf func(string, ...any)) <-chan struct{} {
+// serveShellPort 在本机提供 PowerShell 所需的数字端口；不参与选路或连接观测。
+func serveShellPort(ctx context.Context, currentController func() *Ctl, logf func(string, ...any)) <-chan struct{} {
 	stopped := make(chan struct{})
-	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(overridePort))
+	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(shellPort))
 	if err != nil {
 		if logf != nil {
-			logf("覆写服务端口 %d 监听失败：%v", overridePort, err)
+			logf("PowerShell 端口 %d 监听失败：%v", shellPort, err)
 		}
 		close(stopped)
 		return stopped
 	}
-	release, err := signalOverrideReady()
-	if err != nil && logf != nil {
-		logf("无法发布覆写就绪标志，面板将禁用地址复制：%v", err)
-	}
-	srv := &http.Server{Handler: overrideHandler(func() (ProxyPorts, error) {
+	srv := &http.Server{Handler: shellHandler(func() (ProxyPorts, error) {
 		ctl := currentController()
 		if ctl == nil {
 			return ProxyPorts{}, errors.New("no active Mihomo controller")
@@ -86,13 +68,10 @@ func serveOverrides(ctx context.Context, currentController func() *Ctl, logf fun
 		defer srv.Close()
 		stop := context.AfterFunc(ctx, func() {
 			_ = ln.Close()
-			if release != nil {
-				release()
-			}
 		})
 		defer stop()
 		if err := srv.Serve(ln); err != nil && ctx.Err() == nil && logf != nil {
-			logf("覆写服务停止：%v", err)
+			logf("PowerShell 端口服务停止：%v", err)
 		}
 	}()
 	return stopped

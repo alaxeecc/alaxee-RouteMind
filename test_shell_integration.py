@@ -613,8 +613,8 @@ class ProfileManagementTests(ProfileTestCase):
             begin + b"\r\n# body without end\r\n",
             end + b"\r\n# end without begin\r\n",
             end + b"\r\n" + begin + b"\r\n",
-            b"# >>> RouteMind 26.4 PowerShell proxy (managed block)\r\n",
-            b"# <<< RouteMind 26.4 PowerShell proxy (managed block) extra\r\n",
+            b"# >>> RouteMind 26.6 PowerShell proxy (managed block)\r\n",
+            b"# <<< RouteMind 26.6 PowerShell proxy (managed block) extra\r\n",
             begin + b"\r\n# body\r\n" + end + b"\r\n" + begin + b"\r\n# again\r\n",
         ]
         self.profile_51.write_bytes(original_51)

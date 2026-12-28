@@ -60,8 +60,6 @@ func configFileCandidates() []*Ctl {
 			}
 			ctl = strings.Replace(ctl, "0.0.0.0", "127.0.0.1", 1)
 			c := newHTTPCtl("http://"+ctl, sec)
-			configFile := f
-			c.configPath = func() string { return configFile }
 			out = append(out, c)
 		}
 	}
