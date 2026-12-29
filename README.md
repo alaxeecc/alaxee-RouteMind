@@ -44,7 +44,7 @@ v26.9 开发版增加以下两项恢复操作。已有 v26.8 扩展时，请先�
 
 [公开样本复测](docs/EXPERIENCE_RESULTS.md#v267-发布后复测网页图片与视频)中，保留浏览器默认缓存的六组复访均更早显示内容。建议保留缓存。1080p 反复卡顿时，可在播放器中临时切到 720p。若没有改善，切回原画质。
 
-网页跳转偶发超时仍未解决。[IDM 双来源测试](docs/EXPERIENCE_RESULTS.md#idm-双来源整包验收)未在限时内取得文件，原始慢任务仍待复现。RouteMind 不修改系统代理、TUN、DNS、Clash 规则、Smart、IDM 或浏览器设置。IDM 代理由 IDM 管理。
+网页跳转偶发超时仍未解决。[IDM 双来源测试](docs/EXPERIENCE_RESULTS.md#idm-双来源整包验收)中，两处公开文件均能暂停、继续并通过完整性校验，但镜像下载可能超过 90 秒。遇到等待，先看该任务的下载进度是否增长，避免重复提交。原始慢任务仍待复现。RouteMind 不修改系统代理、TUN、DNS、Clash 规则、Smart、IDM 或浏览器设置。IDM 代理由 IDM 管理。
 
 [体验复测工具](tools/experience/README.md)只供开发者按需运行，不随桌面版打包，不会在后台测速。另见[验收方案](docs/EXPERIENCE_PLAN.md)和[路线图](docs/ROADMAP.md)。
 

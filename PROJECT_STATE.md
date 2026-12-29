@@ -8,7 +8,7 @@
 
 **维持日常下载与浏览器设置。** [下载对照](docs/EXPERIENCE_RESULTS.md)中，Edge 日常入口 6/6 完成，固定 A 0/6。并行下载参数没有稳定收益。[网页与视频复测](docs/EXPERIENCE_RESULTS.md#v267-发布后复测网页图片与视频)中，正常缓存让六组复访都更早显示内容。页面跳转仍有偶发超时。1080p 反复卡顿时可临时试用 720p，三组中两组等待减少。实验工具不随桌面版发行。
 
-**v26.9 公开样本**的[双来源大文件下载](docs/EXPERIENCE_RESULTS.md#v269-大文件下载和恢复)在 Edge 中 12/12 通过校验。[IDM 两次提交](docs/EXPERIENCE_RESULTS.md#idm-双来源整包验收)均未在 90 秒内取得可校验文件，原因未确定。[1080p 固定码率播放](docs/EXPERIENCE_RESULTS.md#1080p-播放与主动缓冲)连续 5 分钟没有卡顿。两项均未证明通用提速。
+**v26.9 公开样本**的[双来源大文件下载](docs/EXPERIENCE_RESULTS.md#v269-大文件下载和恢复)在 Edge 中 12/12 通过校验。[IDM 复测](docs/EXPERIENCE_RESULTS.md#idm-双来源整包验收)区分了命令行未交付与镜像传输超过 90 秒。单链接接口取得两处来源的完整文件，暂停后继续 2/2 通过。[1080p 固定码率播放](docs/EXPERIENCE_RESULTS.md#1080p-播放与主动缓冲)连续 5 分钟没有卡顿。这些结果不代表通用提速。
 
 **仍待验收的场景包括**实际慢页面及图片、反复卡顿的长视频、原始 IDM 慢任务和用户实际大文件。[上轮基线](docs/BASELINE.md)中的路径字母仅适用于该轮。按[验收方案](docs/EXPERIENCE_PLAN.md)逐项复现，不将公开样本或云端构建通过等同于用户任务通过。
 

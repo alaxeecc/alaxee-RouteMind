@@ -96,6 +96,15 @@ node tools/experience/resume.cjs range aliyun single
 node tools/experience/resume.cjs range aliyun split
 ```
 
+### IDM 单任务复核
+
+仅在 Windows 上获准新增下载记录时操作。使用 `fixture('google')` 和 `fixture('aliyun')` 对应的两个固定公开地址，一次一个任务。每次新建独立空目录，使用随机文件名。不要读取原队列、改代理或连接数，也不要用全局队列开关模拟断线。
+
+1. [命令行](https://www.internetdownloadmanager.com/support/command_line.html)启动成功不代表开始下载。需要明确提交反馈时，用 [IDM COM 接口](https://www.internetdownloadmanager.com/support/idm_api.html)的 `IDMan.CIDMLinkTransmitter`，调用 `SendLinkToIDM(URL, null, null, null, null, null, 目录, 文件名, 1)`。`S_OK` 仅记录为提交成功，不作为下载完成证据。
+2. 从启动提交程序开始计时。只定位文件名完全匹配或带进度百分比前缀的本次独立窗口，核对所属程序。90 秒时分别记录文件是否可校验、是否有进度、进度是否增长。若未完成，继续观察同一任务至 180 秒，**不要重复提交**。保留 90 秒超时记录，另列迟到结果。未见窗口和文件时标记为原因未明，不能直接判断网络超时。
+3. 只有在同一测试窗口确认文件、大小、下载中状态和支持续传后，才可对该测试任务单独暂停。待界面明确显示已暂停且开始按钮可用，再恢复，记录前后进度。无法唯一定位时跳过。暂停试验与整包用时分开统计。
+4. 仅当指定文件可读、大小和官方 SHA-256 均匹配时计为成功。不要运行或解压。只清理本次已完成且通过校验的文件和空目录。并行浏览复用 `edge.cjs` 的 `browse` 场景，下载仍由 IDM 完成，不使用 Edge 的下载结果代替。
+
 ### 网页和视频
 
 页面实验在 GitHub、维基共享资源和百度各做三次，轮换顺序。记录毫秒级首字节、绘制、长任务和资源时序，首屏图片计数只覆盖视口内的 `img` 元素。空值代表观察窗口内未测得。脚本不记录访问内容。
