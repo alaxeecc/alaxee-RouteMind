@@ -1,5 +1,4 @@
 // Run explicitly against public fixtures. Each trial uses a disposable Edge process.
-const { chromium } = require('playwright-core')
 const { setTimeout: wait } = require('node:timers/promises')
 const { fixture, localProxy, verifyFile, summarize, planTrials } = require('./checks.cjs')
 const { withDownload } = require('./load.cjs')
@@ -33,27 +32,7 @@ async function browse(browser, port) {
     stage = 'link'
     const link = page.locator('a[href="/models"]:visible').first()
     await link.waitFor({ timeout: 3000 })
-    // click() waits for navigation too. Separate a blocked link from a pending document.
-    stage = 'click'
-    const click = performance.now()
-    const target = req => req.isNavigationRequest() && new URL(req.url()).pathname === '/models' &&
-      req.frame() === page.mainFrame()
-    page.on('request', req => {
-      if (target(req)) out.modelsRequest = seconds(performance.now() - click)
-    })
-    page.on('response', res => {
-      if (target(res.request())) {
-        out.modelsHttp = res.status()
-        out.modelsResponse = seconds(performance.now() - click)
-      }
-    })
-    await link.click({ timeout: 10000 })
-    stage = 'navigation'
-    await page.waitForURL('**/models*', { waitUntil: 'commit', timeout: 10000 })
-    if (out.modelsHttp >= 400) return { ...out, failure: 'http', stage }
-    stage = 'heading'
-    await page.getByRole('heading', { name: /^Models\b/i }).first().waitFor({ timeout: 12000 })
-    out.navigation = seconds(performance.now() - click)
+    await navigate(page, link, out)
   } catch (err) {
     out.stage = stage
     out.failure = err.name
@@ -61,6 +40,62 @@ async function browse(browser, port) {
     await ctx.close()
   }
   return out
+}
+
+// click() waits for navigation too. Separate a blocked link from a pending document.
+// Keep the original deadlines; classify by observed events, not Playwright error text.
+async function navigate(page, link, out) {
+  const target = url => url.origin === 'https://huggingface.co' && url.pathname === '/models'
+  const start = performance.now()
+  const elapsed = () => seconds(performance.now() - start)
+  let document, stage = 'click'
+  const events = {
+    request(req) {
+      if (!req.isNavigationRequest() || !target(new URL(req.url()))) return
+      // Playwright can report a navigation before its frame exists.
+      try { if (req.frame() !== page.mainFrame()) return } catch { return }
+      document = req
+      out.modelsRequest = elapsed()
+      delete out.modelsHttp
+      delete out.modelsResponse
+      delete out.modelsCommit
+      stage = 'response'
+    },
+    requestfailed(req) {
+      if (req === document) stage = 'request'
+    },
+    response(res) {
+      if (res.request() !== document) return
+      out.modelsHttp = res.status()
+      out.modelsResponse = elapsed()
+      stage = 'commit'
+    },
+    framenavigated(frame) {
+      if (frame !== page.mainFrame() || !target(new URL(frame.url()))) return
+      out.modelsCommit = elapsed()
+      stage = 'navigation'
+    },
+  }
+  for (const [name, handler] of Object.entries(events)) page.on(name, handler)
+  try {
+    await link.click({ timeout: 10000 })
+    out.clickReturned = elapsed()
+    if (stage === 'click') stage = 'navigation'
+    await page.waitForURL(target, { waitUntil: 'commit', timeout: 10000 })
+    if (out.modelsHttp >= 400) {
+      out.stage = out.failure = 'http'
+      return
+    }
+    stage = 'heading'
+    await page.getByRole('heading', { name: /^Models\b/i }).first().waitFor({ timeout: 12000 })
+    out.navigation = elapsed()
+  } catch (err) {
+    out.stage = stage
+    out.failure = err.name
+    out.failedAfter = elapsed()
+  } finally {
+    for (const [name, handler] of Object.entries(events)) page.off(name, handler)
+  }
 }
 
 async function download(page, sample) {
@@ -111,6 +146,7 @@ async function trial(browser, { mode, path, paired, source }) {
 }
 
 async function run() {
+  const { chromium } = require('playwright-core')
   const [scenario, ...paths] = process.argv.slice(2)
   const trials = planTrials(scenario, paths, process.env)
   const results = new Map()
@@ -133,4 +169,5 @@ async function run() {
   for (const [group, rows] of results) console.log(JSON.stringify({ group, summary: summarize(rows) }))
 }
 
-run().catch(err => { console.error(err.name); process.exitCode = 1 })
+module.exports = { browse, navigate }
+if (require.main === module) run().catch(err => { console.error(err.name); process.exitCode = 1 })

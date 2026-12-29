@@ -5,6 +5,52 @@ const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { localProxy, verifyFile, summarize, validateRange, planTrials, responseInfo, videoTrials } = require('./checks.cjs')
 
+test('navigation timeouts distinguish a pending document from a blocked click or rendering', async () => {
+  const { EventEmitter } = require('node:events')
+  const { navigate } = require('./edge.cjs')
+  for (const [fault, expected] of [['blocked', 'click'], ['pending', 'response'], ['failed', 'request'],
+    ['headers', 'commit'], ['http', 'http'], ['noNavigation', 'navigation'], ['heading', 'heading'], ['ok', null]]) {
+    const page = new EventEmitter()
+    const frame = { url: () => 'https://huggingface.co/models' }
+    page.mainFrame = () => frame
+    const target = { isNavigationRequest: () => true, url: frame.url, frame: () => frame }
+    const timeout = () => { throw Object.assign(Error(), { name: 'TimeoutError' }) }
+    const link = { click: async opts => {
+      assert.equal(opts.timeout, 10000)
+      page.emit('request', { ...target, frame: () => ({}) })
+      page.emit('request', { ...target, url: () => 'https://example.org/models' })
+      page.emit('request', { ...target, frame: () => { throw Error('no frame yet') } })
+      if (fault === 'blocked') timeout()
+      if (fault === 'noNavigation') return
+      page.emit('request', target)
+      if (fault === 'pending') timeout()
+      if (fault === 'failed') { page.emit('requestfailed', target); timeout() }
+      page.emit('response', { request: () => target, status: () => fault === 'http' ? 503 : 200 })
+      if (fault === 'headers') timeout()
+      page.emit('framenavigated', frame)
+    } }
+    page.waitForURL = async (matches, options) => {
+      assert.deepEqual(options, { waitUntil: 'commit', timeout: 10000 })
+      assert.ok(matches(new URL(frame.url())))
+      assert.ok(!matches(new URL(frame.url() + '-other')))
+      assert.ok(!matches(new URL('https://example.org/models')))
+      if (fault === 'noNavigation') timeout()
+    }
+    page.getByRole = () => ({ first: () => ({ waitFor: async options => {
+      assert.equal(options.timeout, 12000)
+      if (fault === 'heading') timeout()
+    } }) })
+    const out = {}
+    await navigate(page, link, out)
+    assert.equal(out.stage ?? null, expected, fault)
+    if (expected) {
+      assert.equal(out.failure, expected === 'http' ? 'http' : 'TimeoutError')
+      assert.equal(out.navigation, undefined)
+    } else assert.ok(out.navigation >= out.modelsCommit)
+    assert.equal(page.eventNames().length, 0)
+  }
+})
+
 test('video compares only read-ahead, reverses order and ends at the baseline', () => {
   assert.throws(() => videoTrials('other'))
   assert.equal(videoTrials('smoke')[0].segments, 2)

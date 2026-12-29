@@ -30,7 +30,7 @@ $env:LAB_B = Read-Host '隔离入口 B 端口'
 
 以下实验会向公开站点发起请求，消耗流量。逐项执行，避免不同实验互相争用带宽。单独测试日常入口时只传 D。每次下载约 11 MB，18 次完整传输约 200 MB，另计浏览、重试与协议开销。
 
-- `solo` 只下载。`paired` 开始下载约 1.2 秒后从日常入口打开 Hugging Face，观察首页约 8 秒并进入 Models。`web` 只浏览。浏览操作耗时包含导航和等待标题显示。失败时 `stage` 标明停在准备、首页、链接、点击、导航或标题哪一步。`click` 包含浏览器对导航的自动等待。`modelsHttp` 仅在观察到目标文档响应时出现，站内跳转未必重新请求文档。
+- `solo` 只下载。`paired` 开始下载约 1.2 秒后从日常入口打开 Hugging Face，观察首页约 8 秒再点击 Models。`web` 只浏览。首页提交限 8 秒，等链接可见限 3 秒。点击含自动等待限 10 秒，随后核对目标网址提交限 10 秒，等 Models 标题可见限 12 秒。仅标题可见后记录 `navigation`，计时从开始点击算起。
 - 文件固定为 Python 3.12.10 x64 嵌入包。下载后不执行，只核对 11,133,606 字节和官网 [Sigstore 摘要](https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip.sigstore)。30 秒计时从发起下载到校验完成。下载状态与网页状态分别记录。
 - Edge 下载每次使用新进程和上下文，关闭时清理临时文件。没有个人扩展或登录状态。`path` 只标识请求的入口。须另行核对传输路径和活跃连接，无法核实的轮次不能用于路径归因。
 - `routes` 依次轮换三个入口，每轮均测单独下载和同时浏览。三轮共 18 次。`compare D` 在同一入口交替使用默认参数和 `--enable-features=ParallelDownloading`，两种场景各三对，共 12 次。`parallel` 仅表示传入了参数，实际并发须另测。测试参数随临时进程退出而失效。
@@ -139,7 +139,9 @@ node tools/experience/video.cjs compare
 
 沿用 `LAB_D`。`load` 各做三对（并行/单独、单独/并行、并行/单独）。并行时 curl 以 256 KiB/s 上限接收同一公开文件，完成后校验再继续，每次实验最多三份，页面或播放结束即中止，不保存文件。`load.bytes` 是实际读入量，`completed` 只计完整校验通过的文件，`maxGapMs` 包括开始和结束时的空档。若 `failed`、无数据或空档过长，单列该轮，不能当作持续下载。该负载不代表带宽跑满或 IDM。
 
-逐条按需执行，不同时运行。`web` 轮换三站；前 8 秒未测得 LCP、未发现视口图片或图片未全部加载时，约 15 秒再取一次 `late` 快照，不替换原结果。`loaded`、`pending`、`broken` 分列；不含 CSS 背景图。`edge` 记录 Models 主文档请求和响应相对点击的秒数（`modelsRequest`、`modelsResponse`），未观测到的事件不填；浏览器报告发起请求不等于服务器已收到。
+逐条按需执行，不同时运行。`web` 轮换三站；前 8 秒未测得 LCP、未发现视口图片或图片未全部加载时，约 15 秒再取一次 `late` 快照，不替换原结果。`loaded`、`pending`、`broken` 分列；不含 CSS 背景图。`edge` 从开始点击计秒，记录目标主文档请求 `modelsRequest`、响应 `modelsResponse`、提交 `modelsCommit`、点击调用返回 `clickReturned` 和异常 `failedAfter`。`modelsHttp` 是目标文档状态码。未观察到的事件留空，站内跳转可能不请求新文档。
+
+`stage` 记录失败时观察到的阶段。`click` 表示点击调用尚未返回且未见目标导航，`response` 表示已见请求但还没收到响应，`request` 表示浏览器报告该请求失败，`commit` 表示已见响应但未见提交。`navigation` 表示仍在完成导航或确认目标网址，`http` 表示目标返回错误状态，`heading` 表示未等到标题。浏览器报告请求不证明服务器已收到。
 
 ```powershell
 node tools/experience/web.cjs load
