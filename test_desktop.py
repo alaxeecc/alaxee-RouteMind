@@ -32,6 +32,26 @@ class DesktopStatusTests(unittest.TestCase):
                 self.assertEqual(text, f'当前 PowerShell 代理：127.0.0.1:{expected}' if expected else '')
             self.assertEqual(fetch.call_count, 3)
 
+    def test_copy_rechecks_helper_and_preserves_clipboard_when_unavailable(self):
+        panel = Mock()
+        offline = desktop.shell_integration.ShellIntegrationError('offline')
+        with patch.object(desktop, 'installed', side_effect=['', '26.6', '26.6', desktop.VERSION, desktop.VERSION]), \
+                patch.object(desktop, 'helper_state', side_effect=['busy', 'stopped', 'live', 'live']), \
+                patch.object(desktop.shell_integration, 'fetch_active_port', side_effect=[offline, 17891]) as fetch, \
+                patch.object(desktop, 'messagebox') as dialogs:
+            for _ in range(3):
+                desktop.Panel.copy_session(panel)
+                fetch.assert_not_called()
+            desktop.Panel.copy_session(panel)
+            panel.clipboard_clear.assert_not_called()
+            panel.clipboard_append.assert_not_called()
+            self.assertEqual(dialogs.showerror.call_count, 4)
+            desktop.Panel.copy_session(panel)
+            panel.clipboard_clear.assert_called_once_with()
+            panel.clipboard_append.assert_called_once_with(desktop.shell_integration.session_script_for_port(17891))
+            dialogs.showinfo.assert_called_once()
+            self.assertEqual(fetch.call_count, 2)
+
     def test_unconfirmed_installations_ignore_an_unrelated_listener(self):
         for version, state, label in [('', 'live', '未安装'), ('26.6', 'busy', '会话已占用'), ('26.6', 'stopped', '已停止')]:
             panel = Mock()

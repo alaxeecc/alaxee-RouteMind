@@ -170,6 +170,10 @@ class Panel(tk.Tk):
 
     def copy_session(self):
         try:
+            if not installed() or helper_state() != 'live':
+                raise shell_integration.ShellIntegrationError(
+                    '未确认当前安装的助手正在运行。请刷新状态，在「助手管理」中检查安装和启动情况。'
+                )
             port = shell_integration.fetch_active_port()
             script = shell_integration.session_script_for_port(port)
             self.clipboard_clear()

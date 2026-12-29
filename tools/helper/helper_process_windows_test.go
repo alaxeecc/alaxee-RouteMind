@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -119,6 +120,57 @@ func TestHelperProcesses(t *testing.T) {
 			checkProcessInstall(t, current, legacy, "busy", "stale")
 		})
 	}
+
+	t.Run("core-restart", func(t *testing.T) {
+		dst := prepareProcessInstall(t, current, legacy)
+		work := filepath.Join(os.Getenv("APPDATA"), "mihomo-party", "work")
+		if err := os.MkdirAll(work, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		config := filepath.Join(work, "config.yaml")
+		startCore := func(ports string) *httptest.Server {
+			t.Helper()
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /version", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, `{"version":"fixture"}`)
+			})
+			mux.HandleFunc("GET /configs", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, ports)
+			})
+			core := httptest.NewServer(mux)
+			t.Cleanup(core.Close)
+			if err := os.WriteFile(config, []byte("external-controller: "+core.Listener.Addr().String()+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return core
+		}
+		client := &http.Client{Timeout: 5 * time.Second}
+		defer client.CloseIdleConnections()
+		check := func(status int, port string) {
+			t.Helper()
+			resp, err := client.Get("http://127.0.0.1:47891/shell-port")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != status || (port != "" && string(body) != port) {
+				t.Fatalf("got status %d, body %q, err %v; want %d %s", resp.StatusCode, body, err, status, port)
+			}
+		}
+		pid := runProcessImage(t, dst, dataDir(), "--run")
+		checkProcessInstall(t, current, legacy, "live", Version)
+		check(http.StatusServiceUnavailable, "")
+		first := startCore(`{"mixed-port":17001}`)
+		time.Sleep(1100 * time.Millisecond) // Failed discovery has a one-second cooldown.
+		check(http.StatusOK, "17001")
+		startCore(`{"port":17002}`) // Allocate a different address while the first is still bound.
+		first.Close()
+		check(http.StatusOK, "17002")
+		if err := waitForPreviousRun(pid, mutexName, time.Second); err != nil {
+			t.Fatal("core restart interrupted the assistant process:", err)
+		}
+	})
 
 	t.Run("occupied-port", func(t *testing.T) {
 		dst := prepareProcessInstall(t, current, legacy)

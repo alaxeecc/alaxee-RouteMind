@@ -232,7 +232,7 @@ var (
 )
 
 // The session lock precedes the run marker. Give a concurrent startup time to
-// publish it, without waiting for the core or the PowerShell port listener.
+// bind the PowerShell listener and publish the marker, without waiting for Mihomo.
 func waitForInstalledRun(dst, session string, timeout time.Duration) error {
 	key, err := helperRunMarker(dst)
 	if err != nil {
