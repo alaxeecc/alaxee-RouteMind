@@ -6,10 +6,10 @@ const { createWriteStream, createReadStream } = require('node:fs')
 const { pipeline } = require('node:stream/promises')
 const { join } = require('node:path')
 const { tmpdir } = require('node:os')
-const { sample, localProxy, verifyFile, responseInfo, validateRange } = require('./checks.cjs')
+const { fixture, localProxy, verifyFile, responseInfo, validateRange } = require('./checks.cjs')
 
-async function request(root, server, { start, end, interrupt, validator }) {
-  const file = join(root, `part-${start}`)
+async function request(root, server, sample, { start, end, interrupt, validator }) {
+  const file = join(await mkdtemp(join(root, 'part-')), 'data')
   const headers = join(root, `headers-${start}`)
   const args = ['-q', '--silent', '--show-error', '--proxy', server, '--noproxy', '',
     '--output', file, '--dump-header', headers, '--max-filesize', String(end - start + 1)]
@@ -28,7 +28,7 @@ async function request(root, server, { start, end, interrupt, validator }) {
   if (interrupt) {
     if (info.status !== '200' || !size || size >= sample.size) throw Error('No partial file to resume')
   } else {
-    validateRange(info.status, info.range, start, end, size)
+    validateRange(info.status, info.range, start, end, size, sample.size)
   }
   return { file, size, validator: info.validator }
 }
@@ -36,17 +36,21 @@ async function request(root, server, { start, end, interrupt, validator }) {
 async function run() {
   const mode = process.argv[2] ?? 'range'
   if (!['range', 'interrupt'].includes(mode)) throw Error('Expected range or interrupt')
+  const source = process.argv[3] ?? 'python'
+  const sample = fixture(source)
   const { server } = localProxy(process.env.LAB_D)
   const root = await mkdtemp(join(tmpdir(), 'range-'))
   const interrupt = mode === 'interrupt'
   try {
     const end = interrupt ? sample.size - 1 : 4 * 1024 * 1024 - 1
-    const first = await request(root, server, { start: 0, end, interrupt })
+    const first = await request(root, server, sample, { start: 0, end, interrupt })
     if (!first.validator) throw Error('Missing If-Range validator')
-    const rest = await request(root, server, { start: first.size, end: sample.size - 1, validator: first.validator })
+    const start = performance.now()
+    const rest = await request(root, server, sample, { start: first.size, end: sample.size - 1, validator: first.validator })
     await pipeline(createReadStream(rest.file), createWriteStream(first.file, { flags: 'a' }))
-    if (!await verifyFile(first.file)) throw Error('Checksum mismatch')
-    console.log(JSON.stringify({ status: 'ok', mode, offset: first.size, bytes: sample.size, ifRange: true }))
+    if (!await verifyFile(first.file, sample)) throw Error('Checksum mismatch')
+    const resumeMs = Math.round(performance.now() - start)
+    console.log(JSON.stringify({ status: 'ok', mode, source, offset: first.size, bytes: sample.size, ifRange: true, resumeMs }))
   } finally {
     await rm(root, { recursive: true, force: true })
   }

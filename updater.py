@@ -53,6 +53,19 @@ def github(*args, timeout):
                           creationflags=subprocess.CREATE_NO_WINDOW).stdout
 
 
+def _range_response(raw):
+    # curl --include emits a header block for each redirect. Never scan the binary body.
+    while True:
+        headers, separator, raw = raw.partition(b'\r\n\r\n')
+        status = re.match(rb'HTTP/[0-9.]+ (\d{3})\b', headers)
+        if not separator or not status:
+            return None, [], b''
+        code = int(status[1])
+        if not (100 <= code < 200 or 300 <= code < 400):
+            ranges = re.findall(rb'^Content-Range:([^\r\n]*)', headers, re.I | re.M)
+            return code, [value.strip().lower() for value in ranges], raw
+
+
 def _download_ranges(release, staged):
     # Only public, version-pinned assets. Never pass GitHub credentials to curl.
     if not re.fullmatch(r'v[0-9]+\.[0-9]+', release.tag):
@@ -69,16 +82,24 @@ def _download_ranges(release, staged):
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise TimeoutError('更新下载超时')
-            result = subprocess.run(
-                [str(curl), '-q', '--proto', '=https', '--proto-redir', '=https', '-fsSL',
-                 '--max-time', '20', '--range', f'{start}-{end}', '--max-filesize', str(length),
-                 '--write-out', '%{http_code}', url], stdin=subprocess.DEVNULL, capture_output=True,
-                timeout=min(remaining, 22), creationflags=subprocess.CREATE_NO_WINDOW)
-            data, status = result.stdout[:-3], result.stdout[-3:]
-            if result.returncode == 0 and status == b'206' and len(data) == length:
+            try:
+                result = subprocess.run(
+                    [str(curl), '-q', '--proto', '=https', '--proto-redir', '=https', '-fsSL',
+                     '--include', '--suppress-connect-headers', '--max-time', '20',
+                     '--range', f'{start}-{end}', '--max-filesize', str(length), url],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=min(remaining, 22),
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+            except subprocess.TimeoutExpired:
+                if attempt == 2:
+                    raise TimeoutError('更新下载超时') from None
+                continue
+            status, ranges, data = _range_response(result.stdout)
+            if status == 200 or result.returncode == 63:
+                break
+            if (result.returncode == 0 and status == 206 and len(data) == length and
+                    ranges == [f'bytes {start}-{end}/{release.size}'.encode('ascii')]):
                 return data
-            if status == b'200' or result.returncode == 63 or attempt == 2:
-                raise ValueError('分段下载失败，请稍后重试')
+        raise ValueError('分段下载失败，请稍后重试')
 
     # Probe range support before issuing parallel requests. Bound both memory and work on failure.
     with staged.open('xb') as stream:

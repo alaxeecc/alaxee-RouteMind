@@ -108,6 +108,27 @@ test('validate every entry and scenario before starting the first trial', () => 
   ])
 })
 
+test('large downloads alternate sources for the same archive and restore solo browsing', () => {
+  const { fixture } = require('./checks.cjs')
+  assert.throws(() => fixture('https://example.org'))
+  assert.throws(() => planTrials('large', ['A'], ports))
+  assert.throws(() => planTrials('large', [], {}))
+  const trials = planTrials('large', [], ports)
+  assert.equal(trials.length, 12)
+  assert.ok(trials.every(t => t.path === 'D' && !t.parallel))
+  const google = fixture('google')
+  const aliyun = fixture('aliyun')
+  assert.notEqual(google.url, aliyun.url)
+  assert.deepEqual({ ...aliyun, url: google.url }, google)
+  validateRange('206', 'bytes 76262296-76262298/76262299', 76262296, 76262298, 3, google.size)
+  assert.throws(() => validateRange('206', 'bytes 4-9/11133606', 4, 9, 6, google.size))
+  for (const source of ['google', 'aliyun']) {
+    const rows = trials.filter(t => t.source === source)
+    assert.deepEqual(rows.map(t => t.round), [1, 1, 2, 2, 3, 3])
+    assert.deepEqual(rows.map(t => t.mode), ['paired', 'solo', 'solo', 'paired', 'paired', 'solo'])
+  }
+})
+
 test('each route runs once per round and workload, rotating positions', () => {
   const trials = planTrials('routes', ['A', 'B', 'D'], ports)
   assert.equal(trials.length, 18)

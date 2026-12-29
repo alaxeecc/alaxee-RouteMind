@@ -68,6 +68,26 @@ node tools/experience/resume.cjs
 node tools/experience/resume.cjs interrupt
 ```
 
+### 同一大文件的两个来源
+
+`large` 用日常入口及 Edge 默认参数，分别从 Google 和阿里云镜像下载 `go1.22.5.windows-amd64.zip`。每个来源单独下载和同时浏览各三次，第二轮对调顺序。共 12 次，完整传输约 915 MB，另计网页流量。每次仍限 30 秒，核对 [Go 官方元数据](https://go.dev/dl/?mode=json&include=all)中的 76,262,299 字节和 SHA-256。来源名称不能证明实际节点位置。
+
+```powershell
+node tools/experience/edge.cjs large
+```
+
+续传实验的第二个参数可选 `google`、`aliyun`，省略时仍用 Python 样本。`resumeMs` 从发起续传计至拼接校验完成，包含磁盘读写。每次成功约 76 MB。
+
+```powershell
+node tools/experience/resume.cjs interrupt google
+```
+
+```powershell
+node tools/experience/resume.cjs interrupt aliyun
+```
+
+### 网页和视频
+
 页面实验在 GitHub、维基共享资源和百度各做三次，轮换顺序。记录毫秒级首字节、绘制、长任务和资源时序，首屏图片计数只覆盖视口内的 `img` 元素。空值代表观察窗口内未测得。脚本不记录访问内容。
 
 ```powershell

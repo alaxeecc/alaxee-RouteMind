@@ -1,7 +1,7 @@
 // Run explicitly against public fixtures. Each trial uses a disposable Edge process.
 const { chromium } = require('playwright-core')
 const { setTimeout: wait } = require('node:timers/promises')
-const { sample, localProxy, verifyFile, summarize, planTrials } = require('./checks.cjs')
+const { fixture, localProxy, verifyFile, summarize, planTrials } = require('./checks.cjs')
 const { withDownload } = require('./load.cjs')
 
 const seconds = ms => Math.round(ms) / 1000
@@ -63,7 +63,7 @@ async function browse(browser, port) {
   return out
 }
 
-async function download(page) {
+async function download(page, sample) {
   let timer
   const start = performance.now()
   async function transfer() {
@@ -73,7 +73,7 @@ async function download(page) {
     ])
     const path = await file.path()
     const fileReady = seconds(performance.now() - start)
-    const verified = await verifyFile(path)
+    const verified = await verifyFile(path, sample)
     const ms = performance.now() - start
     if (ms > 30000) return { status: 'timeout' }
     return { status: verified ? 'ok' : 'invalid', seconds: seconds(ms), fileReady }
@@ -88,7 +88,7 @@ async function download(page) {
   }
 }
 
-async function trial(browser, { mode, path, paired }) {
+async function trial(browser, { mode, path, paired, source }) {
   const daily = process.env.LAB_D
   if (mode === 'web') {
     const visit = async () => ({ web: await browse(browser, daily) })
@@ -97,9 +97,10 @@ async function trial(browser, { mode, path, paired }) {
   const ctx = await browser.newContext({ proxy: localProxy(process.env[`LAB_${path}`]), acceptDownloads: true })
   try {
     const page = await ctx.newPage()
+    const sample = fixture(source)
     await page.setContent(`<a href="${sample.url}">Download</a>`)
     // Close the download context at its deadline even if navigation is still pending.
-    const job = download(page).finally(() => ctx.close())
+    const job = download(page, sample).finally(() => ctx.close())
     if (mode === 'solo') return await job
     const browsing = wait(1200).then(() => browse(browser, daily))
     const [out, web] = await Promise.all([job, browsing])
@@ -121,7 +122,7 @@ async function run() {
       const result = { version: browser.version(), ...settings, ...await trial(browser, settings) }
       console.log(JSON.stringify(result))
       if (result.status) {
-        const group = `${path}:${mode}:${parallel ? 'parallel' : 'default'}`
+        const group = `${settings.source ? settings.source + ':' : ''}${path}:${mode}:${parallel ? 'parallel' : 'default'}`
         if (!results.has(group)) results.set(group, [])
         results.get(group).push(result)
       }

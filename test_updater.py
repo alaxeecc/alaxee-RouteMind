@@ -71,24 +71,55 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(cmd[-1], f'https://{updater.REPO}/releases/download/v26.8/RouteMind.exe')
             start, end = map(int, cmd[cmd.index('--range') + 1].split('-'))
             calls.append(start)
-            if start == 1048576 and calls.count(start) == 1:
-                return subprocess.CompletedProcess(cmd, 28, b'000')
-            return subprocess.CompletedProcess(cmd, 0, body[start:end + 1] + b'206')
+            self.assertIn('--include', cmd)
+            self.assertIn('--suppress-connect-headers', cmd)
+            if calls.count(start) == 1:
+                if start == 1048576:
+                    return subprocess.CompletedProcess(cmd, 28, b'')
+                if start == 2097152:
+                    raise subprocess.TimeoutExpired('curl', 22)
+                if start == 3145728:
+                    start, end = 0, 1048575
+            headers = (b'HTTP/1.1 302 Found\r\nContent-Range: ignored\r\n\r\nHTTP/2 206 \r\n' +
+                       f'content-range: bytes {start}-{end}/{release.size}\r\n\r\n'.encode())
+            return subprocess.CompletedProcess(cmd, 0, headers + body[start:end + 1])
 
         with tempfile.TemporaryDirectory() as root, patch.object(updater, 'github', side_effect=interrupted), \
                 patch.object(subprocess, 'run', side_effect=part):
             self.assertEqual(updater.download(release, root).read_bytes(), body)
-            self.assertCountEqual(calls, [i * 1048576 for i in (0, 1, 1, 2, 3, 4)])
+            self.assertCountEqual(calls, [i * 1048576 for i in (0, 1, 1, 2, 2, 3, 3, 4)])
 
     def test_fallback_rejects_ignored_ranges_truncation_and_corruption(self):
         release = self.latest()
-        for data, attempts in [(self.body + b'200', 1), (b'x206', 3), (b'x' * release.size + b'206', 1)]:
+        partial = b'HTTP/1.1 206 Partial Content\r\n'
+        header = f'Content-Range: bytes 0-{release.size - 1}/{release.size}\r\n'.encode()
+        valid = partial + header + b'\r\n'
+        for data, attempts in [
+            (b'HTTP/1.1 200 OK\r\n\r\n' + self.body, 1),
+            (valid + b'x', 3), (valid + b'x' * release.size, 1),
+            (partial + b'\r\n' + self.body, 3),
+            (partial + header * 2 + b'\r\n' + self.body, 3),
+            (partial + b'Content-Range: bytes 0-11/13\r\n\r\n' + self.body, 3),
+        ]:
             with tempfile.TemporaryDirectory() as root, \
                     patch.object(updater, 'github', side_effect=subprocess.CalledProcessError(1, 'gh')), \
                     patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, data)) as fetch:
                 with self.assertRaises(ValueError):
                     updater.download(release, root)
                 self.assertEqual(fetch.call_count, attempts)
+                self.assertEqual(list(Path(root).iterdir()), [])
+
+    def test_range_timeouts_respect_attempts_and_shared_deadline(self):
+        release = self.latest()
+        for times, attempts in [([0, 1, 2, 3], 3), ([0, 134, 135], 1)]:
+            with tempfile.TemporaryDirectory() as root, \
+                    patch.object(updater, 'github', side_effect=subprocess.TimeoutExpired('gh', 45)), \
+                    patch.object(updater, 'monotonic', side_effect=times), \
+                    patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('curl', 22)) as fetch:
+                with self.assertRaises(TimeoutError):
+                    updater.download(release, root)
+                self.assertEqual(fetch.call_count, attempts)
+                self.assertEqual(fetch.call_args.kwargs['timeout'], min(22, 135 - times[attempts]))
                 self.assertEqual(list(Path(root).iterdir()), [])
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows one-file replacement')

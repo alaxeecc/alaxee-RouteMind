@@ -8,6 +8,18 @@ const sample = {
   digest: '4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3',
 }
 
+// Same archive at both sources. Size and digest from https://go.dev/dl/?mode=json&include=all
+function fixture(source = 'python') {
+  if (source === 'python') return sample
+  if (!['google', 'aliyun'].includes(source)) throw Error('Unknown download source')
+  const base = source === 'google' ? 'https://dl.google.com/go/' : 'https://mirrors.aliyun.com/golang/'
+  return {
+    url: base + 'go1.22.5.windows-amd64.zip',
+    size: 76262299,
+    digest: '59968438b8d90f108fd240d4d2f95b037e59716995f7409e0a322dcb996e9f42',
+  }
+}
+
 function localProxy(port) {
   if (typeof port !== 'string' || !/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) {
     throw new Error('Specify a local HTTP proxy port between 1 and 65535')
@@ -58,9 +70,9 @@ function responseInfo(raw) {
   }
 }
 
-function validateRange(status, range, start, end, length) {
-  if (!Number.isInteger(start) || start < 0 || !Number.isInteger(end) || end < start || end >= sample.size ||
-      status !== '206' || range !== `bytes ${start}-${end}/${sample.size}` || length !== end - start + 1) {
+function validateRange(status, range, start, end, length, size = sample.size) {
+  if (!Number.isInteger(start) || start < 0 || !Number.isInteger(end) || end < start || end >= size ||
+      status !== '206' || range !== `bytes ${start}-${end}/${size}` || length !== end - start + 1) {
     throw new Error('Unexpected partial response')
   }
 }
@@ -68,6 +80,11 @@ function validateRange(status, range, start, end, length) {
 // Rotate the entry order and alternate which workload starts each round.
 function planTrials(scenario, paths, env) {
   localProxy(env.LAB_D)
+  if (scenario === 'large' && !paths.length) {
+    return [1, 2, 3].flatMap(round => loadOrder(round).flatMap((paired, index) =>
+      (index === 0 ? ['google', 'aliyun'] : ['aliyun', 'google']).map(source =>
+        ({ mode: paired ? 'paired' : 'solo', path: 'D', parallel: false, round, source }))))
+  }
   if (scenario === 'load' && !paths.length) {
     return [1, 2, 3].flatMap(round => loadOrder(round).map(paired =>
       ({ mode: 'web', path: 'D', parallel: false, round, paired })))
@@ -129,4 +146,4 @@ function videoTrials(mode) {
   })
 }
 
-module.exports = { sample, localProxy, verifyFile, summarize, responseInfo, validateRange, planTrials, loadOrder, videoTrials }
+module.exports = { sample, fixture, localProxy, verifyFile, summarize, responseInfo, validateRange, planTrials, loadOrder, videoTrials }
