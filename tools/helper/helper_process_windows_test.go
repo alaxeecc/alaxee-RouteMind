@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -66,6 +67,9 @@ func TestHelperProcesses(t *testing.T) {
 				image = filepath.Join(data, "standalone.exe")
 				copyProcessImage(t, current, image)
 			case "once":
+				// Only the legacy helper supports --once. Never let it reach a real core.
+				image = filepath.Join(t.TempDir(), exeName)
+				copyProcessImage(t, legacy, image)
 				arg = "--once"
 				// Keep a plain --once invocation in discovery, before any measurement.
 				probing = make(chan struct{}, 1)
@@ -115,6 +119,21 @@ func TestHelperProcesses(t *testing.T) {
 			checkProcessInstall(t, current, legacy, "busy", "stale")
 		})
 	}
+
+	t.Run("occupied-port", func(t *testing.T) {
+		dst := prepareProcessInstall(t, current, legacy)
+		ln, err := listenShellPort()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(ctx, dst, "--run").Run(); err != nil {
+			t.Fatal(err)
+		}
+		checkProcessInstall(t, current, legacy, "stopped", "stale")
+	})
 
 	t.Run("reinstall", func(t *testing.T) {
 		dst := prepareProcessInstall(t, current, legacy)

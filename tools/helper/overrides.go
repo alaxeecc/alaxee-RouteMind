@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -45,34 +45,56 @@ func shellHandler(shellProxy func() (ProxyPorts, error)) http.Handler {
 	return mux
 }
 
-// serveShellPort 在本机提供 PowerShell 所需的数字端口；不参与选路或连接观测。
-func serveShellPort(ctx context.Context, currentController func() *Ctl, logf func(string, ...any)) <-chan struct{} {
-	stopped := make(chan struct{})
-	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(shellPort))
-	if err != nil {
-		if logf != nil {
-			logf("PowerShell 端口 %d 监听失败：%v", shellPort, err)
+// Cache the controller, never its proxy port. A core restart may change the pipe
+// or HTTP address. Share discovery across concurrent shell startups and bound
+// each request to one discovery, including the retry after a stale connection.
+func proxyPortReader(discover func() (*Ctl, error)) func() (ProxyPorts, error) {
+	var mu sync.Mutex
+	var current *Ctl
+	var lastErr error
+	var retryAfter time.Time
+	lookup := func(stale *Ctl) (*Ctl, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if current != nil && current != stale {
+			return current, nil
 		}
-		close(stopped)
-		return stopped
+		if lastErr != nil && time.Now().Before(retryAfter) {
+			return nil, lastErr
+		}
+		current, lastErr = discover()
+		if lastErr != nil {
+			current = nil
+			retryAfter = time.Now().Add(time.Second)
+		}
+		return current, lastErr
 	}
-	srv := &http.Server{Handler: shellHandler(func() (ProxyPorts, error) {
-		ctl := currentController()
-		if ctl == nil {
-			return ProxyPorts{}, errors.New("no active Mihomo controller")
+	return func() (ProxyPorts, error) {
+		mu.Lock()
+		ctl := current
+		mu.Unlock()
+		if ctl != nil {
+			if ports, err := ctl.LocalProxyPorts(); err == nil {
+				return ports, nil
+			}
 		}
-		return ctl.LocalProxyPorts()
-	}), ReadHeaderTimeout: 5 * time.Second}
-	go func() {
-		defer close(stopped)
-		defer srv.Close()
-		stop := context.AfterFunc(ctx, func() {
-			_ = ln.Close()
-		})
-		defer stop()
-		if err := srv.Serve(ln); err != nil && ctx.Err() == nil && logf != nil {
-			logf("PowerShell 端口服务停止：%v", err)
+		replacement, err := lookup(ctl)
+		if err != nil {
+			return ProxyPorts{}, err
 		}
-	}()
-	return stopped
+		return replacement.LocalProxyPorts()
+	}
+}
+
+func listenShellPort() (net.Listener, error) {
+	return net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(shellPort))
+}
+
+// serveShellPort 在本机提供 PowerShell 所需的数字端口；不参与选路或连接观测。
+func serveShellPort(ctx context.Context, ln net.Listener, readPorts func() (ProxyPorts, error)) error {
+	srv := &http.Server{Handler: shellHandler(readPorts), ReadHeaderTimeout: 5 * time.Second}
+	defer srv.Close()
+	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	defer stop()
+	return srv.Serve(ln)
 }

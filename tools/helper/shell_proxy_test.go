@@ -1,12 +1,63 @@
 package main
 
 import (
+	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
+
+func TestShellPortConcurrentStartupAndShutdown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var discoveries atomic.Int32
+	read := proxyPortReader(func() (*Ctl, error) {
+		discoveries.Add(1)
+		return &Ctl{base: "http://test", rt: func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"port":17890}`))}, nil
+		}}, nil
+	})
+	stopped := make(chan error, 1)
+	go func() { stopped <- serveShellPort(ctx, ln, read) }()
+	const clients = 6
+	results := make(chan bool, clients)
+	client := &http.Client{Timeout: 3 * time.Second}
+	for i := 0; i < clients; i++ {
+		go func() {
+			resp, err := client.Get("http://" + ln.Addr().String() + "/shell-port")
+			if err != nil {
+				results <- false
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			results <- err == nil && resp.StatusCode == 200 && string(body) == "17890"
+		}()
+	}
+	for i := 0; i < clients; i++ {
+		if !<-results {
+			t.Error("shell startup failed")
+		}
+	}
+	if discoveries.Load() != 1 {
+		t.Errorf("expected shared controller discovery, got %d", discoveries.Load())
+	}
+	cancel()
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shell server did not stop after cancellation")
+	}
+}
 
 func TestLocalProxyPortsPrefersMixedAndFallsBackToHTTP(t *testing.T) {
 	for _, tc := range []struct {
@@ -98,24 +149,59 @@ func TestShellPortUsesActiveMixedPortAndReturnsServiceError(t *testing.T) {
 	}
 }
 
-func TestOverrideServeUsesReplacedController(t *testing.T) {
-	first, second := &Ctl{}, &Ctl{}
-	current := first
-	ports := func() (ProxyPorts, error) {
-		if current == first {
-			return ProxyPorts{MixedPort: 17001}, nil
+func TestShellPortRediscoversReplacedController(t *testing.T) {
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"mixed-port":17001}`)
+	}))
+	defer first.Close()
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"port":17002}`)
+	}))
+	defer second.Close()
+	discoveries := 0
+	handler := shellHandler(proxyPortReader(func() (*Ctl, error) {
+		discoveries++
+		switch discoveries {
+		case 1:
+			return newHTTPCtl(first.URL, ""), nil
+		case 2:
+			return newHTTPCtl(second.URL, ""), nil
+		default:
+			return nil, io.EOF
 		}
-		return ProxyPorts{MixedPort: 17002}, nil
-	}
-	handler := shellHandler(ports)
-	for _, want := range []string{"17001", "17002"} {
-		if want == "17002" {
-			current = second
-		}
+	}))
+	check := func(status int, port string, calls int) {
+		t.Helper()
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/shell-port", nil))
-		if rec.Code != http.StatusOK || rec.Body.String() != want {
-			t.Fatalf("port after controller update = %d %q; want %s", rec.Code, rec.Body.String(), want)
+		if rec.Code != status || (port != "" && rec.Body.String() != port) || discoveries != calls {
+			t.Fatalf("got %d %q after %d discoveries, want %d %q after %d", rec.Code, rec.Body.String(), discoveries, status, port, calls)
+		}
+	}
+	check(200, "17001", 1)
+	check(200, "17001", 1)
+	first.Close()
+	check(200, "17002", 2)
+	second.Close()
+	check(503, "", 3)
+	check(503, "", 3)
+}
+
+func TestShellPortReadsCurrentPortEveryTime(t *testing.T) {
+	calls := 0
+	ctl := &Ctl{base: "http://test", rt: func(r *http.Request) (*http.Response, error) {
+		calls++
+		body := `{"mixed-port":17890}`
+		if calls == 2 {
+			body = `{"mixed-port":17892}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}}
+	read := proxyPortReader(func() (*Ctl, error) { return ctl, nil })
+	for _, want := range []int{17890, 17892} {
+		ports, err := read()
+		if err != nil || ports.MixedPort != want {
+			t.Fatalf("got %+v, %v; want %d", ports, err, want)
 		}
 	}
 }

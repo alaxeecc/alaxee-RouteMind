@@ -16,12 +16,11 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 )
 
 const title = "RouteMind PowerShell 助手"
 const exeName = "routemind-helper.exe"
-const Version = "26.6"
+const Version = "26.7"
 
 func main() {
 	run := flag.Bool("run", false, "后台运行")
@@ -118,39 +117,24 @@ func runBackground(cfg Config, self string) {
 	}
 	defer release()
 	logger := newLogger(cfg, false)
-	if releaseRun, err := signalInstalledRun(cfg.DataDir, self); err == nil && releaseRun != nil {
-		defer releaseRun()
-	} else if err != nil {
-		logger.Printf("更新运行标记失败：%v", err)
+	// Setup must never observe a ready marker for a failed bind.
+	ln, err := listenShellPort()
+	if err != nil {
+		logger.Printf("PowerShell 端口 %d 监听失败：%v", shellPort, err)
+		return
 	}
-	_ = ensureVersionMarker(cfg.DataDir)
+	releaseRun, err := markBackgroundRun(cfg.DataDir, self, false)
+	if releaseRun != nil {
+		defer releaseRun()
+	}
+	if err != nil {
+		logger.Printf("更新运行或版本标记失败：%v", err)
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	var ctl *Ctl
-	for {
-		c, err := Discover()
-		if err == nil {
-			ctl = c
-			break
-		}
-		logger.Printf("等待 Clash Party：%v", err)
-		select {
-		case <-ctx.Done():
-			return
-		case <-timeAfter(30):
-		}
+	if err := serveShellPort(ctx, ln, proxyPortReader(Discover)); err != nil && ctx.Err() == nil {
+		logger.Printf("PowerShell 端口服务停止：%v", err)
 	}
-	logger.Printf("已连接核心：%s", ctl.Desc)
-	stopped := serveShellPort(ctx, func() *Ctl { return ctl }, logger.Printf)
-	defer func() { cancel(); <-stopped }()
-	<-ctx.Done()
-}
-
-// Separated for tests and to keep the lifecycle code easy to read.
-func timeAfter(seconds int) <-chan struct{} {
-	done := make(chan struct{})
-	go func() { t := time.NewTimer(time.Duration(seconds) * time.Second); defer t.Stop(); <-t.C; close(done) }()
-	return done
 }
 
 func interactive(cfg Config, self string) {

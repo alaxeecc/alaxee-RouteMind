@@ -7,6 +7,7 @@ diagnostic code path.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ import updater
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "RouteMind"
 HELPER = Path(__file__).with_name("routemind-helper.exe")
 INSTALLED = DATA / HELPER.name
-VERSION = "26.6"
+VERSION = "26.7"
 BG, INK, MUTED, TEAL = "#f3f6fa", "#142c43", "#536980", "#006f68"
 FONT = "Microsoft YaHei UI"
 
@@ -45,12 +46,35 @@ def helper_build_matches() -> bool:
         return False
 
 
-def running() -> bool:
+def _mutex_exists(name: str) -> bool:
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenMutexW.restype = ctypes.c_void_p
+    kernel.OpenMutexW.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p)
+    handle = kernel.OpenMutexW(0x00100000, False, name)  # SYNCHRONIZE only
+    if handle:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+    return bool(handle)
+
+
+def _run_marker() -> str:
+    # Match helperRunMarker in platform_windows.go, including the parent directory.
+    def identity(path: Path) -> str:
+        info = path.stat()
+        return f"{info.st_dev & 0xffffffff:08x}-{info.st_ino & 0xffffffffffffffff:016x}"
+
+    return rf"Local\RouteMindHelperRun-{identity(DATA)}-{identity(INSTALLED)}"
+
+
+def helper_state() -> str:
+    # The process can be running while Mihomo is starting or unavailable.
+    if not _mutex_exists(r"Local\RouteMindHelper"):
+        return "stopped"
     try:
-        shell_integration.fetch_active_port(timeout=0.25)
-        return True
-    except shell_integration.ShellIntegrationError:
-        return False
+        if _mutex_exists(_run_marker()):
+            return "live"
+    except OSError:
+        pass
+    return "busy"
 
 
 def label(parent, text="", size=10, fg=INK, bold=False, **options):
@@ -118,26 +142,31 @@ class Panel(tk.Tk):
 
     def refresh(self):
         version = installed()
-        live = running()
+        self.port.config(text="")
+        self.connection.config(text="未连接")
         if not version:
             self.status.config(text="助手未安装")
-            self.connection.config(text="未连接")
             self.detail.config(text="安装助手后，才能从 Clash 读取当前代理端口。")
-            self.port.config(text="")
             return
-        self.status.config(text=f"助手 {version} · {'运行中' if live else '已停止'}")
-        self.connection.config(text="核心已连接" if live else "核心未连接")
-        if live:
-            try:
-                port = shell_integration.fetch_active_port()
-                self.port.config(text=f"当前 PowerShell 代理：127.0.0.1:{port}")
-                self.detail.config(text="复制命令可只为当前窗口设置代理；启用自动接入会写入用户 PowerShell profile。")
-            except shell_integration.ShellIntegrationError as error:
-                self.port.config(text="")
-                self.detail.config(text=str(error))
-        else:
-            self.port.config(text="")
+        state = helper_state()
+        if state == "busy":
+            self.status.config(text=f"助手 {version} · 会话已占用")
+            self.detail.config(text="无法确认当前实例。请检查是否运行了其他副本或旧版助手。")
+            return
+        if state == "stopped":
+            self.status.config(text=f"助手 {version} · 已停止")
             self.detail.config(text="请先启动 Clash Party 核心和 RouteMind 助手。")
+            return
+        self.status.config(text=f"助手 {version} · 运行中")
+        try:
+            port = shell_integration.fetch_active_port(timeout=0.25)
+        except shell_integration.ShellIntegrationError as error:
+            self.connection.config(text="端口暂不可用")
+            self.detail.config(text=str(error))
+            return
+        self.connection.config(text="核心已连接")
+        self.port.config(text=f"当前 PowerShell 代理：127.0.0.1:{port}")
+        self.detail.config(text="复制命令可只为当前窗口设置代理；启用自动接入会写入用户 PowerShell profile。")
 
     def copy_session(self):
         try:
@@ -181,7 +210,7 @@ class Panel(tk.Tk):
         controls.pack(fill="x", pady=(18, 0))
         if not installed() or not helper_build_matches():
             button(controls, "安装/升级并启动", lambda: self.execute("--install"), True)
-        elif not running():
+        elif helper_state() == "stopped":
             button(controls, "启动助手", lambda: self.execute("--install"), True)
         if (DATA / "routemind-helper.exe.previous").is_file():
             button(controls, "回退上一版本", lambda: self.execute("--rollback"))
