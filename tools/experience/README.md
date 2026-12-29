@@ -161,6 +161,8 @@ node tools/experience/edge.cjs streams
 
 `web.stream.state` 为 `matched` 时，固定目标请求唯一关联到 HTTP/2 发送事件。`sendMs` 和 `replyMs` 从浏览器网络栈开始处理该请求起算，分别对应发送和收到响应头的事件。`sameHomeSession` 仅在首页也能唯一关联时出现。`lastInboundBeforeSendMs` 可为负数。`otherFramesWhileWaiting` 统计等待期间同一连接上其他流返回的响应头和数据帧。`unmatched` 表示关联不唯一或缺少事件，`incomplete` 表示跟踪不完整。缺少返回事件不能证明服务器没收到请求。
 
+`firstStream` 表示目标流编号是否为 1。`priorWithoutHeaders` 统计发送前在同一会话上已见请求头、尚未见响应头或重置的流数，不等于所有未完成请求数。`pingMs`、`pingAckMs` 分别记录目标发送至首次响应头、重置或连接关闭前出现的首个非 ACK、ACK 的 PING 事件，不能确定两者配对。协议字段在导航流程结束时截取，流事件覆盖至停止跟踪，迟到的事件不改变验收结果。
+
 ### 导航协议对照
 
 ```powershell

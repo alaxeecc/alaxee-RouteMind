@@ -8,6 +8,7 @@ const events = new Set([
   'HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS', 'HTTP2_SESSION_SEND_HEADERS',
   'HTTP2_SESSION_RECV_HEADERS', 'HTTP2_SESSION_RECV_DATA', 'HTTP2_SESSION_RECV_RST_STREAM',
   'HTTP2_SESSION_SEND_RST_STREAM', 'HTTP2_SESSION_CLOSE', 'HTTP2_SESSION_RECV_GOAWAY',
+  'HTTP2_SESSION_PING',
 ])
 
 // Discard headers, URLs, socket addresses and unrelated events at ingestion.
@@ -25,6 +26,7 @@ function select(event) {
     name, document, time: event.ts, process: event.pid, id: event.id2?.local,
     created: p.source_start_time, job: p.source_dependency?.id, stream: p.stream_id,
     error: Number.isInteger(p.net_error) ? p.net_error : undefined,
+    ack: typeof p.is_ack === 'boolean' ? p.is_ack : undefined,
   }
 }
 
@@ -62,10 +64,23 @@ function summarize(rows, lost) {
   const reply = after.find(e => e.stream === sent.stream && e.name === 'HTTP2_SESSION_RECV_HEADERS')
   const reset = after.find(e => e.stream === sent.stream && e.name.endsWith('_RST_STREAM'))
   const close = after.find(e => e.name === 'HTTP2_SESSION_CLOSE')
-  const other = after.filter(e => e.stream !== sent.stream && incoming(e) && (!reply || e.time < reply.time))
+  const until = Math.min(reply?.time ?? Infinity, reset?.time ?? Infinity, close?.time ?? Infinity)
+  const waiting = after.filter(e => e.time < until)
+  const other = waiting.filter(e => e.stream !== sent.stream && incoming(e))
+  // Count observed sends still waiting for their first headers, not all active streams.
+  const pending = new Set()
+  for (const e of session) {
+    if (e.time >= sent.time) break
+    if (!Number.isInteger(e.stream)) continue
+    if (e.name === 'HTTP2_SESSION_SEND_HEADERS') pending.add(e.stream)
+    if (e.name === 'HTTP2_SESSION_RECV_HEADERS' || e.name.endsWith('_RST_STREAM')) pending.delete(e.stream)
+  }
   const ms = e => e && Math.round((e.time - start.time) / 1000)
   return {
     state: 'matched', sameHomeSession: first && sameSource(first.sent, sent),
+    firstStream: sent.stream === 1, priorWithoutHeaders: pending.size,
+    pingMs: ms(waiting.find(e => e.name === 'HTTP2_SESSION_PING' && e.ack === false)),
+    pingAckMs: ms(waiting.find(e => e.name === 'HTTP2_SESSION_PING' && e.ack === true)),
     sendMs: ms(sent), replyMs: ms(reply), lastInboundBeforeSendMs: ms(previous),
     otherFramesWhileWaiting: other.length, lastOtherMs: ms(other.at(-1)),
     resetMs: ms(reset), closeMs: ms(close), closeError: close?.error,

@@ -149,6 +149,20 @@ test('HTTP/2 diagnostics require a unique stream and never return raw trace fiel
   assert.equal(pending.replyMs, undefined)
   assert.equal(pending.otherFramesWhileWaiting, 1)
   assert.equal((await run([...rows, reply])).replyMs, 325)
+  const ping = (ms, ack) => event('HTTP2_SESSION_PING', ms, 'session', { is_ack: ack })
+  const prior = (name, stream) => event(`HTTP2_SESSION_${name}`, 2, 'session', { stream_id: stream })
+  const active = await run([...rows, prior('SEND_HEADERS', 1), prior('SEND_HEADERS', 5),
+    prior('RECV_HEADERS', 5), prior('SEND_HEADERS', 7), prior('SEND_RST_STREAM', 7),
+    ping(7, false), ping(8, true), reply])
+  assert.equal(active.firstStream, false)
+  assert.equal(active.priorWithoutHeaders, 1)
+  assert.equal(active.pingMs, 7)
+  assert.equal(active.pingAckMs, 8)
+  const reset = await run([...rows, event('HTTP2_SESSION_RECV_RST_STREAM', 9, 'session', { stream_id: 3 }),
+    ping(7, false), ping(11, true)])
+  assert.equal(reset.resetMs, 9)
+  assert.equal(reset.otherFramesWhileWaiting, 0)
+  assert.equal(reset.pingAckMs, undefined)
   assert.equal((await run([...rows, sent])).state, 'unmatched')
   assert.equal((await run([...rows, bind])).state, 'unmatched')
   assert.equal((await run(rows, true)).state, 'incomplete')

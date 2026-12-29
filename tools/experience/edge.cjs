@@ -33,10 +33,11 @@ async function observeProtocol(ctx, page, out) {
 async function browse(browser, port, protocols = false, streams = false) {
   const ctx = await browser.newContext({ proxy: localProxy(port), viewport: { width: 1440, height: 900 } })
   const out = { errors: 0, aborted: 0, lcp: null }
+  const protocol = {}
   let stage = 'setup', stopTrace
   try {
     const page = await ctx.newPage()
-    if (protocols || streams) await observeProtocol(ctx, page, out)
+    if (protocols || streams) await observeProtocol(ctx, page, protocol)
     if (streams) stopTrace = await require('./streams.cjs').startTrace(browser)
     const tracked = req => ['image', 'xhr', 'fetch', 'stylesheet', 'script', 'font'].includes(req.resourceType())
     page.on('requestfailed', req => {
@@ -64,6 +65,8 @@ async function browse(browser, port, protocols = false, streams = false) {
     out.stage = stage
     out.failure = err.name
   } finally {
+    // A response during trace shutdown must not change the timed navigation result.
+    Object.assign(out, protocol)
     if (stopTrace) out.stream = await stopTrace().catch(() => ({ state: 'incomplete' }))
     await ctx.close()
   }
