@@ -114,12 +114,15 @@ function loadOrder(round) {
 
 function videoTrials(mode) {
   if (mode === 'smoke') return [{ round: 1, segments: 2, maxSeconds: 25, readAhead: 12 }]
-  if (mode === 'long') return [{ round: 1, hd: true, segments: 75, maxSeconds: 360, readAhead: 12 }]
-  if (mode === 'load') {
-    return [1, 2, 3].flatMap(round => loadOrder(round).map(paired =>
-      ({ round, paired, hd: true, segments: 15, maxSeconds: 90, readAhead: 12 })))
+  if (mode === 'long') return [{ round: 1, height: 1080, segments: 75, maxSeconds: 360, readAhead: 12 }]
+  if (mode === 'load' || mode === 'quality') {
+    return [1, 2, 3].flatMap(round => loadOrder(round).map(alternate => ({
+      round, segments: 15, maxSeconds: 90, readAhead: 12,
+      paired: mode === 'load' && alternate,
+      height: mode === 'quality' && alternate ? 720 : 1080,
+    })))
   }
-  if (!['baseline', 'compare'].includes(mode)) throw Error('Expected baseline, smoke, compare, load or long')
+  if (!['baseline', 'compare'].includes(mode)) throw Error('Expected baseline, smoke, compare, load, quality or long')
   return [1, 2, 3].flatMap(round => {
     const thresholds = mode === 'baseline' ? [12] : round === 2 ? [12, 24] : [24, 12]
     return thresholds.map(readAhead => ({ round, segments: 30, maxSeconds: 165, readAhead }))

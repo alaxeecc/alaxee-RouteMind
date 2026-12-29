@@ -26,9 +26,15 @@ test('web and 1080p load pairs alternate only the download, then restore solo pl
   assert.ok(web.every(t => t.path === 'D' && t.mode === 'web' && !t.parallel))
   assert.throws(() => planTrials('load', ['A'], { LAB_D: '7890' }))
   assert.throws(() => planTrials('load', [], {}))
-  assert.ok(video.every(t => t.hd && t.readAhead === 12 && t.segments === 15 && t.maxSeconds === 90))
+  assert.ok(video.every(t => t.height === 1080 && t.readAhead === 12 && t.segments === 15 && t.maxSeconds === 90))
   const [long] = videoTrials('long')
-  assert.ok(long.hd && !long.paired && long.segments * 4 === 300 && long.maxSeconds > 300)
+  assert.ok(long.height === 1080 && !long.paired && long.segments * 4 === 300 && long.maxSeconds > 300)
+})
+
+test('quality changes only the representation, without a competing download', () => {
+  const trials = videoTrials('quality')
+  assert.deepEqual(trials.map(t => t.height), [720, 1080, 1080, 720, 720, 1080])
+  assert.deepEqual(trials.map(t => ({ ...t, height: 1080 })), videoTrials('load').map(t => ({ ...t, paired: false })))
 })
 
 test('viewport counts distinguish loaded, pending, broken and absent images', () => {

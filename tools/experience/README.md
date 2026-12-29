@@ -110,7 +110,7 @@ node tools/experience/web.cjs load
 node tools/experience/edge.cjs load
 ```
 
-`video` 以下两种模式使用同一 Akamai 1080p 纯视频轨，预读阈值 12 秒。`load` 每次 60 秒、限时 90 秒；`long` 只单独连续播放一次 300 秒、限时 360 秒。两项合计按标称码率估计约 660 MB 视频流量，另计并行下载和传输开销。`slowSegments` 是下载超过 4 秒的媒体段数，不等同于实际卡顿，实际等待看 `stallMs`。首帧、分辨率、播完、丢帧分别检查。
+`video` 的 `load` 和 `long` 使用同一 Akamai 1080p 纯视频轨，预读阈值 12 秒。`load` 每次 60 秒、限时 90 秒；`long` 只单独连续播放一次 300 秒、限时 360 秒。两项合计按标称码率估计约 660 MB 视频流量，另计并行下载和传输开销。`slowSegments` 是下载超过 4 秒的媒体段数，不等同于实际卡顿，实际等待看 `stallMs`。首帧、分辨率、播完、丢帧分别检查。
 
 ```powershell
 node tools/experience/video.cjs load
@@ -118,6 +118,12 @@ node tools/experience/video.cjs load
 
 ```powershell
 node tools/experience/video.cjs long
+```
+
+仅在需要验证降低清晰度能否缓解卡顿时，执行 `quality`。不做并行下载，取同一视频前 60 秒，交替比较 720p 和 1080p 各三次，约 270 MB。`targetHeight` 是计划高度，`height` 是实际视频高度，不符不算成功。不改变日常播放器设置。
+
+```powershell
+node tools/experience/video.cjs quality
 ```
 
 结束时关闭测试窗口即可清除其环境变量。验收规则见[体验优化方案](../../docs/EXPERIENCE_PLAN.md)。
