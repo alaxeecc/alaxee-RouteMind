@@ -19,7 +19,7 @@ import updater
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "RouteMind"
 HELPER = Path(__file__).with_name("routemind-helper.exe")
 INSTALLED = DATA / HELPER.name
-VERSION = "26.8"
+VERSION = "26.9"
 WEB_FILES = ('manifest.json', 'popup.html', 'popup.css', 'page.js', 'popup.js')
 BG, INK, MUTED, TEAL = "#f3f6fa", "#142c43", "#536980", "#006f68"
 FONT = "Microsoft YaHei UI"
@@ -310,11 +310,31 @@ class Panel(tk.Tk):
             "更新面板", f"下载并重启至 {release.tag}？\n后台 PowerShell 助手不会自动替换，可在助手管理中升级。", parent=self
         ):
             return
+        self.update_button.config(state='disabled', text='下载并校验中…')
+        self.protocol('WM_DELETE_WINDOW', self.bell)
+
+        def worker():
+            try:
+                staged = updater.download(release, Path(sys.executable).parent)
+            except Exception as exc:
+                self.after(0, self.finish_download, release, None, exc)
+            else:
+                self.after(0, self.finish_download, release, staged, None)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def finish_download(self, release, staged, error):
         try:
-            staged = updater.download(release, Path(sys.executable).parent)
+            if error is not None:
+                raise error
             updater.restart(staged, release)
         except Exception as exc:
-            messagebox.showerror("更新失败", f"面板更新未完成：{exc}", parent=self)
+            self.protocol('WM_DELETE_WINDOW', self.destroy)
+            self.update_button.config(state='normal', text=f'{VERSION} · 检查面板更新')
+            messagebox.showerror('更新失败', f'面板更新未完成：{exc}', parent=self)
+            return
+        # Release the running one-file executable so the replacement can proceed.
+        self.destroy()
 
     def execute(self, action):
         if action == "--uninstall" and not messagebox.askyesno(

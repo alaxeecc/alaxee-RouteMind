@@ -41,6 +41,18 @@ class WebExtensionTests(unittest.TestCase):
             export.assert_not_called()
 
 
+class PanelUpdateTests(unittest.TestCase):
+    def test_only_close_after_verified_download_and_replacement_worker_start(self):
+        for error, launch_error in [(OSError(), None), (None, OSError()), (None, None)]:
+            panel = Mock()
+            with patch.object(desktop.updater, 'restart', side_effect=launch_error) as restart, \
+                    patch.object(desktop, 'messagebox') as dialogs:
+                desktop.Panel.finish_download(panel, 'release', 'staged', error)
+                self.assertEqual(restart.called, error is None)
+                self.assertEqual(panel.destroy.called, not (error or launch_error))
+                self.assertEqual(dialogs.showerror.called, bool(error or launch_error))
+
+
 class DesktopStatusTests(unittest.TestCase):
     def test_live_requires_session_and_installed_image_marker(self):
         with patch.object(desktop, '_run_marker', return_value='image'), \

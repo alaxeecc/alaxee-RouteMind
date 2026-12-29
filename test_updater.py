@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -56,6 +57,39 @@ class UpdateTests(unittest.TestCase):
                 staged = updater.download(release, root)
                 self.assertEqual(staged.read_bytes(), data)
                 self.assertNotEqual(staged, Path(root) / 'RouteMind.exe')
+
+    def test_timeout_discards_partial_and_retries_only_the_failed_range(self):
+        body = bytes(range(251)) * 17000
+        release = updater.Release('v26.8', len(body), hashlib.sha256(body).hexdigest())
+        calls = []
+
+        def interrupted(*args, **kwargs):
+            (Path(args[-1]) / updater.ASSET).write_bytes(b'partial')
+            raise subprocess.TimeoutExpired('gh', 45)
+
+        def part(cmd, **kwargs):
+            self.assertEqual(cmd[-1], f'https://{updater.REPO}/releases/download/v26.8/RouteMind.exe')
+            start, end = map(int, cmd[cmd.index('--range') + 1].split('-'))
+            calls.append(start)
+            if start == 1048576 and calls.count(start) == 1:
+                return subprocess.CompletedProcess(cmd, 28, b'000')
+            return subprocess.CompletedProcess(cmd, 0, body[start:end + 1] + b'206')
+
+        with tempfile.TemporaryDirectory() as root, patch.object(updater, 'github', side_effect=interrupted), \
+                patch.object(subprocess, 'run', side_effect=part):
+            self.assertEqual(updater.download(release, root).read_bytes(), body)
+            self.assertCountEqual(calls, [i * 1048576 for i in (0, 1, 1, 2, 3, 4)])
+
+    def test_fallback_rejects_ignored_ranges_truncation_and_corruption(self):
+        release = self.latest()
+        for data, attempts in [(self.body + b'200', 1), (b'x206', 3), (b'x' * release.size + b'206', 1)]:
+            with tempfile.TemporaryDirectory() as root, \
+                    patch.object(updater, 'github', side_effect=subprocess.CalledProcessError(1, 'gh')), \
+                    patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, data)) as fetch:
+                with self.assertRaises(ValueError):
+                    updater.download(release, root)
+                self.assertEqual(fetch.call_count, attempts)
+                self.assertEqual(list(Path(root).iterdir()), [])
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows one-file replacement')
     @patch.dict(os.environ, RM_UPDATE_TEST='1')

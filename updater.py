@@ -1,5 +1,7 @@
 """Updates for the Windows one-file panel, using GitHub CLI's existing login."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from time import monotonic
 import hashlib
 import json
 import os
@@ -51,11 +53,52 @@ def github(*args, timeout):
                           creationflags=subprocess.CREATE_NO_WINDOW).stdout
 
 
+def _download_ranges(release, staged):
+    # Only public, version-pinned assets. Never pass GitHub credentials to curl.
+    if not re.fullmatch(r'v[0-9]+\.[0-9]+', release.tag):
+        raise ValueError('Invalid version')
+    curl = Path(os.environ['SystemRoot']) / 'System32/curl.exe'
+    url = f'https://{REPO}/releases/download/{release.tag}/{ASSET}'
+    deadline = monotonic() + 135
+    block = 1024 * 1024
+
+    def fetch(start):
+        end = min(start + block, release.size) - 1
+        length = end - start + 1
+        for attempt in range(3):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError('更新下载超时')
+            result = subprocess.run(
+                [str(curl), '-q', '--proto', '=https', '--proto-redir', '=https', '-fsSL',
+                 '--max-time', '20', '--range', f'{start}-{end}', '--max-filesize', str(length),
+                 '--write-out', '%{http_code}', url], stdin=subprocess.DEVNULL, capture_output=True,
+                timeout=min(remaining, 22), creationflags=subprocess.CREATE_NO_WINDOW)
+            data, status = result.stdout[:-3], result.stdout[-3:]
+            if result.returncode == 0 and status == b'206' and len(data) == length:
+                return data
+            if status == b'200' or result.returncode == 63 or attempt == 2:
+                raise ValueError('分段下载失败，请稍后重试')
+
+    # Probe range support before issuing parallel requests. Bound both memory and work on failure.
+    with staged.open('xb') as stream:
+        stream.write(fetch(0))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for start in range(block, release.size, 3 * block):
+                offsets = range(start, min(start + 3 * block, release.size), block)
+                for data in pool.map(fetch, offsets):
+                    stream.write(data)
+
+
 def download(release, directory):
     folder = Path(tempfile.mkdtemp(prefix='.routemind-', dir=directory))
     staged = folder / ASSET
     try:
-        github('download', release.tag, '--pattern', ASSET, '--dir', str(folder), timeout=180)
+        try:
+            github('download', release.tag, '--pattern', ASSET, '--dir', str(folder), timeout=45)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+            staged.unlink(missing_ok=True)
+            _download_ranges(release, staged)
         with staged.open('rb') as stream:
             if (staged.stat().st_size != release.size or
                     hashlib.file_digest(stream, 'sha256').hexdigest() != release.sha256):
