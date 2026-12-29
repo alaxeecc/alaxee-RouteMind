@@ -1,6 +1,6 @@
 # RouteMind
 
-RouteMind 为 Windows PowerShell 5.1 和 PowerShell 7 提供会话代理命令和可撤销的 profile 自动接入。[v26.8 正式版](https://github.com/alaxeecc/alaxee-RouteMind/releases/tag/v26.8)新增可选网页助手。v26.9 开发版改进图片、视频和面板更新失败时的恢复。
+RouteMind 为 Windows PowerShell 5.1 和 PowerShell 7 提供会话代理命令和可撤销的 profile 自动接入。[v26.8 正式版](https://github.com/alaxeecc/alaxee-RouteMind/releases/tag/v26.8)新增可选网页助手。v26.9 开发版增加公开链接跳转卡住时的手动恢复，改进图片、视频和面板更新失败时的恢复。
 
 ## 使用
 
@@ -47,7 +47,9 @@ v26.9 开发版增加以下恢复操作。已有 v26.8 扩展时，请先停用�
 
 [公开样本复测](docs/EXPERIENCE_RESULTS.md#v267-发布后复测网页图片与视频)中，保留浏览器默认缓存的六组复访均更早显示内容。建议保留缓存。1080p 反复卡顿时，可在播放器中临时切到 720p。若没有改善，切回原画质。
 
-[网页跳转复测](docs/EXPERIENCE_RESULTS.md#models-导航超时定位)中，超时发生在浏览器报告目标请求之后、收到响应头之前。复测时默认设置也能正常跳转，尚未确认根因，建议保留默认设置。[IDM 双来源测试](docs/EXPERIENCE_RESULTS.md#idm-双来源整包验收)中，两处公开文件均能暂停、继续并通过完整性校验，但镜像下载可能超过 90 秒。遇到等待，先看该任务的下载进度是否增长，避免重复提交。原始慢任务仍待复现。RouteMind 不修改系统代理、TUN、DNS、Clash 规则、Smart、IDM 或浏览器设置。IDM 代理由 IDM 管理。
+[网页跳转复测](docs/EXPERIENCE_RESULTS.md#手动恢复待跳转链接)中，原流程 12 次点击有 9 次在复用的 HTTP/2 会话上等不到响应头。另开普通窗口 0/9、隐私窗口 9/9 成功。手动恢复不等于首次超时已消除，建议保留默认设置。
+
+[IDM 双来源测试](docs/EXPERIENCE_RESULTS.md#idm-双来源整包验收)中，两处公开文件均能暂停、继续并通过完整性校验，但镜像下载可能超过 90 秒。遇到等待，先看该任务的下载进度是否增长，避免重复提交。原始慢任务仍待复现。RouteMind 不修改系统代理、TUN、DNS、Clash 规则、Smart、IDM 或浏览器设置。IDM 代理由 IDM 管理。
 
 [体验复测工具](tools/experience/README.md)只供开发者按需运行，不随桌面版打包，不会在后台测速。另见[验收方案](docs/EXPERIENCE_PLAN.md)和[路线图](docs/ROADMAP.md)。
 
