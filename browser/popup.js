@@ -2,6 +2,70 @@ const byId = id => document.getElementById(id)
 const time = ms => ms ? `${(ms / 1000).toFixed(2)} 秒` : '未测得'
 let tabId, documentId, timer, buffering = false
 
+// Only offer the exact HTTPS link the browser is still trying to open in this tab.
+function pendingLink(tab) {
+  if (!tab?.active || tab.incognito !== false || tab.status !== 'loading' || !tab.pendingUrl) return
+  try {
+    const current = new URL(tab.url)
+    const next = new URL(tab.pendingUrl)
+    if (next.protocol !== 'https:' || next.origin !== current.origin || next.port ||
+        current.username || current.password || next.username || next.password ||
+        next.pathname === current.pathname || next.href !== next.origin + next.pathname ||
+        next.href.length > 180) return
+    return next.href
+  } catch { return }
+}
+
+// Serialized into the inspected main document. No page content leaves the tab.
+function focusedLink(url) {
+  const a = document.activeElement
+  if (!(a instanceof HTMLAnchorElement) || !a.hasAttribute('href') || a.href !== url ||
+      a.hasAttribute('download') || (a.target && a.target !== '_self') ||
+      (a.checkVisibility && !a.checkVisibility({ visibilityProperty: true, opacityProperty: true }))) return false
+  const r = a.getBoundingClientRect()
+  return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth
+}
+
+async function stillPending(tabId, documentId, url) {
+  if (!documentId || pendingLink(await chrome.tabs.get(tabId)) !== url) return false
+  const [frame] = await chrome.scripting.executeScript({
+    target: { tabId, documentIds: [documentId] }, func: focusedLink, args: [url],
+  })
+  return frame?.documentId === documentId && frame.result === true && pendingLink(await chrome.tabs.get(tabId)) === url
+}
+
+function hidePending() {
+  byId('pending').hidden = true
+  byId('destination').textContent = ''
+  byId('private').onclick = null
+  byId('private').disabled = true
+}
+
+async function offerPrivate(tabId, documentId, url) {
+  if (!url || !chrome.windows?.create || !await stillPending(tabId, documentId, url)) return
+  byId('destination').textContent = url
+  byId('pending').hidden = false
+  byId('private').disabled = false
+  byId('private').onclick = async () => {
+    clearTimeout(timer)
+    hidePending()
+    for (const button of document.querySelectorAll('button')) button.disabled = true
+    try {
+      if (!await stillPending(tabId, documentId, url)) {
+        byId('message').textContent = '跳转或链接已变化，未打开新窗口。请重新检查。'
+        return
+      }
+      // Without InPrivate access Edge can open the window but return no Window object.
+      await chrome.windows.create({ incognito: true, url })
+      window.close()
+    } catch {
+      byId('message').textContent = '无法确认链接或打开隐私窗口。请检查原标签页。'
+    } finally {
+      byId('check').disabled = false
+    }
+  }
+}
+
 function render(data) {
   byId('timing').textContent = `首字节 ${time(data.response)} · 首次显示内容 ${time(data.paint)}`
   const { loaded, pending, broken, video } = data
@@ -32,9 +96,16 @@ function render(data) {
 
 async function run(action) {
   clearTimeout(timer)
+  const previous = byId('destination').textContent
+  hidePending()
   for (const button of document.querySelectorAll('button')) button.disabled = true
   try {
-    if (action === 'check') tabId = (await chrome.tabs.query({ active: true, currentWindow: true }))[0].id
+    let url = previous
+    if (action === 'check') {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+      tabId = tab.id
+      url = pendingLink(tab)
+    }
     // Bind actions to the inspected document, even if the tab navigated since the popup opened.
     const target = documentId && action !== 'check' ? { tabId, documentIds: [documentId] } : { tabId }
     const [frame] = await chrome.scripting.executeScript({ target, func: inspectPage, args: [action] })
@@ -44,7 +115,9 @@ async function run(action) {
       window.close()
       return
     }
+    await offerPrivate(tabId, documentId, url).catch(hidePending)
     render(frame.result)
+    if (!byId('pending').hidden) byId('message').textContent = '正常刷新只会重载原页。请先核对要打开的链接。'
     if (frame.result.retried || buffering || frame.result.watching) {
       timer = setTimeout(() => run('refresh'), buffering || frame.result.retried || action === 'watch' ? 1000 : 3000)
     }

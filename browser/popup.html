@@ -9,6 +9,11 @@
     <h2>网页</h2>
     <p id="timing">正在检查当前页…</p>
     <button id="reload" disabled>正常刷新网页</button>
+    <div id="pending" hidden>
+      <p>跳转仍在等待。仅对公开网页使用，原标签页会保留。隐私窗口不沿用普通窗口的登录状态。</p>
+      <bdi id="destination" dir="ltr"></bdi>
+      <button id="private" disabled>在隐私窗口打开此链接</button>
+    </div>
   </section>
   <section>
     <h2>可见图片</h2>

@@ -15,6 +15,9 @@ p { grid-column: 1 / -1; color: var(--muted); font-variant-numeric: tabular-nums
 button { cursor: pointer; color: var(--accent); font: inherit; font-weight: 600; background: transparent; border: 1px solid currentColor; border-radius: 6px; padding: 4px 10px; }
 section button { grid-column: 2; grid-row: 1; }
 #watch { grid-column: 1 / -1; grid-row: 3; }
+#pending { grid-column: 1 / -1; margin-top: 4px; }
+#destination { display: block; margin: 6px 0; overflow-wrap: anywhere; }
+#private { width: 100%; }
 button:enabled:hover { background: var(--accent); color: var(--paper); }
 button:disabled { cursor: default; color: var(--muted); border-color: var(--line); font-weight: 400; }
 footer { padding: 12px 18px; background: var(--wash); color: var(--muted); }

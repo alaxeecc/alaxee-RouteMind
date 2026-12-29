@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const read = name => fs.readFileSync(path.join(__dirname, '../../browser', name), 'utf8')
 const inspect = new vm.Script(read('page.js') + '\ninspectPage(action)')
-const rect = () => ({ left: 0, top: 0, right: 100, bottom: 80 })
+const rect = () => ({ left: 0, top: 0, right: 100, bottom: 80, width: 100, height: 80 })
 
 function fixture(images = [], videos = []) {
   const timers = new Map()
@@ -44,6 +44,96 @@ test('manual activation only, no site permissions or persistent worker', () => {
   ctx.location.protocol = 'http:'
   run('reload')
   assert.equal(ctx.location.refreshed, true)
+})
+
+// Run the real popup against a disposable active tab. Simulate Chrome withholding the
+// private Window object when the extension has no permission to inspect private tabs.
+async function popupFixture(change = {}) {
+  const fields = Object.fromEntries([...read('popup.html').matchAll(/id="(\w+)"/g)]
+    .map(([, id]) => [id, { textContent: '', disabled: true }]))
+  const tab = { id: 7, active: true, incognito: false, status: 'loading', url: 'https://fixture.invalid/',
+    pendingUrl: 'https://fixture.invalid/next', ...change }
+  const opened = []
+  class HTMLAnchorElement {}
+  const link = Object.assign(new HTMLAnchorElement(), {
+    href: tab.pendingUrl, hasAttribute: name => name === 'href', getBoundingClientRect: rect,
+  })
+  const page = { HTMLAnchorElement, document: { activeElement: link }, innerHeight: 480, innerWidth: 640 }
+  const chrome = {
+    tabs: { query: async () => [tab], get: async id => id === tab.id ? tab : undefined },
+    windows: { async create({ incognito, url }) { opened.push({ incognito, url }) } },
+    scripting: { async executeScript({ target, func, args }) {
+      if (func.name === 'inspectPage') return [{ documentId: 'doc', result: { loaded: 1, pending: 0, broken: 0 } }]
+      if (target.tabId !== tab.id || target.documentIds?.[0] !== 'doc') throw Error('wrong target')
+      return [{ documentId: 'doc', result: vm.runInNewContext(`(${func})(url)`, { ...page, url: args[0] }) }]
+    } },
+  }
+  const window = { close() { this.closed = true } }
+  await vm.runInNewContext(read('popup.js'), { chrome, URL, window, clearTimeout, inspectPage() {},
+    document: { getElementById: key => fields[key], querySelectorAll: () => Object.values(fields) } })
+  return { fields, tab, opened, link, chrome, page, window }
+}
+
+test('pending navigation recovery opens one confirmed link only on a user click', async () => {
+  const { fields, tab, opened, window } = await popupFixture()
+  assert.equal(fields.pending.hidden, false)
+  assert.equal(fields.private.disabled, false)
+  assert.equal(fields.destination.textContent, tab.pendingUrl)
+  assert.deepEqual(opened, [])
+  const action = fields.private.onclick()
+  assert.equal(fields.private.disabled, true)
+  assert.equal(fields.private.onclick, null)
+  await action
+  assert.deepEqual(opened, [{ url: 'https://fixture.invalid/next', incognito: true }])
+  assert.ok(window.closed)
+  assert.equal(fields.destination.textContent, '')
+})
+
+test('never offer credentials, cross-origin, query, fragment, private or inactive navigations', async () => {
+  const site = 'https://fixture.invalid/'
+  for (const change of [
+    { active: false }, { incognito: true }, { status: 'complete' }, { pendingUrl: undefined }, { url: undefined },
+    { url: 'https://name@fixture.invalid/' }, { url: 'http://fixture.invalid/', pendingUrl: 'http://fixture.invalid/next' },
+    ...['about:blank', 'javascript:void(0)', 'invalid', 'https://fixture.invalid.other/next',
+      'https://name@fixture.invalid/next', 'https://fixture.invalid:8443/next', site, site + 'next?',
+      site + 'next#', site + 'next?private', site + 'next#secret', site + 'a'.repeat(180)].map(pendingUrl => ({ pendingUrl })),
+  ]) {
+    const { fields, opened } = await popupFixture(change)
+    assert.equal(fields.pending.hidden, true)
+    assert.equal(fields.private.disabled, true)
+    assert.equal(fields.destination.textContent, '')
+    assert.equal(fields.reload.disabled, false)
+    assert.deepEqual(opened, [])
+  }
+})
+
+test('recheck document, tab and visible focused link before opening, with no normal-window fallback', async () => {
+  for (const mutate of [
+    ({ tab }) => { tab.pendingUrl += '-other' }, ({ tab }) => { tab.status = 'complete' },
+    ({ tab }) => { tab.active = false }, ({ link }) => { link.href += '-other' },
+    ({ link }) => { link.hasAttribute = () => true }, ({ link }) => { link.target = '_blank' },
+    ({ link }) => { link.checkVisibility = () => false }, ({ link }) => { link.getBoundingClientRect = () => ({ ...rect(), top: 500 }) },
+    ({ page }) => { page.document.activeElement = {} },
+    ({ chrome }) => { chrome.scripting.executeScript = async () => [{ documentId: 'different', result: true }] },
+    ({ chrome }) => { chrome.scripting.executeScript = async () => { throw Error('gone') } },
+    ({ chrome, tab }) => { chrome.scripting.executeScript = async () => {
+      tab.pendingUrl = undefined
+      return [{ documentId: 'doc', result: true }]
+    } },
+    ({ chrome, opened }) => { chrome.windows.create = async opts => {
+      if (opts.incognito) throw Error('unavailable')
+      opened.push(opts)
+    } },
+  ]) {
+    const state = await popupFixture()
+    mutate(state)
+    await state.fields.private.onclick()
+    assert.deepEqual(state.opened, [])
+    assert.equal(state.fields.pending.hidden, true)
+    assert.equal(state.fields.check.disabled, false)
+    assert.ok(!state.window.closed)
+    assert.match(state.fields.message.textContent, /变化|无法/)
+  }
 })
 
 test('only visible failed HTTP images are retried, preserving original attributes and limiting work', () => {
