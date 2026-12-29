@@ -70,6 +70,18 @@ function responseInfo(raw) {
   }
 }
 
+function resumeRanges(offset, size, split) {
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(size) || offset <= 0 || offset >= size) {
+    throw Error('Invalid partial file size')
+  }
+  const length = Math.ceil((size - offset) / (split ? 4 : 1))
+  const ranges = []
+  for (let start = offset; start < size; start += length) {
+    ranges.push({ start, end: Math.min(start + length, size) - 1 })
+  }
+  return ranges
+}
+
 function validateRange(status, range, start, end, length, size = sample.size) {
   if (!Number.isInteger(start) || start < 0 || !Number.isInteger(end) || end < start || end >= size ||
       status !== '206' || range !== `bytes ${start}-${end}/${size}` || length !== end - start + 1) {
@@ -146,4 +158,4 @@ function videoTrials(mode) {
   })
 }
 
-module.exports = { sample, fixture, localProxy, verifyFile, summarize, responseInfo, validateRange, planTrials, loadOrder, videoTrials }
+module.exports = { sample, fixture, localProxy, verifyFile, summarize, responseInfo, resumeRanges, validateRange, planTrials, loadOrder, videoTrials }

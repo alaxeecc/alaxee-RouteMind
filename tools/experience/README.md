@@ -86,6 +86,16 @@ node tools/experience/resume.cjs interrupt google
 node tools/experience/resume.cjs interrupt aliyun
 ```
 
+`range` 模式固定从 4 MiB 处续传，适合比较请求数。第三个参数默认 `single`，只请求剩余区间一次。显式选择 `split` 才将剩余数据分成最多四段并行请求。每个请求限时 55 秒，不重试，沿用首段的 `If-Range`。所有区间都通过校验后按偏移拼接，再校验整包。任一请求失败都计为本次失败。失败时 `received` 和 `http` 对应按偏移排序的首个 curl 错误。测试结束删除临时文件，不修改 IDM、浏览器或面板设置。
+
+```powershell
+node tools/experience/resume.cjs range aliyun single
+```
+
+```powershell
+node tools/experience/resume.cjs range aliyun split
+```
+
 ### 网页和视频
 
 页面实验在 GitHub、维基共享资源和百度各做三次，轮换顺序。记录毫秒级首字节、绘制、长任务和资源时序，首屏图片计数只覆盖视口内的 `img` 元素。空值代表观察窗口内未测得。脚本不记录访问内容。
