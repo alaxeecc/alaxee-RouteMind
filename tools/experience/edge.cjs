@@ -2,6 +2,7 @@
 const { chromium } = require('playwright-core')
 const { setTimeout: wait } = require('node:timers/promises')
 const { sample, localProxy, verifyFile, summarize, planTrials } = require('./checks.cjs')
+const { withDownload } = require('./load.cjs')
 
 const seconds = ms => Math.round(ms) / 1000
 
@@ -32,13 +33,20 @@ async function browse(browser, port) {
     stage = 'link'
     const link = page.locator('a[href="/models"]:visible').first()
     await link.waitFor({ timeout: 3000 })
-    // Keep only the target document's status, not URLs or page content.
-    page.on('response', res => {
-      if (res.request().isNavigationRequest() && res.frame() === page.mainFrame() &&
-          new URL(res.url()).pathname === '/models') out.modelsHttp = res.status()
-    })
+    // click() waits for navigation too. Separate a blocked link from a pending document.
     stage = 'click'
     const click = performance.now()
+    const target = req => req.isNavigationRequest() && new URL(req.url()).pathname === '/models' &&
+      req.frame() === page.mainFrame()
+    page.on('request', req => {
+      if (target(req)) out.modelsRequest = seconds(performance.now() - click)
+    })
+    page.on('response', res => {
+      if (target(res.request())) {
+        out.modelsHttp = res.status()
+        out.modelsResponse = seconds(performance.now() - click)
+      }
+    })
     await link.click({ timeout: 10000 })
     stage = 'navigation'
     await page.waitForURL('**/models*', { waitUntil: 'commit', timeout: 10000 })
@@ -80,9 +88,12 @@ async function download(page) {
   }
 }
 
-async function trial(browser, { mode, path }) {
+async function trial(browser, { mode, path, paired }) {
   const daily = process.env.LAB_D
-  if (mode === 'web') return { web: await browse(browser, daily) }
+  if (mode === 'web') {
+    const visit = async () => ({ web: await browse(browser, daily) })
+    return paired ? withDownload(visit) : visit()
+  }
   const ctx = await browser.newContext({ proxy: localProxy(process.env[`LAB_${path}`]), acceptDownloads: true })
   try {
     const page = await ctx.newPage()

@@ -1,9 +1,4 @@
-"""RouteMind PowerShell-only desktop companion.
-
-This panel manages the local helper and the opt-in PowerShell profile block.
-It deliberately has no Clash override, DNS, Smart, IDM, browser, probe, or
-diagnostic code path.
-"""
+"""Manage the PowerShell helper and export the optional current-tab extension."""
 
 from __future__ import annotations
 
@@ -15,7 +10,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 
 import shell_integration
 import updater
@@ -24,9 +19,31 @@ import updater
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "RouteMind"
 HELPER = Path(__file__).with_name("routemind-helper.exe")
 INSTALLED = DATA / HELPER.name
-VERSION = "26.7"
+VERSION = "26.8"
+WEB_FILES = ('manifest.json', 'popup.html', 'popup.css', 'page.js', 'popup.js')
 BG, INK, MUTED, TEAL = "#f3f6fa", "#142c43", "#536980", "#006f68"
 FONT = "Microsoft YaHei UI"
+
+
+def export_web_extension(parent: Path) -> Path:
+    """Create a persistent unpacked extension outside the one-file bundle."""
+    source = Path(__file__).with_name('browser')
+    files = {name: (source / name).read_bytes() for name in WEB_FILES}
+    destination = parent / f'RouteMind-Web-{VERSION}'
+    destination.mkdir()  # Never replace another directory or merge with its contents.
+    created = []
+    try:
+        for name, contents in files.items():
+            target = destination / name
+            with target.open('xb') as stream:
+                created.append(target)
+                stream.write(contents)
+    except OSError:
+        for target in created:
+            target.unlink(missing_ok=True)
+        destination.rmdir()
+        raise
+    return destination
 
 
 def installed() -> str:
@@ -93,9 +110,9 @@ def button(parent, text, action, primary=False):
 class Panel(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("RouteMind · PowerShell 代理")
-        self.geometry("720x470")
-        self.minsize(640, 400)
+        self.title("RouteMind · 会话代理与网页助手")
+        self.geometry("760x510")
+        self.minsize(700, 460)
         self.configure(bg=BG, padx=24, pady=18)
         self.option_add("*Font", (FONT, 10))
         self.manager = None
@@ -108,6 +125,7 @@ class Panel(tk.Tk):
         self.connection.pack(side="left", padx=16)
         button(top, "立即刷新", self.refresh, True)
         button(top, "助手管理", self.manage)
+        button(top, "网页助手", self.web_assistant)
 
         banner = tk.Frame(self, bg="#10354a", padx=20, pady=16)
         banner.pack(fill="x", pady=18)
@@ -189,6 +207,39 @@ class Panel(tk.Tk):
         except shell_integration.ShellIntegrationError as error:
             messagebox.showerror("PowerShell 代理配置失败", str(error), parent=self)
 
+    def web_assistant(self):
+        win = tk.Toplevel(self, bg=BG, padx=22, pady=18)
+        win.title('网页助手 · Edge / Chrome')
+        win.transient(self)
+        win.resizable(False, False)
+        label(win, '网页、图片与视频', 14, TEAL, True).pack(fill='x')
+        for line in (
+            '点击浏览器工具栏的 RouteMind，检查当前页、重试失败图片，或让视频暂停缓冲后续播。',
+            '1. 导出到长期保留的文件夹。扩展独立运行，无需启动 PowerShell 助手。',
+            '2. 在浏览器地址栏打开 edge://extensions 或 chrome://extensions。',
+            '3. 开启开发者模式，点击「加载解压缩的扩展」，选择导出的文件夹。',
+            '只在点击时访问当前网页。如需停用，在扩展管理页关闭或移除即可。',
+        ):
+            label(win, line, fg=MUTED, wraplength=490, justify='left').pack(fill='x', pady=6)
+        actions = tk.Frame(win, bg=BG)
+        actions.pack(fill='x', pady=(12, 0))
+        button(actions, '导出网页助手…', lambda: self.export_browser(win), True)
+        button(actions, '关闭', win.destroy)
+        win.grab_set()
+
+    def export_browser(self, win):
+        parent = filedialog.askdirectory(parent=win, title='选择保存网页助手的位置', mustexist=True)
+        if not parent:
+            return
+        try:
+            folder = export_web_extension(Path(parent))
+        except FileExistsError:
+            messagebox.showerror('未导出', '目标已存在。请选择其他位置，原文件已保留。', parent=win)
+        except OSError as error:
+            messagebox.showerror('导出失败', str(error), parent=win)
+        else:
+            messagebox.showinfo('已导出网页助手', f'在浏览器扩展管理页加载此文件夹：\n{folder}\n\n使用期间请保留此文件夹。', parent=win)
+
     def manage(self):
         if self.manager and self.manager.winfo_exists():
             self.manager.lift()
@@ -200,7 +251,7 @@ class Panel(tk.Tk):
         label(win, f"PowerShell 助手：{installed() or '未安装'}", 14, TEAL, True).pack(fill="x")
         label(win, "RouteMind 不再提供网络规则、DNS、测速、下载池、浏览器规则或 IDM 管理。",
               fg=MUTED, wraplength=560, justify="left").pack(fill="x", pady=10)
-        label(win, "仅保留：读取当前代理端口、复制会话命令、启用/撤销 PowerShell profile。",
+        label(win, "此处管理 PowerShell 会话代理。网页助手可从主面板单独导出。",
               fg=MUTED, wraplength=560, justify="left").pack(fill="x", pady=(0, 12))
         line = tk.Frame(win, bg=BG)
         line.pack(fill="x", pady=5)

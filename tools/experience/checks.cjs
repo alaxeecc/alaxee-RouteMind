@@ -68,8 +68,12 @@ function validateRange(status, range, start, end, length) {
 // Rotate the entry order and alternate which workload starts each round.
 function planTrials(scenario, paths, env) {
   localProxy(env.LAB_D)
+  if (scenario === 'load' && !paths.length) {
+    return [1, 2, 3].flatMap(round => loadOrder(round).map(paired =>
+      ({ mode: 'web', path: 'D', parallel: false, round, paired })))
+  }
   if (!paths.length || !['solo', 'paired', 'web', 'compare', 'routes'].includes(scenario)) {
-    throw Error('Expected solo, paired, web, compare or routes and at least one entry')
+    throw Error('Expected load alone, or solo, paired, web, compare or routes with entries')
   }
   const ports = new Set()
   for (const path of new Set(['D', ...paths])) {
@@ -103,13 +107,26 @@ function planTrials(scenario, paths, env) {
     [first, !first].map(parallel => ({ mode, path, parallel, round: i + 1 })))))
 }
 
+// Reverse the middle pair; finish with the original workload.
+function loadOrder(round) {
+  return round === 2 ? [false, true] : [true, false]
+}
+
 function videoTrials(mode) {
   if (mode === 'smoke') return [{ round: 1, segments: 2, maxSeconds: 25, readAhead: 12 }]
-  if (!['baseline', 'compare'].includes(mode)) throw Error('Expected baseline, smoke or compare')
+  if (mode === 'long') return [{ round: 1, height: 1080, segments: 75, maxSeconds: 360, readAhead: 12 }]
+  if (mode === 'load' || mode === 'quality') {
+    return [1, 2, 3].flatMap(round => loadOrder(round).map(alternate => ({
+      round, segments: 15, maxSeconds: 90, readAhead: 12,
+      paired: mode === 'load' && alternate,
+      height: mode === 'quality' && alternate ? 720 : 1080,
+    })))
+  }
+  if (!['baseline', 'compare'].includes(mode)) throw Error('Expected baseline, smoke, compare, load, quality or long')
   return [1, 2, 3].flatMap(round => {
     const thresholds = mode === 'baseline' ? [12] : round === 2 ? [12, 24] : [24, 12]
     return thresholds.map(readAhead => ({ round, segments: 30, maxSeconds: 165, readAhead }))
   })
 }
 
-module.exports = { sample, localProxy, verifyFile, summarize, responseInfo, validateRange, planTrials, videoTrials }
+module.exports = { sample, localProxy, verifyFile, summarize, responseInfo, validateRange, planTrials, loadOrder, videoTrials }

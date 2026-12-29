@@ -96,4 +96,34 @@ node tools/experience/video.cjs
 node tools/experience/video.cjs compare
 ```
 
+## 网页、图片和 1080p 复测
+
+沿用 `LAB_D`。`load` 各做三对（并行/单独、单独/并行、并行/单独）。并行时 curl 以 256 KiB/s 上限接收同一公开文件，完成后校验再继续，每次实验最多三份，页面或播放结束即中止，不保存文件。`load.bytes` 是实际读入量，`completed` 只计完整校验通过的文件，`maxGapMs` 包括开始和结束时的空档。若 `failed`、无数据或空档过长，单列该轮，不能当作持续下载。该负载不代表带宽跑满或 IDM。
+
+逐条按需执行，不同时运行。`web` 轮换三站；前 8 秒未测得 LCP、未发现视口图片或图片未全部加载时，约 15 秒再取一次 `late` 快照，不替换原结果。`loaded`、`pending`、`broken` 分列；不含 CSS 背景图。`edge` 记录 Models 主文档请求和响应相对点击的秒数（`modelsRequest`、`modelsResponse`），未观测到的事件不填；浏览器报告发起请求不等于服务器已收到。
+
+```powershell
+node tools/experience/web.cjs load
+```
+
+```powershell
+node tools/experience/edge.cjs load
+```
+
+`video` 的 `load` 和 `long` 使用同一 Akamai 1080p 纯视频轨，预读阈值 12 秒。`load` 每次 60 秒、限时 90 秒；`long` 只单独连续播放一次 300 秒、限时 360 秒。两项合计按标称码率估计约 660 MB 视频流量，另计并行下载和传输开销。`slowSegments` 是下载超过 4 秒的媒体段数，不等同于实际卡顿，实际等待看 `stallMs`。首帧、分辨率、播完、丢帧分别检查。
+
+```powershell
+node tools/experience/video.cjs load
+```
+
+```powershell
+node tools/experience/video.cjs long
+```
+
+仅在需要验证降低清晰度能否缓解卡顿时，执行 `quality`。不做并行下载，取同一视频前 60 秒，交替比较 720p 和 1080p 各三次，约 270 MB。`targetHeight` 是计划高度，`height` 是实际视频高度，不符不算成功。不改变日常播放器设置。
+
+```powershell
+node tools/experience/video.cjs quality
+```
+
 结束时关闭测试窗口即可清除其环境变量。验收规则见[体验优化方案](../../docs/EXPERIENCE_PLAN.md)。

@@ -1,7 +1,7 @@
 {
   "private": true,
   "scripts": {
-    "test": "node --test checks.test.cjs"
+    "test": "node --test checks.test.cjs browser.test.cjs"
   },
   "dependencies": {
     "playwright-core": "1.57.0"

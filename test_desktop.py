@@ -1,8 +1,44 @@
 """Exercise desktop status without starting Tk, a helper, or the installed application."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 import desktop
+
+
+class WebExtensionTests(unittest.TestCase):
+    def test_export_matches_bundle_and_does_not_overwrite(self):
+        with TemporaryDirectory() as root:
+            parent = Path(root)
+            folder = desktop.export_web_extension(parent)
+            manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
+            self.assertEqual(manifest['version'], desktop.VERSION)
+            self.assertCountEqual([p.name for p in folder.iterdir()], desktop.WEB_FILES)
+            for file in folder.iterdir():
+                self.assertEqual(file.read_bytes(), Path(__file__).with_name('browser').joinpath(file.name).read_bytes())
+            (folder / 'page.js').write_bytes(b'user data')
+            with self.assertRaises(FileExistsError):
+                desktop.export_web_extension(parent)
+            self.assertEqual((folder / 'page.js').read_bytes(), b'user data')
+
+    def test_interrupted_export_cleans_only_its_own_files(self):
+        original = Path.open
+        def fail(path, mode='r', *args, **kwargs):
+            if mode == 'xb' and path.name == 'popup.css':
+                raise OSError('disk full')
+            return original(path, mode, *args, **kwargs)
+        with TemporaryDirectory() as root, patch.object(Path, 'open', fail):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                desktop.export_web_extension(Path(root))
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    def test_cancel_export_leaves_disk_untouched(self):
+        with patch.object(desktop.filedialog, 'askdirectory', return_value=''), \
+                patch.object(desktop, 'export_web_extension') as export:
+            desktop.Panel.export_browser(Mock(), Mock())
+            export.assert_not_called()
 
 
 class DesktopStatusTests(unittest.TestCase):
