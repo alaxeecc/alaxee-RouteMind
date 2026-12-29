@@ -76,8 +76,8 @@ func newStreamCtl(desc string, open func(context.Context) (io.ReadWriteCloser, e
 	return &Ctl{base: "http://mihomo", rt: rt, openFn: open, Desc: desc}
 }
 
-func (c *Ctl) do(method, path string, out any) error {
-	req, err := http.NewRequest(method, c.base+path, nil)
+func (c *Ctl) do(ctx context.Context, method, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, nil)
 	if err != nil {
 		return err
 	}
@@ -102,16 +102,16 @@ func (c *Ctl) Version() (string, error) {
 	var v struct {
 		Version string `json:"version"`
 	}
-	err := c.do(http.MethodGet, "/version", &v)
+	err := c.do(context.Background(), http.MethodGet, "/version", &v)
 	return v.Version, err
 }
 
-func (c *Ctl) LocalProxyPorts() (ProxyPorts, error) {
+func (c *Ctl) LocalProxyPorts(ctx context.Context) (ProxyPorts, error) {
 	var v struct {
 		MixedPort int `json:"mixed-port"`
 		HTTPPort  int `json:"port"`
 	}
-	if err := c.do(http.MethodGet, "/configs", &v); err != nil {
+	if err := c.do(ctx, http.MethodGet, "/configs", &v); err != nil {
 		return ProxyPorts{}, err
 	}
 	if v.MixedPort < 0 || v.MixedPort > math.MaxUint16 || v.HTTPPort < 0 || v.HTTPPort > math.MaxUint16 {

@@ -81,7 +81,7 @@ func TestLocalProxyPortsPrefersMixedAndFallsBackToHTTP(t *testing.T) {
 				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer server.Close()
-			got, err := newHTTPCtl(server.URL, "").LocalProxyPorts()
+			got, err := newHTTPCtl(server.URL, "").LocalProxyPorts(context.Background())
 			if (err != nil) != tc.bad || (!tc.bad && got != tc.want) {
 				t.Fatalf("LocalProxyPorts() = %+v, %v; want %+v, bad=%v", got, err, tc.want, tc.bad)
 			}
@@ -185,6 +185,72 @@ func TestShellPortRediscoversReplacedController(t *testing.T) {
 	second.Close()
 	check(503, "", 3)
 	check(503, "", 3)
+}
+
+func TestShellPortCanReplaceUnresponsiveControllerWithinProfileTimeout(t *testing.T) {
+	var firstRequest atomic.Bool
+	stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !firstRequest.Swap(true) {
+			_, _ = io.WriteString(w, `{"mixed-port":17001}`)
+			return
+		}
+		// The stale listener still accepts connections but no longer answers.
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer stale.Close()
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"port":17002}`)
+	}))
+	defer healthy.Close()
+	discoveries := 0
+	read := proxyPortReader(func() (*Ctl, error) {
+		discoveries++
+		if discoveries == 1 {
+			return newHTTPCtl(stale.URL, ""), nil
+		}
+		return newHTTPCtl(healthy.URL, ""), nil
+	})
+	if ports, err := read(); err != nil || ports.MixedPort != 17001 {
+		t.Fatalf("initial controller: %+v, %v", ports, err)
+	}
+	start := time.Now()
+	ports, err := read()
+	elapsed := time.Since(start)
+	if err != nil || ports.HTTPPort != 17002 || elapsed >= 900*time.Millisecond {
+		t.Fatalf("replacement took %s (profile timeout 900ms): %+v, %v", elapsed, ports, err)
+	}
+	t.Logf("recovered in %s", elapsed)
+}
+
+func TestShellPortCancelsStalledPipeRead(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	blocked := newStreamCtl("fixture", func(context.Context) (io.ReadWriteCloser, error) {
+		return client, nil
+	})
+	// Accept the request but never send the response headers.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(io.Discard, server)
+	}()
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := blocked.LocalProxyPorts(ctx); err == nil {
+		t.Fatal("accepted a stalled pipe")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("connection was not closed")
+	}
+	if elapsed := time.Since(start); elapsed >= 900*time.Millisecond {
+		t.Fatalf("pipe read exceeded profile timeout: %s", elapsed)
+	}
 }
 
 func TestShellPortReadsCurrentPortEveryTime(t *testing.T) {

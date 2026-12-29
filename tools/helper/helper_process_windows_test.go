@@ -168,7 +168,7 @@ func TestHelperProcesses(t *testing.T) {
 		first.Close()
 		check(http.StatusOK, "17002")
 		if err := waitForPreviousRun(pid, mutexName, time.Second); err != nil {
-			t.Fatal("core restart interrupted the assistant process:", err)
+			t.Fatal("core restart interrupted the helper process:", err)
 		}
 	})
 

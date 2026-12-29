@@ -74,7 +74,12 @@ func proxyPortReader(discover func() (*Ctl, error)) func() (ProxyPorts, error) {
 		ctl := current
 		mu.Unlock()
 		if ctl != nil {
-			if ports, err := ctl.LocalProxyPorts(); err == nil {
+			// Reserve time in the 900 ms profile window for rediscovery. A
+			// freshly discovered controller still gets the normal read timeout.
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			ports, err := ctl.LocalProxyPorts(ctx)
+			cancel()
+			if err == nil {
 				return ports, nil
 			}
 		}
@@ -82,7 +87,7 @@ func proxyPortReader(discover func() (*Ctl, error)) func() (ProxyPorts, error) {
 		if err != nil {
 			return ProxyPorts{}, err
 		}
-		return replacement.LocalProxyPorts()
+		return replacement.LocalProxyPorts(context.Background())
 	}
 }
 
