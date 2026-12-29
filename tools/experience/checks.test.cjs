@@ -105,6 +105,55 @@ test('protocol observations require main document responses and omit connection 
   assert.deepEqual(out, { homeProtocol: 'h2' })
 })
 
+test('stream diagnostics keep the original load pairs and never accept other paths', () => {
+  const env = { LAB_D: '7890' }
+  assert.deepEqual(planTrials('streams', [], env), planTrials('load', [], env).map(t => ({ ...t, streams: true })))
+  assert.throws(() => planTrials('streams', ['A'], env))
+  assert.throws(() => planTrials('streams', [], {}))
+})
+
+test('HTTP/2 diagnostics require a unique stream and never return raw trace fields', async () => {
+  const { startTrace } = require('./streams.cjs')
+  const { EventEmitter } = require('node:events')
+  const event = (name, time, id, params = {}, created = 1) => ({
+    cat: 'netlog', name, ts: time * 1000, pid: 7, id2: { local: id },
+    args: { params: { source_start_time: created, headers: ['private'], ...params } },
+  })
+  const bind = event('HTTP_STREAM_REQUEST_BOUND_TO_JOB', 4, 'req', { source_dependency: { id: 8 } })
+  const sent = event('HTTP2_SESSION_SEND_HEADERS', 6, 'session', { source_dependency: { id: 8 }, stream_id: 3 })
+  const reply = event('HTTP2_SESSION_RECV_HEADERS', 325, 'session', { stream_id: 3 })
+  const rows = [
+    event('URL_REQUEST_START_JOB', 0, 'req', { url: 'https://huggingface.co/models' }),
+    event('HTTP_STREAM_REQUEST_BOUND_TO_JOB', 2, 'req', { source_dependency: { id: 6 } }, 9),
+    bind, event('HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS', 5, 'req'), sent,
+    event('HTTP2_SESSION_RECV_HEADERS', 8, 'session', { stream_id: 3 }, 9),
+    event('HTTP2_SESSION_RECV_DATA', 10, 'session', { stream_id: 5 }),
+  ]
+  async function run(value, lost = false) {
+    const session = new EventEmitter()
+    session.detach = async () => { session.closed = true }
+    session.send = async method => {
+      if (method !== 'Tracing.end') return
+      session.emit('Tracing.dataCollected', { value })
+      session.emit('Tracing.tracingComplete', { dataLossOccurred: lost })
+    }
+    const stop = await startTrace({ newBrowserCDPSession: async () => session })
+    const result = await stop()
+    assert.ok(session.closed)
+    assert.doesNotMatch(JSON.stringify(result), /private|https|"req"|"session"/)
+    return result
+  }
+  const pending = await run(rows)
+  assert.equal(pending.state, 'matched')
+  assert.equal(pending.sendMs, 6)
+  assert.equal(pending.replyMs, undefined)
+  assert.equal(pending.otherFramesWhileWaiting, 1)
+  assert.equal((await run([...rows, reply])).replyMs, 325)
+  assert.equal((await run([...rows, sent])).state, 'unmatched')
+  assert.equal((await run([...rows, bind])).state, 'unmatched')
+  assert.equal((await run(rows, true)).state, 'incomplete')
+})
+
 test('protocol pairs keep the entry and workload fixed, ending on defaults', () => {
   const trials = planTrials('protocol', [], { LAB_D: '7890' })
   assert.throws(() => planTrials('protocol', ['D'], { LAB_D: '7890' }))

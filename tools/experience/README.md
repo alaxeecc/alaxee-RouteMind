@@ -151,6 +151,16 @@ node tools/experience/web.cjs load
 node tools/experience/edge.cjs load
 ```
 
+### 导航连接诊断
+
+```powershell
+node tools/experience/edge.cjs streams
+```
+
+只在新建的隔离 Edge 进程中运行，使用 `load` 的三对顺序、入口和点击时限。通过 CDP 在内存中处理浏览器网络事件，不输出原始事件、请求头、地址、连接或流标识。不要接入个人浏览器。跟踪有开销，和普通验收分开统计。
+
+`web.stream.state` 为 `matched` 时，固定目标请求唯一关联到 HTTP/2 发送事件。`sendMs` 和 `replyMs` 从浏览器网络栈开始处理该请求起算，分别对应发送和收到响应头的事件。`sameHomeSession` 仅在首页也能唯一关联时出现。`lastInboundBeforeSendMs` 可为负数。`otherFramesWhileWaiting` 统计等待期间同一连接上其他流返回的响应头和数据帧。`unmatched` 表示关联不唯一或缺少事件，`incomplete` 表示跟踪不完整。缺少返回事件不能证明服务器没收到请求。
+
 ### 导航协议对照
 
 ```powershell

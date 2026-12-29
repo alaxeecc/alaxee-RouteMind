@@ -102,12 +102,15 @@ function planTrials(scenario, paths, env) {
       loadOrder(round).map(disableHttp2 =>
         ({ mode: 'web', path: 'D', parallel: false, round, paired, disableHttp2 }))))
   }
+  if (scenario === 'streams' && !paths.length) {
+    return planTrials('load', [], env).map(trial => ({ ...trial, streams: true }))
+  }
   if (scenario === 'load' && !paths.length) {
     return [1, 2, 3].flatMap(round => loadOrder(round).map(paired =>
       ({ mode: 'web', path: 'D', parallel: false, round, paired })))
   }
   if (!paths.length || !['solo', 'paired', 'web', 'compare', 'routes'].includes(scenario)) {
-    throw Error('Expected load, protocol or large alone, or solo, paired, web, compare or routes with entries')
+    throw Error('Expected load, streams, protocol or large alone, or solo, paired, web, compare or routes with entries')
   }
   const ports = new Set()
   for (const path of new Set(['D', ...paths])) {

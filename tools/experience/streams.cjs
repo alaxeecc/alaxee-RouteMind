@@ -1,0 +1,102 @@
+// Only for a fresh Edge process running the public Models test. Never write a trace.
+const { once } = require('node:events')
+
+const home = 'https://huggingface.co/'
+const models = home + 'models'
+const events = new Set([
+  'URL_REQUEST_START_JOB', 'HTTP_STREAM_REQUEST_BOUND_TO_JOB',
+  'HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS', 'HTTP2_SESSION_SEND_HEADERS',
+  'HTTP2_SESSION_RECV_HEADERS', 'HTTP2_SESSION_RECV_DATA', 'HTTP2_SESSION_RECV_RST_STREAM',
+  'HTTP2_SESSION_SEND_RST_STREAM', 'HTTP2_SESSION_CLOSE', 'HTTP2_SESSION_RECV_GOAWAY',
+])
+
+// Discard headers, URLs, socket addresses and unrelated events at ingestion.
+function select(event) {
+  if (event.cat !== 'netlog' || !events.has(event.name)) return
+  const p = event.args?.params
+  if (!p) return
+  const name = event.name
+  let document
+  if (name === 'URL_REQUEST_START_JOB') {
+    if (p.url !== home && p.url !== models) return
+    document = p.url === home ? 'home' : 'models'
+  }
+  return {
+    name, document, time: event.ts, process: event.pid, id: event.id2?.local,
+    created: p.source_start_time, job: p.source_dependency?.id, stream: p.stream_id,
+    error: Number.isInteger(p.net_error) ? p.net_error : undefined,
+  }
+}
+
+// Local IDs can be reused. Bind the URL request to a stream job and then to
+// exactly one HEADERS event. Never select the nearest event by timestamp.
+function sameSource(a, b) {
+  return a.process === b.process && a.id === b.id && a.created === b.created
+}
+
+function match(rows, document) {
+  const starts = rows.filter(e => e.document === document)
+  const start = starts[0]
+  if (starts.length !== 1 || !start.id || start.created == null || start.process == null) return
+  const own = rows.filter(e => sameSource(e, start) && e.time >= start.time)
+  const jobs = own.filter(e => e.name === 'HTTP_STREAM_REQUEST_BOUND_TO_JOB')
+  const writes = own.filter(e => e.name === 'HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS')
+  if (jobs.length !== 1 || jobs[0].job == null || writes.length !== 1) return
+  const sends = rows.filter(e => e.name === 'HTTP2_SESSION_SEND_HEADERS' &&
+    e.process === start.process && e.job === jobs[0].job && e.time >= jobs[0].time)
+  const sent = sends[0]
+  if (sends.length !== 1 || !sent.id || sent.created == null || !Number.isInteger(sent.stream)) return
+  return { start, sent }
+}
+
+function summarize(rows, lost) {
+  if (lost !== false) return { state: 'incomplete' }
+  const target = match(rows, 'models')
+  if (!target) return { state: 'unmatched' }
+  const { start, sent } = target
+  const first = match(rows, 'home')
+  const session = rows.filter(e => sameSource(e, sent)).sort((a, b) => a.time - b.time)
+  const after = session.filter(e => e.time >= sent.time)
+  const incoming = e => e.name === 'HTTP2_SESSION_RECV_HEADERS' || e.name === 'HTTP2_SESSION_RECV_DATA'
+  const previous = session.filter(e => e.time < sent.time && incoming(e)).at(-1)
+  const reply = after.find(e => e.stream === sent.stream && e.name === 'HTTP2_SESSION_RECV_HEADERS')
+  const reset = after.find(e => e.stream === sent.stream && e.name.endsWith('_RST_STREAM'))
+  const close = after.find(e => e.name === 'HTTP2_SESSION_CLOSE')
+  const other = after.filter(e => e.stream !== sent.stream && incoming(e) && (!reply || e.time < reply.time))
+  const ms = e => e && Math.round((e.time - start.time) / 1000)
+  return {
+    state: 'matched', sameHomeSession: first && sameSource(first.sent, sent),
+    sendMs: ms(sent), replyMs: ms(reply), lastInboundBeforeSendMs: ms(previous),
+    otherFramesWhileWaiting: other.length, lastOtherMs: ms(other.at(-1)),
+    resetMs: ms(reset), closeMs: ms(close), closeError: close?.error,
+    goAwayMs: ms(after.find(e => e.name === 'HTTP2_SESSION_RECV_GOAWAY')),
+  }
+}
+
+async function startTrace(browser) {
+  const session = await browser.newBrowserCDPSession()
+  const rows = []
+  session.on('Tracing.dataCollected', ({ value }) => {
+    for (const event of value) {
+      const row = select(event)
+      if (row) rows.push(row)
+    }
+  })
+  try {
+    await session.send('Tracing.start', { categories: '-*,netlog', transferMode: 'ReportEvents' })
+  } catch {
+    await session.detach()
+    return async () => ({ state: 'incomplete' })
+  }
+  return async () => {
+    try {
+      const done = once(session, 'Tracing.tracingComplete', { signal: AbortSignal.timeout(10000) })
+      const [[result]] = await Promise.all([done, session.send('Tracing.end')])
+      return summarize(rows, result.dataLossOccurred)
+    } finally {
+      await session.detach()
+    }
+  }
+}
+
+module.exports = { startTrace }

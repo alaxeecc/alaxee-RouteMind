@@ -30,13 +30,14 @@ async function observeProtocol(ctx, page, out) {
   await session.send('Network.enable')
 }
 
-async function browse(browser, port, protocols = false) {
+async function browse(browser, port, protocols = false, streams = false) {
   const ctx = await browser.newContext({ proxy: localProxy(port), viewport: { width: 1440, height: 900 } })
   const out = { errors: 0, aborted: 0, lcp: null }
-  let stage = 'setup'
+  let stage = 'setup', stopTrace
   try {
     const page = await ctx.newPage()
-    if (protocols) await observeProtocol(ctx, page, out)
+    if (protocols || streams) await observeProtocol(ctx, page, out)
+    if (streams) stopTrace = await require('./streams.cjs').startTrace(browser)
     const tracked = req => ['image', 'xhr', 'fetch', 'stylesheet', 'script', 'font'].includes(req.resourceType())
     page.on('requestfailed', req => {
       if (!tracked(req)) return
@@ -52,7 +53,7 @@ async function browse(browser, port, protocols = false) {
     const start = performance.now()
     const response = await page.goto('https://huggingface.co/', { waitUntil: 'commit', timeout: 8000 })
     out.http = response.status()
-    if (!response.ok()) return { ...out, failure: 'http', stage }
+    if (!response.ok()) return Object.assign(out, { failure: 'http', stage })
     await wait(Math.max(0, 8000 - (performance.now() - start)))
     out.lcp = await page.evaluate(() => window.lastLcp ? Math.round(window.lastLcp) / 1000 : null)
     stage = 'link'
@@ -63,6 +64,7 @@ async function browse(browser, port, protocols = false) {
     out.stage = stage
     out.failure = err.name
   } finally {
+    if (stopTrace) out.stream = await stopTrace().catch(() => ({ state: 'incomplete' }))
     await ctx.close()
   }
   return out
@@ -149,10 +151,10 @@ async function download(page, sample) {
   }
 }
 
-async function trial(browser, { mode, path, paired, source, disableHttp2 }) {
+async function trial(browser, { mode, path, paired, source, disableHttp2, streams }) {
   const daily = process.env.LAB_D
   if (mode === 'web') {
-    const visit = async () => ({ web: await browse(browser, daily, disableHttp2 !== undefined) })
+    const visit = async () => ({ web: await browse(browser, daily, disableHttp2 !== undefined, streams) })
     return paired ? withDownload(visit) : visit()
   }
   const ctx = await browser.newContext({ proxy: localProxy(process.env[`LAB_${path}`]), acceptDownloads: true })
