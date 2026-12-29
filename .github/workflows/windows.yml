@@ -25,6 +25,13 @@ jobs:
           python-version: '3.13'
       - run: go -C tools/helper test ./...
       - run: go -C tools/helper vet ./...
+      - name: Check experience tools offline
+        run: |
+          foreach ($script in Get-ChildItem tools/experience/*.cjs) {
+            node --check $script.FullName
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          node --test tools/experience/checks.test.cjs
       - run: python -m pip install pyinstaller
       - run: python -X utf8 -m unittest -v test_shell_integration.py test_updater.py
       - run: ./build.ps1 -Go go -Python python

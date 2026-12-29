@@ -1,0 +1,93 @@
+# 体验复测工具
+
+仅在开发机手动执行。工具独立于面板和后台助手。离线检查使用 Node.js 22 以上版本，不启动 Edge，不访问外网。
+
+```powershell
+npm test --prefix tools/experience
+```
+
+## 公开样本实验
+
+在线测试需要本机 Edge、Node.js 和支持 HTTPS 的本地 HTTP 代理。续传检查还需 curl。先安装锁定的浏览器驱动库。
+
+```powershell
+npm ci --prefix tools/experience --ignore-scripts --no-audit --no-fund
+```
+
+为当前测试窗口指定日常代理端口。若要对照固定路径，另备两个仅回环可用、已验证出口的隔离 HTTP 入口，分别设为 A、B。端口号不同并不能证明传输路径不同。A、B 标签只对本次实验有效。脚本不读取节点配置，不更改路由。
+
+```powershell
+$env:LAB_D = Read-Host '日常代理端口'
+```
+
+```powershell
+$env:LAB_A = Read-Host '隔离入口 A 端口'
+```
+
+```powershell
+$env:LAB_B = Read-Host '隔离入口 B 端口'
+```
+
+以下实验会向公开站点发起请求，消耗流量。逐项执行，避免不同实验互相争用带宽。单独测试日常入口时只传 D。每次下载约 11 MB，18 次完整传输约 200 MB，另计浏览、重试与协议开销。
+
+- `solo` 只下载。`paired` 开始下载约 1.2 秒后从日常入口打开 Hugging Face，观察首页约 8 秒并进入 Models。`web` 只浏览。浏览操作耗时包含导航和等待标题显示。
+- 文件固定为 Python 3.12.10 x64 嵌入包。下载后不执行，只核对 11,133,606 字节和官网 [Sigstore 摘要](https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip.sigstore)。30 秒计时从发起下载到校验完成。下载状态与网页状态分别记录。
+- Edge 下载每次使用新进程和上下文，关闭时清理临时文件。没有个人扩展或登录状态。`path` 只标识请求的入口。须另行核对传输路径和活跃连接，无法核实的轮次不能用于路径归因。
+- `routes` 依次轮换三个入口，每轮均测单独下载和同时浏览。三轮共 18 次。`compare D` 在同一入口交替使用默认参数和 `--enable-features=ParallelDownloading`，两种场景各三对，共 12 次。`parallel` 仅表示传入了参数，实际并发须另测。测试参数随临时进程退出而失效。
+- 每行输出一条 JSON，含分组统计。`ok` 需要限时内完成校验。`timeout`、`invalid`、`failed` 均计入总数。`medianSuccessSeconds` 仅统计成功耗时，全失败时为 `null`。脚本不重试，无法统计浏览器内部重试。若脚本非零退出，须检查缺失轮次并单列原因。
+
+```powershell
+node tools/experience/edge.cjs routes A B D
+```
+
+```powershell
+node tools/experience/edge.cjs compare D
+```
+
+独立复核时可手动指定顺序，例如仅浏览、同时浏览和单独下载。
+
+```powershell
+node tools/experience/edge.cjs web D D D
+```
+
+```powershell
+node tools/experience/edge.cjs paired A B D B D A D A B
+```
+
+```powershell
+node tools/experience/edge.cjs solo D B A B A D A D B
+```
+
+续传实验默认先取 4 MiB，再从偏移处取剩余数据。检查两次 HTTP 206 的区间、长度及拼接摘要。`interrupt` 以每秒 1 MiB 为上限发起整文件请求，6 秒时中断，读取实际文件长度后续传。两种模式都要求强 ETag 或有效的 Last-Modified 作为 If-Range。若首次请求没有收到有效数据，实验失败。实验只验证 curl 和公开源，无法覆盖 IDM 队列或崩溃恢复。
+
+```powershell
+node tools/experience/resume.cjs
+```
+
+```powershell
+node tools/experience/resume.cjs interrupt
+```
+
+页面实验在 GitHub、维基共享资源和百度各做三次，轮换顺序。记录毫秒级首字节、绘制、长任务和资源时序，首屏图片计数只覆盖视口内的 `img` 元素。空值代表观察窗口内未测得。脚本不记录访问内容。
+
+```powershell
+node tools/experience/web.cjs
+```
+
+`cache` 每轮在独立上下文先打开 GitHub 首页，再交替测试正常缓存和仅本页绕过 HTTP 缓存，三轮共九次。记录 `cacheHits`（资源时序中明确标记为缓存的条数）和 `lastBlocking`（已完成的阻塞渲染资源中最晚的结束时间）。空值可能来自资源尚未完成。复访共享该轮连接和网站状态，不可直接用来预测首次访问速度。
+
+```powershell
+node tools/experience/web.cjs cache
+```
+
+视频实验使用 Akamai DASH 测试流的 360p 纯视频轨道。`smoke` 播放约 8 秒。完整测试每次观察前 120 秒，共三次，限时每次 165 秒。统计首帧、首帧后等待与丢帧。结果仅适用于该码率和观察窗口。
+
+```powershell
+node tools/experience/video.cjs smoke
+```
+
+```powershell
+node tools/experience/video.cjs
+```
+
+结束时关闭测试窗口即可清除其环境变量。验收规则见[体验优化方案](../../docs/EXPERIENCE_PLAN.md)。
