@@ -1,6 +1,6 @@
 # RouteMind
 
-RouteMind 为 Windows PowerShell 5.1 和 PowerShell 7 提供会话代理命令和可撤销的 profile 自动接入。正式版为 **v26.6**。本分支的 **v26.7 候选版**修复助手状态误报和核心换址后的端口恢复，不接管下载或浏览器流量。
+RouteMind 为 Windows PowerShell 5.1 和 PowerShell 7 提供会话代理命令和可撤销的 profile 自动接入。**v26.7 正式版**修复助手状态误报和核心换址后的端口恢复，不接管下载或浏览器流量。
 
 ## 使用
 
@@ -11,15 +11,17 @@ RouteMind 为 Windows PowerShell 5.1 和 PowerShell 7 提供会话代理命令�
 
 助手从 Mihomo 的 `/configs` 读取 `mixed-port`，未配置或为零时回退到 HTTP `port`。`GET http://127.0.0.1:47891/shell-port` 成功时只返回数字端口，读取失败时返回 HTTP 503。PowerShell 确认本地端口可连接后才设置 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 和 `Invoke-WebRequest` / `Invoke-RestMethod` 的默认代理。端口不可用时保留原环境。
 
-## v26.7 候选版
+## v26.7 正式版
 
 - 面板区分「已停止」「会话已占用」和「运行中」。核心离线时清除旧端口，显示「端口暂不可用」。未确认当前安装的助手在运行时，不复制代理命令。
 - 助手按需查找控制接口，每次请求都重新读取代理端口。旧接口失效后，助手优先尝试能返回有效端口的其他控制接口。若只指定了一个控制地址，助手只使用该地址。核心恢复后可点「立即刷新」。端口变化后需重新复制命令。
 - 「检查面板更新」只识别 GitHub 正式版，需已登录且位于 PATH 的 GitHub CLI。更新面板不会自动替换助手。要使用新助手，在「助手管理」中点「安装/升级并启动」。有备份时可选「回退上一版本」。无需重写 v26.6 profile。
 
-## 下载和网页体验
+## 下载、网页和视频体验
 
-[对照实测](docs/EXPERIENCE_RESULTS.md)未验证出稳定的浏览器加速方案。原始 IDM 慢任务仍待复现。RouteMind 不修改系统代理、TUN、DNS、Clash 规则、Smart、IDM 或浏览器设置。IDM 代理由 IDM 管理。
+[公开样本复测](docs/EXPERIENCE_RESULTS.md#v267-发布后复测网页图片与视频)中，保留浏览器默认缓存的六组复访均更早显示内容。建议保留缓存。1080p 反复卡顿时，可在播放器中临时切到 720p。若没有改善，切回原画质。
+
+网页跳转偶发超时仍未解决，原始 IDM 慢任务仍待复现。RouteMind 不修改系统代理、TUN、DNS、Clash 规则、Smart、IDM 或浏览器设置。IDM 代理由 IDM 管理。
 
 [体验复测工具](tools/experience/README.md)只供开发者按需运行，不随桌面版打包，不会在后台测速。另见[验收方案](docs/EXPERIENCE_PLAN.md)和[路线图](docs/ROADMAP.md)。
 
