@@ -109,6 +109,69 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual(fetch.call_count, attempts)
                 self.assertEqual(list(Path(root).iterdir()), [])
 
+    def test_interrupted_range_reuses_only_a_valid_prefix(self):
+        release = self.latest()
+        for fault, offsets in [('twice', [0, 4, 8]), ('wrong', [0, 0]), ('corrupt', [0, 4]),
+                               ('reset', [0, 4]), ('permanent', [0, 2, 4])]:
+            calls = []
+
+            def fetch(cmd, **kwargs):
+                start, end = map(int, cmd[cmd.index('--range') + 1].split('-'))
+                calls.append(start)
+                self.assertEqual(end, release.size - 1)
+                self.assertEqual(int(cmd[cmd.index('--max-filesize') + 1]), release.size - start)
+                code = 0
+                data = self.body[start:]
+                if fault == 'permanent':
+                    code, data = 28, data[:2]
+                elif len(calls) == 1:
+                    code, data = (56 if fault == 'reset' else 28), data[:4]
+                    if fault == 'wrong':
+                        start += 1
+                    if fault == 'corrupt':
+                        data = b'xxxx'
+                elif fault == 'twice' and len(calls) == 2:
+                    code, data = 18, data[:4]
+                headers = f'HTTP/2 206\r\nContent-Range: bytes {start}-{end}/{release.size}\r\n\r\n'
+                return subprocess.CompletedProcess(cmd, code, headers.encode() + data)
+
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as root, \
+                    patch.object(updater, 'github', side_effect=subprocess.TimeoutExpired('gh', 45)), \
+                    patch.object(subprocess, 'run', side_effect=fetch):
+                if fault in ('permanent', 'corrupt'):
+                    with self.assertRaises(ValueError):
+                        updater.download(release, root)
+                    self.assertEqual(list(Path(root).iterdir()), [])
+                else:
+                    self.assertEqual(updater.download(release, root).read_bytes(), self.body)
+                self.assertEqual(calls, offsets)
+
+    def test_parallel_ranges_resume_independently_including_short_tail(self):
+        block = 1024 * 1024
+        body = bytes(range(251)) * 13000
+        release = updater.Release('v26.8', len(body), hashlib.sha256(body).hexdigest())
+        calls = []
+
+        def fetch(cmd, **kwargs):
+            start, end = map(int, cmd[cmd.index('--range') + 1].split('-'))
+            calls.append((start, end))
+            self.assertEqual(int(cmd[cmd.index('--max-filesize') + 1]), end - start + 1)
+            code, data = 0, body[start:end + 1]
+            if start in (block, 3 * block):
+                code, data = 28, data[:12345]
+            headers = f'HTTP/2 206\r\nContent-Range: bytes {start}-{end}/{release.size}\r\n\r\n'
+            return subprocess.CompletedProcess(cmd, code, headers.encode() + data)
+
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(updater, 'github', side_effect=subprocess.TimeoutExpired('gh', 45)), \
+                patch.object(subprocess, 'run', side_effect=fetch):
+            self.assertEqual(updater.download(release, root).read_bytes(), body)
+            self.assertCountEqual(calls, [
+                (0, block - 1), (block, 2 * block - 1), (block + 12345, 2 * block - 1),
+                (2 * block, 3 * block - 1), (3 * block, len(body) - 1),
+                (3 * block + 12345, len(body) - 1),
+            ])
+
     def test_range_timeouts_respect_attempts_and_shared_deadline(self):
         release = self.latest()
         for times, attempts in [([0, 1, 2, 3], 3), ([0, 134, 135], 1)]:

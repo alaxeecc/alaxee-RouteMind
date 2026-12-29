@@ -77,8 +77,10 @@ def _download_ranges(release, staged):
 
     def fetch(start):
         end = min(start + block, release.size) - 1
-        length = end - start + 1
+        received = bytearray()
         for attempt in range(3):
+            offset = start + len(received)
+            length = end - offset + 1
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise TimeoutError('更新下载超时')
@@ -86,7 +88,7 @@ def _download_ranges(release, staged):
                 result = subprocess.run(
                     [str(curl), '-q', '--proto', '=https', '--proto-redir', '=https', '-fsSL',
                      '--include', '--suppress-connect-headers', '--max-time', '20',
-                     '--range', f'{start}-{end}', '--max-filesize', str(length), url],
+                     '--range', f'{offset}-{end}', '--max-filesize', str(length), url],
                     stdin=subprocess.DEVNULL, capture_output=True, timeout=min(remaining, 22),
                     creationflags=subprocess.CREATE_NO_WINDOW)
             except subprocess.TimeoutExpired:
@@ -96,9 +98,15 @@ def _download_ranges(release, staged):
             status, ranges, data = _range_response(result.stdout)
             if status == 200 or result.returncode == 63:
                 break
-            if (result.returncode == 0 and status == 206 and len(data) == length and
-                    ranges == [f'bytes {start}-{end}/{release.size}'.encode('ascii')]):
-                return data
+            if status != 206 or ranges != [f'bytes {offset}-{end}/{release.size}'.encode('ascii')]:
+                continue
+            if result.returncode == 0 and len(data) == length:
+                received.extend(data)
+                return received
+            # Only keep a prefix of an exact range after a partial transfer, timeout or reset.
+            # The release digest still gates replacement, including across retries.
+            if result.returncode in (18, 28, 56) and 0 < len(data) < length:
+                received.extend(data)
         raise ValueError('分段下载失败，请稍后重试')
 
     # Probe range support before issuing parallel requests. Bound both memory and work on failure.
