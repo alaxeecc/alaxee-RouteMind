@@ -214,7 +214,7 @@ class Panel(tk.Tk):
         win.resizable(False, False)
         label(win, '网页、图片与视频', 14, TEAL, True).pack(fill='x')
         for line in (
-            '点击浏览器工具栏的 RouteMind，检查当前页、重试失败图片，或让视频暂停缓冲后续播。',
+            '点击浏览器工具栏的 RouteMind，检查加载耗时、开启一分钟图片重试，或缓冲后续播。',
             '1. 导出到长期保留的文件夹。扩展独立运行，无需启动 PowerShell 助手。',
             '2. 在浏览器地址栏打开 edge://extensions 或 chrome://extensions。',
             '3. 开启开发者模式，点击「加载解压缩的扩展」，选择导出的文件夹。',

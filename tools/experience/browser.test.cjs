@@ -13,7 +13,8 @@ function fixture(images = [], videos = []) {
   const ctx = vm.createContext({
     location: { protocol: 'https:', reload() { this.refreshed = true } },
     window: new EventTarget(), innerWidth: 640, innerHeight: 480,
-    document: { images, querySelectorAll: () => videos },
+    document: Object.assign(new EventTarget(), { images, querySelectorAll: () => videos }),
+    HTMLImageElement: class {},
     performance: { getEntriesByType: () => [{ responseStart: 135 }], getEntriesByName: () => [{ startTime: 780 }] },
     setTimeout: timer, setInterval: timer, clearTimeout: id => timers.delete(id), clearInterval: id => timers.delete(id),
   })
@@ -61,6 +62,59 @@ test('only visible failed HTTP images are retried, preserving original attribute
   assert.doesNotMatch(JSON.stringify(result), /private/)
   assert.equal(run('retry').retried, 12)
   assert.deepEqual(writes, Array.from({ length: 12 }, () => ['src', '/x?private']))
+})
+
+test('temporary image recovery retries once, cancels on navigation, stop, expiry or changed content', () => {
+  for (const mode of ['recover', 'pagehide', 'stop', 'expire', 'changed', 'removed', 'loaded', 'hidden']) {
+    let attempts = 0
+    const image = {
+      getBoundingClientRect: rect, currentSrc: 'https://fixture.invalid/one', isConnected: true,
+      complete: true, naturalWidth: 0, hasAttribute: k => k === 'src', getAttribute: () => '/one',
+      setAttribute() { attempts++ },
+    }
+    const { run, ctx, timers } = fixture([image])
+    assert.equal(run('watch').watching, true)
+    assert.equal(run('retry').retried, 0)
+    if (mode === 'pagehide') ctx.window.dispatchEvent(new Event('pagehide'))
+    if (mode === 'stop') run('stop')
+    if (mode === 'expire') timers.get(60000)()
+    if (mode === 'changed') image.currentSrc += '?new'
+    if (mode === 'removed') image.isConnected = false
+    if (mode === 'loaded') image.naturalWidth = 20
+    if (mode === 'hidden') image.checkVisibility = () => false
+    if (timers.has(750)) {
+      const fire = timers.get(750)
+      timers.delete(750)
+      fire()
+      run('watch')
+      assert.equal(timers.has(750), false)
+      run('stop')
+    }
+    assert.equal(attempts, mode === 'recover' ? 1 : 0)
+    assert.equal(timers.size, 0)
+    assert.equal(run('check').watching, false)
+  }
+})
+
+test('resume on stalled buffering, reset the wait on progress and reject changed streams', () => {
+  for (const mode of ['idle', 'progress', 'live', 'object']) {
+    const v = media()
+    const { run, timers } = fixture([], [v])
+    run('buffer')
+    const tick = timers.get(250)
+    for (let i = 0; i < 7; i++) tick()
+    assert.equal(v.paused, true)
+    if (mode === 'progress') v.buffered.end = () => 23
+    if (mode === 'live') v.duration = Infinity
+    if (mode === 'object') v.srcObject = {}
+    tick()
+    if (mode === 'progress') {
+      assert.equal(v.paused, true)
+      for (let i = 0; i < 8; i++) tick()
+    }
+    assert.equal(v.paused, ['live', 'object'].includes(mode))
+    assert.equal(timers.size, 0)
+  }
 })
 
 test('video measures contiguous data, resumes on threshold, timeout or request, and releases timers', () => {

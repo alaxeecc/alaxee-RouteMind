@@ -19,17 +19,65 @@ function inspectPage(action) {
     response: nav?.responseStart || null, paint: paint?.startTime || null,
     loaded: 0, broken: 0, pending: 0, retryable: 0, retried: 0, video: null,
   }
+  function retryAttribute(image) {
+    if (!image.complete || image.naturalWidth || !/^https?:\/\//i.test(image.currentSrc)) return null
+    return image.hasAttribute('src') ? 'src' : image.hasAttribute('srcset') ? 'srcset' : null
+  }
+  function retry(image, attr) {
+    // Re-evaluate the original selection without changing URLs, sizes or signed query strings.
+    image.setAttribute(attr, image.getAttribute(attr))
+  }
+
+  // One opt-in session per document. Listen for failures instead of repeatedly scanning the page.
+  if (action === 'stop') globalThis.routeMindImages?.stop()
+  if (action === 'watch' && !globalThis.routeMindImages) {
+    const pending = new Map()
+    const seen = new WeakSet()
+    const session = { count: 0, schedule, stop }
+    function schedule(image) {
+      if (seen.has(image) || session.count + pending.size >= 12 || !retryAttribute(image) || !area(image)) return
+      const src = image.currentSrc
+      seen.add(image)
+      pending.set(image, setTimeout(() => {
+        pending.delete(image)
+        const attr = retryAttribute(image)
+        if (!attr || !image.isConnected || image.currentSrc !== src || !area(image)) return
+        session.count++
+        retry(image, attr)
+        if (session.count === 12) stop()
+      }, 750))
+    }
+    function onError(event) {
+      if (event.target instanceof HTMLImageElement) schedule(event.target)
+    }
+    function stop() {
+      if (globalThis.routeMindImages !== session) return
+      delete globalThis.routeMindImages
+      clearTimeout(expiry)
+      for (const timer of pending.values()) clearTimeout(timer)
+      pending.clear()
+      document.removeEventListener('error', onError, true)
+      window.removeEventListener('pagehide', stop)
+    }
+    globalThis.routeMindImages = session
+    const expiry = setTimeout(stop, 60000)
+    document.addEventListener('error', onError, true)
+    window.addEventListener('pagehide', stop)
+  }
+  const watch = globalThis.routeMindImages
+  result.watching = !!watch
+  result.automatic = watch?.count || 0
   for (const image of document.images) {
     if (!(image.currentSrc || image.getAttribute('src') || image.srcset) || !area(image)) continue
     if (!image.complete || !image.currentSrc) { result.pending++; continue }
     if (image.naturalWidth) { result.loaded++; continue }
     result.broken++
-    const attr = image.hasAttribute('src') ? 'src' : 'srcset'
-    if (!image.hasAttribute(attr) || !/^https?:\/\//i.test(image.currentSrc)) continue
+    const attr = retryAttribute(image)
+    if (!attr) continue
     result.retryable++
-    if (action === 'retry' && result.retried < 12) {
-      // Re-evaluate the original selection without changing URLs, sizes or signed query strings.
-      image.setAttribute(attr, image.getAttribute(attr))
+    if (action === 'watch') watch.schedule(image)
+    if (action === 'retry' && !watch && result.retried < 12) {
+      retry(image, attr)
       result.retried++
     }
   }
@@ -71,9 +119,18 @@ function inspectPage(action) {
   // Keep the bounded wait in the tab so closing the popup cannot strand a paused video.
   const source = video.currentSrc
   const cancel = () => finish(false)
+  let best = seconds, idleTicks = 0
+  const sameMedia = () => video.isConnected && video.currentSrc === source &&
+    !video.srcObject && Number.isFinite(video.duration)
   const check = () => {
-    if (!video.isConnected || video.currentSrc !== source) cancel()
-    else if (ahead() >= Math.min(6, video.duration - video.currentTime - 0.1)) finish(true)
+    if (!sameMedia()) return cancel()
+    const available = ahead()
+    if (available > best) {
+      best = available
+      idleTicks = 0
+    } else idleTicks++
+    // Some players only fetch while playing. Don't hold them paused for the full timeout.
+    if (idleTicks >= 8 || available >= Math.min(6, video.duration - video.currentTime - 0.1)) finish(true)
   }
   const events = ['play', 'seeking', 'emptied', 'ended', 'error', 'loadstart']
   function finish(resume) {
@@ -83,8 +140,8 @@ function inspectPage(action) {
     clearInterval(poll)
     window.removeEventListener('pagehide', cancel)
     for (const name of events) video.removeEventListener(name, cancel)
-    if (resume && video.isConnected && video.paused && !video.ended && !video.error &&
-        !video.seeking && video.currentSrc === source) video.play().catch(() => {})
+    if (resume && sameMedia() && video.paused && !video.ended && !video.error &&
+        !video.seeking) video.play().catch(() => {})
   }
   globalThis.routeMindBuffer = { finish }
   const timer = setTimeout(() => finish(true), 10000)

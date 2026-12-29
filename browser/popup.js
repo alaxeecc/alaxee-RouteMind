@@ -7,7 +7,10 @@ function render(data) {
   const { loaded, pending, broken, video } = data
   byId('images').textContent = loaded + pending + broken
     ? `已加载 ${loaded} · 等待 ${pending} · 失败 ${broken}` : '当前视口没有可检查的图片。'
-  byId('retry').disabled = !data.retryable
+  byId('retry').disabled = !data.retryable || data.watching
+  byId('watch').disabled = false
+  byId('watch').textContent = data.watching ? `停止自动重试（已重试 ${data.automatic} 张）` : '自动重试 1 分钟'
+  byId('watch').onclick = () => run(data.watching ? 'stop' : 'watch')
   byId('reload').disabled = false
   buffering = video?.state === 'buffering'
   byId('buffer').textContent = buffering ? '立即续播' : '先缓冲再续播'
@@ -15,12 +18,13 @@ function render(data) {
   const hints = {
     paused: '请先播放视频。', stream: '直播或未知时长，保留播放器控制。',
     error: '播放出错，请在播放器内重试。', enough: '缓冲充足，无需暂停。',
-    ready: '点击后暂停，缓冲至 6 秒或等满 10 秒后尝试续播。',
+    ready: '暂停至缓冲 6 秒，连续 2 秒无进展时提前续播。',
   }
   byId('video').textContent = !video ? '当前视口没有可检查的视频。'
     : buffering ? '正在缓冲，最多等待 10 秒。'
     : `${video.height ? video.height + 'p · ' : ''}已缓冲 ${video.seconds.toFixed(1)} 秒。${hints[video.state]}`
   byId('message').textContent = data.retried ? `已重试 ${data.retried} 张，正在复查…`
+    : data.watching ? '只重试当前页可见的失败图片，每张一次，最多 12 张。关闭弹窗后继续。'
     : broken ? '只重试失败的网络图片，每次最多 12 张。'
     : video?.state === 'ready' && video.height > 720 ? '若仍反复卡顿，可在播放器中临时试用 720p。'
     : '正常刷新会重新加载当前页，请先保存编辑内容。'
@@ -41,7 +45,9 @@ async function run(action) {
       return
     }
     render(frame.result)
-    if (frame.result.retried || buffering) timer = setTimeout(() => run('check'), 1000)
+    if (frame.result.retried || buffering || frame.result.watching) {
+      timer = setTimeout(() => run('refresh'), buffering || frame.result.retried || action === 'watch' ? 1000 : 3000)
+    }
   } catch {
     byId('timing').textContent = '无法检查此页。'
     byId('images').textContent = byId('video').textContent = '—'
