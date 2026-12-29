@@ -77,6 +77,48 @@ test('web and 1080p load pairs alternate only the download, then restore solo pl
   assert.ok(long.height === 1080 && !long.paired && long.segments * 4 === 300 && long.maxSeconds > 300)
 })
 
+test('protocol observations require main document responses and omit connection IDs and headers', async () => {
+  const { EventEmitter } = require('node:events')
+  const { observeProtocol } = require('./edge.cjs')
+  const session = new EventEmitter()
+  session.send = async method => {
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'root' } } }
+    assert.equal(method, 'Network.enable')
+  }
+  const out = {}
+  await observeProtocol({ newCDPSession: async () => session }, {}, out)
+  const emit = (path, connectionId, frameId = 'root', type = 'Document') => {
+    const response = { url: `https://huggingface.co/${path}`, protocol: 'h2', connectionId, headers: {} }
+    session.emit('Network.responseReceived', { type, frameId, response })
+  }
+  emit('', 1)
+  emit('models', 1, 'child')
+  emit('models', 1, 'root', 'Fetch')
+  assert.deepEqual(out, { homeProtocol: 'h2' })
+  emit('models', 1)
+  assert.deepEqual(out, { homeProtocol: 'h2', modelsProtocol: 'h2', sameConnection: true })
+  emit('models', 2)
+  assert.equal(out.sameConnection, false)
+  session.emit('Network.requestWillBeSent', {
+    type: 'Document', frameId: 'root', request: { url: 'https://huggingface.co/models' },
+  })
+  assert.deepEqual(out, { homeProtocol: 'h2' })
+})
+
+test('protocol pairs keep the entry and workload fixed, ending on defaults', () => {
+  const trials = planTrials('protocol', [], { LAB_D: '7890' })
+  assert.throws(() => planTrials('protocol', ['D'], { LAB_D: '7890' }))
+  assert.throws(() => planTrials('protocol', [], {}))
+  assert.equal(trials.length, 12)
+  for (const paired of [true, false]) {
+    const rows = trials.filter(t => t.paired === paired)
+    assert.deepEqual(rows.map(t => t.round), [1, 1, 2, 2, 3, 3])
+    assert.deepEqual(rows.map(t => t.disableHttp2), [true, false, false, true, true, false])
+    assert.ok(rows.every(t => t.path === 'D' && t.mode === 'web' && !t.parallel))
+  }
+  assert.equal(trials.at(-1).paired, false)
+})
+
 test('quality changes only the representation, without a competing download', () => {
   const trials = videoTrials('quality')
   assert.deepEqual(trials.map(t => t.height), [720, 1080, 1080, 720, 720, 1080])

@@ -5,12 +5,38 @@ const { withDownload } = require('./load.cjs')
 
 const seconds = ms => Math.round(ms) / 1000
 
-async function browse(browser, port) {
+const modelsUrl = url => url.origin === 'https://huggingface.co' && url.pathname === '/models'
+
+// Keep connection IDs in memory only. No protocol or reuse inference on a missing response.
+async function observeProtocol(ctx, page, out) {
+  const session = await ctx.newCDPSession(page)
+  const { frameTree } = await session.send('Page.getFrameTree')
+  let homeConnection
+  session.on('Network.requestWillBeSent', ({ type, frameId, request }) => {
+    if (type !== 'Document' || frameId !== frameTree.frame.id || !modelsUrl(new URL(request.url))) return
+    delete out.modelsProtocol
+    delete out.sameConnection
+  })
+  session.on('Network.responseReceived', ({ type, frameId, response }) => {
+    if (type !== 'Document' || frameId !== frameTree.frame.id) return
+    if (response.url === 'https://huggingface.co/') {
+      out.homeProtocol = response.protocol
+      homeConnection = response.connectionId
+    } else if (modelsUrl(new URL(response.url))) {
+      out.modelsProtocol = response.protocol
+      if (homeConnection && response.connectionId) out.sameConnection = homeConnection === response.connectionId
+    }
+  })
+  await session.send('Network.enable')
+}
+
+async function browse(browser, port, protocols = false) {
   const ctx = await browser.newContext({ proxy: localProxy(port), viewport: { width: 1440, height: 900 } })
   const out = { errors: 0, aborted: 0, lcp: null }
   let stage = 'setup'
   try {
     const page = await ctx.newPage()
+    if (protocols) await observeProtocol(ctx, page, out)
     const tracked = req => ['image', 'xhr', 'fetch', 'stylesheet', 'script', 'font'].includes(req.resourceType())
     page.on('requestfailed', req => {
       if (!tracked(req)) return
@@ -45,7 +71,7 @@ async function browse(browser, port) {
 // click() waits for navigation too. Separate a blocked link from a pending document.
 // Keep the original deadlines; classify by observed events, not Playwright error text.
 async function navigate(page, link, out) {
-  const target = url => url.origin === 'https://huggingface.co' && url.pathname === '/models'
+  const target = modelsUrl
   const start = performance.now()
   const elapsed = () => seconds(performance.now() - start)
   let document, stage = 'click'
@@ -123,10 +149,10 @@ async function download(page, sample) {
   }
 }
 
-async function trial(browser, { mode, path, paired, source }) {
+async function trial(browser, { mode, path, paired, source, disableHttp2 }) {
   const daily = process.env.LAB_D
   if (mode === 'web') {
-    const visit = async () => ({ web: await browse(browser, daily) })
+    const visit = async () => ({ web: await browse(browser, daily, disableHttp2 !== undefined) })
     return paired ? withDownload(visit) : visit()
   }
   const ctx = await browser.newContext({ proxy: localProxy(process.env[`LAB_${path}`]), acceptDownloads: true })
@@ -153,6 +179,7 @@ async function run() {
   for (const settings of trials) {
     const { mode, path, parallel } = settings
     const args = parallel ? ['--enable-features=ParallelDownloading'] : []
+    if (settings.disableHttp2) args.push('--disable-http2')
     const browser = await chromium.launch({ channel: 'msedge', headless: true, proxy: localProxy(process.env.LAB_D), args })
     try {
       const result = { version: browser.version(), ...settings, ...await trial(browser, settings) }
@@ -169,5 +196,5 @@ async function run() {
   for (const [group, rows] of results) console.log(JSON.stringify({ group, summary: summarize(rows) }))
 }
 
-module.exports = { browse, navigate }
+module.exports = { browse, navigate, observeProtocol }
 if (require.main === module) run().catch(err => { console.error(err.name); process.exitCode = 1 })

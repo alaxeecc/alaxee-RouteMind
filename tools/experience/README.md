@@ -151,6 +151,18 @@ node tools/experience/web.cjs load
 node tools/experience/edge.cjs load
 ```
 
+### 导航协议对照
+
+```powershell
+node tools/experience/edge.cjs protocol
+```
+
+仅用 `LAB_D`，每次启动全新隔离 Edge。单独浏览和限速下载时各做三对，共 12 次。每对仅切换临时启动参数 `--disable-http2`，第二轮反转顺序，最后一次恢复默认且不加下载。沿用 `web` 的点击流程与时限，逐行核对 `web.navigation`、失败阶段和 `load`，两种负载分别统计。
+
+`disableHttp2` 只表示传入参数。`web.homeProtocol` 和 `web.modelsProtocol` 分别取自首页和目标主文档的实际响应。`web.sameConnection` 仅表示两次响应的连接标识是否相同。未收到目标响应时，不能从首页协议推断目标协议或连接是否复用。退出临时进程即撤销参数，不改日常浏览器设置。
+
+### 视频负载与长播放
+
 `video` 的 `load` 和 `long` 使用同一 Akamai 1080p 纯视频轨，预读阈值 12 秒。`load` 每次 60 秒、限时 90 秒；`long` 只单独连续播放一次 300 秒、限时 360 秒。两项合计按标称码率估计约 660 MB 视频流量，另计并行下载和传输开销。`slowSegments` 是下载超过 4 秒的媒体段数，不等同于实际卡顿，实际等待看 `stallMs`。首帧、分辨率、播完、丢帧分别检查。
 
 ```powershell
