@@ -103,4 +103,13 @@ function planTrials(scenario, paths, env) {
     [first, !first].map(parallel => ({ mode, path, parallel, round: i + 1 })))))
 }
 
-module.exports = { sample, localProxy, verifyFile, summarize, responseInfo, validateRange, planTrials }
+function videoTrials(mode) {
+  if (mode === 'smoke') return [{ round: 1, segments: 2, maxSeconds: 25, readAhead: 12 }]
+  if (!['baseline', 'compare'].includes(mode)) throw Error('Expected baseline, smoke or compare')
+  return [1, 2, 3].flatMap(round => {
+    const thresholds = mode === 'baseline' ? [12] : round === 2 ? [12, 24] : [24, 12]
+    return thresholds.map(readAhead => ({ round, segments: 30, maxSeconds: 165, readAhead }))
+  })
+}
+
+module.exports = { sample, localProxy, verifyFile, summarize, responseInfo, validateRange, planTrials, videoTrials }

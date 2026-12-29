@@ -3,7 +3,18 @@ const assert = require('node:assert/strict')
 const { mkdtemp, writeFile, rm } = require('node:fs/promises')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
-const { localProxy, verifyFile, summarize, validateRange, planTrials, responseInfo } = require('./checks.cjs')
+const { localProxy, verifyFile, summarize, validateRange, planTrials, responseInfo, videoTrials } = require('./checks.cjs')
+
+test('video compares only read-ahead, reverses order and ends at the baseline', () => {
+  assert.throws(() => videoTrials('other'))
+  assert.equal(videoTrials('smoke')[0].segments, 2)
+  const base = videoTrials('baseline')
+  assert.equal(base.length, 3)
+  const trials = videoTrials('compare')
+  assert.deepEqual(trials.map(t => t.readAhead), [24, 12, 12, 24, 24, 12])
+  assert.deepEqual(trials.filter(t => t.readAhead === 12), base)
+  assert.deepEqual(trials.filter(t => t.readAhead === 24), base.map(t => ({ ...t, readAhead: 24 })))
+})
 
 test('use the final response and only a strong tag or valid UTC date for If-Range', () => {
   const date = 'Wed, 21 Oct 2015 07:28:00 GMT'

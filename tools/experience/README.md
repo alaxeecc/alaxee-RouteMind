@@ -30,7 +30,7 @@ $env:LAB_B = Read-Host '隔离入口 B 端口'
 
 以下实验会向公开站点发起请求，消耗流量。逐项执行，避免不同实验互相争用带宽。单独测试日常入口时只传 D。每次下载约 11 MB，18 次完整传输约 200 MB，另计浏览、重试与协议开销。
 
-- `solo` 只下载。`paired` 开始下载约 1.2 秒后从日常入口打开 Hugging Face，观察首页约 8 秒并进入 Models。`web` 只浏览。浏览操作耗时包含导航和等待标题显示。
+- `solo` 只下载。`paired` 开始下载约 1.2 秒后从日常入口打开 Hugging Face，观察首页约 8 秒并进入 Models。`web` 只浏览。浏览操作耗时包含导航和等待标题显示。失败时 `stage` 标明停在准备、首页、链接、点击、导航或标题哪一步。`click` 包含浏览器对导航的自动等待。`modelsHttp` 仅在观察到目标文档响应时出现，站内跳转未必重新请求文档。
 - 文件固定为 Python 3.12.10 x64 嵌入包。下载后不执行，只核对 11,133,606 字节和官网 [Sigstore 摘要](https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip.sigstore)。30 秒计时从发起下载到校验完成。下载状态与网页状态分别记录。
 - Edge 下载每次使用新进程和上下文，关闭时清理临时文件。没有个人扩展或登录状态。`path` 只标识请求的入口。须另行核对传输路径和活跃连接，无法核实的轮次不能用于路径归因。
 - `routes` 依次轮换三个入口，每轮均测单独下载和同时浏览。三轮共 18 次。`compare D` 在同一入口交替使用默认参数和 `--enable-features=ParallelDownloading`，两种场景各三对，共 12 次。`parallel` 仅表示传入了参数，实际并发须另测。测试参数随临时进程退出而失效。
@@ -88,6 +88,12 @@ node tools/experience/video.cjs smoke
 
 ```powershell
 node tools/experience/video.cjs
+```
+
+`compare` 只改变实验播放器发起下一段请求前的预读阈值（12 秒与 24 秒），每段约 4 秒。三对共六次，约 12–17 分钟、72 MB 视频数据。主要看首帧后的等待时长，同时核对播放完成率、首帧和丢帧。`throttledSegments` 统计因达到阈值而推迟请求的片段数，若两组都为零则未实际改变请求节奏。最后一次使用原阈值。不修改 Edge 或网站播放器设置。
+
+```powershell
+node tools/experience/video.cjs compare
 ```
 
 结束时关闭测试窗口即可清除其环境变量。验收规则见[体验优化方案](../../docs/EXPERIENCE_PLAN.md)。

@@ -8,6 +8,7 @@ const seconds = ms => Math.round(ms) / 1000
 async function browse(browser, port) {
   const ctx = await browser.newContext({ proxy: localProxy(port), viewport: { width: 1440, height: 900 } })
   const out = { errors: 0, aborted: 0, lcp: null }
+  let stage = 'setup'
   try {
     const page = await ctx.newPage()
     const tracked = req => ['image', 'xhr', 'fetch', 'stylesheet', 'script', 'font'].includes(req.resourceType())
@@ -21,20 +22,32 @@ async function browse(browser, port) {
       new PerformanceObserver(list => { window.lastLcp = list.getEntries().at(-1).startTime })
         .observe({ type: 'largest-contentful-paint', buffered: true })
     })
+    stage = 'home'
     const start = performance.now()
     const response = await page.goto('https://huggingface.co/', { waitUntil: 'commit', timeout: 8000 })
     out.http = response.status()
-    if (!response.ok()) return { ...out, failure: 'http' }
+    if (!response.ok()) return { ...out, failure: 'http', stage }
     await wait(Math.max(0, 8000 - (performance.now() - start)))
     out.lcp = await page.evaluate(() => window.lastLcp ? Math.round(window.lastLcp) / 1000 : null)
+    stage = 'link'
     const link = page.locator('a[href="/models"]:visible').first()
     await link.waitFor({ timeout: 3000 })
+    // Keep only the target document's status, not URLs or page content.
+    page.on('response', res => {
+      if (res.request().isNavigationRequest() && res.frame() === page.mainFrame() &&
+          new URL(res.url()).pathname === '/models') out.modelsHttp = res.status()
+    })
+    stage = 'click'
     const click = performance.now()
     await link.click({ timeout: 10000 })
+    stage = 'navigation'
     await page.waitForURL('**/models*', { waitUntil: 'commit', timeout: 10000 })
+    if (out.modelsHttp >= 400) return { ...out, failure: 'http', stage }
+    stage = 'heading'
     await page.getByRole('heading', { name: /^Models\b/i }).first().waitFor({ timeout: 12000 })
     out.navigation = seconds(performance.now() - click)
   } catch (err) {
+    out.stage = stage
     out.failure = err.name
   } finally {
     await ctx.close()

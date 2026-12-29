@@ -1,8 +1,8 @@
 // Play only the 640x360 video representation. No audio, account or user profile.
 const { chromium } = require('playwright-core')
-const { localProxy } = require('./checks.cjs')
+const { localProxy, videoTrials } = require('./checks.cjs')
 
-async function playback({ segments, maxSeconds }) {
+async function playback({ segments, maxSeconds, readAhead }) {
   const id = 'bbb_30fps_640x360_800k'
   const media = document.createElement('video')
   document.body.appendChild(media)
@@ -11,7 +11,7 @@ async function playback({ segments, maxSeconds }) {
   const url = URL.createObjectURL(source)
   media.src = url
   const started = performance.now()
-  const result = { firstFrameMs: null, stalls: 0, stallMs: 0, segments: 0 }
+  const result = { firstFrameMs: null, stalls: 0, stallMs: 0, segments: 0, throttledSegments: 0 }
   let stalledAt = null
   function resume() {
     if (stalledAt !== null) result.stallMs += performance.now() - stalledAt
@@ -49,7 +49,10 @@ async function playback({ segments, maxSeconds }) {
     const buffer = source.addSourceBuffer('video/mp4; codecs="avc1.64001e"')
     for (let i = 0; i <= segments; i++) {
       // Four seconds per segment. Bound read-ahead to avoid a bulk download.
-      while (i > 1 && (i - 1) * 4 - media.currentTime > 12) await once(media, 'timeupdate')
+      if (i > 1 && (i - 1) * 4 - media.currentTime > readAhead) {
+        result.throttledSegments++
+        while ((i - 1) * 4 - media.currentTime > readAhead) await once(media, 'timeupdate')
+      }
       const response = await fetch(`https://dash.akamaized.net/akamai/bbb_30fps/${id}/${id}_${i}.m4v`, { signal })
       if (!response.ok) {
         result.http = response.status
@@ -79,14 +82,14 @@ async function playback({ segments, maxSeconds }) {
 }
 
 async function run() {
-  const smoke = process.argv[2] === 'smoke'
+  const trials = videoTrials(process.argv[2] ?? 'baseline')
   const browser = await chromium.launch({ channel: 'msedge', headless: true, proxy: localProxy(process.env.LAB_D) })
   try {
-    for (let trial = 0; trial < (smoke ? 1 : 3); trial++) {
+    for (const trial of trials) {
       const page = await browser.newPage()
       try {
-        const result = await page.evaluate(playback, smoke ? { segments: 2, maxSeconds: 25 } : { segments: 30, maxSeconds: 165 })
-        console.log(JSON.stringify(result))
+        const result = await page.evaluate(playback, trial)
+        console.log(JSON.stringify({ round: trial.round, readAhead: trial.readAhead, ...result }))
       } finally { await page.close() }
     }
   } finally { await browser.close() }
