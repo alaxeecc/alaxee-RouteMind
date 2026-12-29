@@ -1,32 +1,60 @@
-# RouteMind — 整体使用体验优化
+# RouteMind
 
-RouteMind 的目标是改善 IDM 和浏览器下载，以及各类网页的加载、交互和视频播放体验。当前 `v26.6` 提供 PowerShell 会话代理管理。下载和网页优化仍在[计划阶段](docs/EXPERIENCE_PLAN.md)。
+RouteMind 为 Windows PowerShell 5.1 和 PowerShell 7 提供会话代理命令和可撤销的 profile 自动接入。正式版为 **v26.6**。本分支的 **v26.7 候选版**修复助手状态误报和核心换址后的端口恢复，不接管下载或浏览器流量。
 
-## 当前 v26.6 使用
+## 使用
 
 1. 打开 Clash Party，确认核心正在运行。
-2. 打开 RouteMind，进入「助手管理」并安装/启动助手。
-3. 点击「复制当前代理命令」，只为当前 PowerShell 窗口设置代理；或点击「启用自动接入」，让新开的 PowerShell 读取当前端口。
-4. 需要恢复时点击「撤销自动接入」。该操作只移除 RouteMind 写入的 profile 块，保留其他内容。
+2. 打开 RouteMind，在「助手管理」中安装或启动助手。
+3. 点击「复制当前代理命令」，在 PowerShell 中粘贴执行，作用于当前窗口。也可以点击「启用自动接入」，让新开的 PowerShell 读取当前端口。
+4. 「撤销自动接入」只移除 RouteMind 写入的 profile 块，保留其他内容。卸载助手不会自动撤销 profile。已打开的窗口可关闭后重新打开。
 
-助手在 `127.0.0.1:47891/shell-port` 提供数字端口接口，使用 Mihomo `/configs` 只读获取 `mixed-port`，没有时回退到 HTTP `port`。核心未运行或端口无效时不会覆盖原环境。
+助手从 Mihomo 的 `/configs` 读取 `mixed-port`，未配置或为零时回退到 HTTP `port`。`GET http://127.0.0.1:47891/shell-port` 成功时只返回数字端口，读取失败时返回 HTTP 503。PowerShell 确认本地端口可连接后才设置 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 和 `Invoke-WebRequest` / `Invoke-RestMethod` 的默认代理。端口不可用时保留原环境。
 
-PowerShell profile 块设置 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`，以及 `Invoke-WebRequest`/`Invoke-RestMethod` 默认代理。当前版本不会修改系统代理、TUN、DNS、Clash 规则、Smart 设置或 IDM 设置。IDM 使用什么代理由 IDM 自己管理。
+## v26.7 候选版
+
+- 面板区分「已停止」「会话已占用」和「运行中」。核心离线时清除旧端口，显示「端口暂不可用」。未确认当前安装的助手在运行时，不复制代理命令。
+- 助手按需查找控制接口，每次请求都重新读取代理端口。旧接口失效后，助手优先尝试能返回有效端口的其他控制接口。若只指定了一个控制地址，助手只使用该地址。核心恢复后可点「立即刷新」。端口变化后需重新复制命令。
+- 「检查面板更新」只识别 GitHub 正式版，需已登录且位于 PATH 的 GitHub CLI。更新面板不会自动替换助手。要使用新助手，在「助手管理」中点「安装/升级并启动」。有备份时可选「回退上一版本」。无需重写 v26.6 profile。
+
+## 下载和网页体验
+
+[对照实测](docs/EXPERIENCE_RESULTS.md)未验证出稳定的浏览器加速方案。原始 IDM 慢任务仍待复现。RouteMind 不修改系统代理、TUN、DNS、Clash 规则、Smart、IDM 或浏览器设置。IDM 代理由 IDM 管理。
+
+[体验复测工具](tools/experience/README.md)只供开发者按需运行，不随桌面版打包，不会在后台测速。另见[验收方案](docs/EXPERIENCE_PLAN.md)和[路线图](docs/ROADMAP.md)。
 
 ## 构建与测试
 
-Windows 需要 Go 1.22+、Python 3.11+（含 Tk）和 PyInstaller。在项目根目录运行：
+GitHub Actions 的 [Windows 工作流](.github/workflows/windows.yml)运行回归测试，使用 Go 竞态检测器检查端口发现逻辑，构建 `dist/RouteMind.exe`，再用隔离的 Windows 环境检查打包助手与旧版的升级、回退和恢复。通过后上传 `RouteMind-Windows`。开发分支构建不会触发发布。
+
+本地复核需要 Windows、Go 1.22+、Python 3.11+（含 Tk）、PowerShell 5.1 / 7 和 Node.js 22+。在项目根目录执行：
+
+```powershell
+go -C tools/helper test ./...
+```
+
+```powershell
+go -C tools/helper vet ./...
+```
+
+```powershell
+python -X utf8 -m unittest -v test_shell_integration.py test_updater.py test_desktop.py
+```
+
+```powershell
+npm test --prefix tools/experience
+```
+
+本地测试使用临时 profile，不需要安装或启动 RouteMind。完整进程测试仅在 GitHub 托管的 Windows 环境运行。如需从源码构建，还需 PyInstaller：
 
 ```powershell
 python -m pip install pyinstaller
-./build.ps1
-go -C tools/helper test ./...
-go -C tools/helper vet ./...
-python -X utf8 -m unittest -v test_shell_integration.py test_updater.py
 ```
 
-构建产物为 `dist\RouteMind.exe`。PowerShell profile 的完整回归测试位于 `test_shell_integration.py`；它使用临时目录，不修改真实用户 profile。
+```powershell
+./build.ps1
+```
 
 ## 旧版环境
 
-RouteMind 26.6 不再提供 `RouteMind.js` 或 `DNS-off.js`。若旧卡片仍存在，请在 Clash Party 覆写页保持停用。
+自 v26.6 起不再提供 `RouteMind.js` 或 `DNS-off.js`。若旧卡片仍存在，请在 Clash Party 覆写页保持停用。

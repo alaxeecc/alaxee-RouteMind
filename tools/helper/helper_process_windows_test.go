@@ -3,13 +3,16 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -66,6 +69,9 @@ func TestHelperProcesses(t *testing.T) {
 				image = filepath.Join(data, "standalone.exe")
 				copyProcessImage(t, current, image)
 			case "once":
+				// Only the legacy helper supports --once. Never let it reach a real core.
+				image = filepath.Join(t.TempDir(), exeName)
+				copyProcessImage(t, legacy, image)
 				arg = "--once"
 				// Keep a plain --once invocation in discovery, before any measurement.
 				probing = make(chan struct{}, 1)
@@ -115,6 +121,76 @@ func TestHelperProcesses(t *testing.T) {
 			checkProcessInstall(t, current, legacy, "busy", "stale")
 		})
 	}
+
+	t.Run("core-restart", func(t *testing.T) {
+		dst := prepareProcessInstall(t, current, legacy)
+		work := filepath.Join(os.Getenv("APPDATA"), "mihomo-party", "work")
+		startCore := func(dir, ports string) (*httptest.Server, func()) {
+			t.Helper()
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var offline atomic.Bool
+			core := testController(t, func(w http.ResponseWriter, r *http.Request) {
+				if offline.Load() {
+					http.Error(w, "restarting", http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = io.WriteString(w, ports)
+			})
+			config := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(config, []byte("external-controller: "+core.Listener.Addr().String()+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return core, func() { offline.Store(true) }
+		}
+		client := &http.Client{Timeout: 5 * time.Second}
+		defer client.CloseIdleConnections()
+		check := func(status int, port string) {
+			t.Helper()
+			resp, err := client.Get("http://127.0.0.1:47891/shell-port")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != status || (port != "" && string(body) != port) {
+				t.Fatalf("got status %d, body %q, err %v; want %d %s", resp.StatusCode, body, err, status, port)
+			}
+		}
+		pid := runProcessImage(t, dst, dataDir(), "--run")
+		checkProcessInstall(t, current, legacy, "live", Version)
+		check(http.StatusServiceUnavailable, "")
+		first, _ := startCore(work, `{"mixed-port":17001}`)
+		time.Sleep(1100 * time.Millisecond) // Failed discovery has a one-second cooldown.
+		check(http.StatusOK, "17001")
+		// Allocate a different address while the first is still bound.
+		_, disableSecond := startCore(work, `{"port":17002}`)
+		first.Close()
+		check(http.StatusOK, "17002")
+		// Leave the second address listed first with a working /version only.
+		startCore(filepath.Join(work, "new"), `{"mixed-port":17003}`)
+		disableSecond()
+		check(http.StatusOK, "17003")
+		if err := waitForPreviousRun(pid, mutexName, time.Second); err != nil {
+			t.Fatal("core restart interrupted the helper process:", err)
+		}
+	})
+
+	t.Run("occupied-port", func(t *testing.T) {
+		dst := prepareProcessInstall(t, current, legacy)
+		ln, err := listenShellPort()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(ctx, dst, "--run").Run(); err != nil {
+			t.Fatal(err)
+		}
+		checkProcessInstall(t, current, legacy, "stopped", "stale")
+	})
 
 	t.Run("reinstall", func(t *testing.T) {
 		dst := prepareProcessInstall(t, current, legacy)
