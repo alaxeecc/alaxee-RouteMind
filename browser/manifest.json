@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "RouteMind 网页助手",
+  "version": "26.8",
+  "minimum_chrome_version": "106",
+  "description": "检查当前网页的加载情况，重试首屏图片，给正在播放的视频留出缓冲时间。",
+  "permissions": ["activeTab", "scripting"],
+  "action": {
+    "default_title": "检查当前网页",
+    "default_popup": "popup.html"
+  }
+}

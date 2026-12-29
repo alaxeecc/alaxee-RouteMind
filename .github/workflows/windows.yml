@@ -35,10 +35,24 @@ jobs:
             node --check $script.FullName
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          node --test tools/experience/checks.test.cjs
+          foreach ($script in Get-ChildItem browser/*.js) {
+            node --check $script.FullName
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          node --test tools/experience/checks.test.cjs tools/experience/browser.test.cjs
       - run: python -m pip install pyinstaller
       - run: python -X utf8 -m unittest -v test_shell_integration.py test_updater.py test_desktop.py
       - run: ./build.ps1 -Go go -Python python
+      - name: Verify bundled browser files against the extension artifact
+        shell: python
+        run: |
+          from pathlib import Path
+          from PyInstaller.archive.readers import CArchiveReader
+          bundle = CArchiveReader('dist/RouteMind.exe')
+          entries = {name.replace('\\', '/'): name for name in bundle.toc}
+          for file in Path('browser').iterdir():
+              if bundle.extract(entries[file.as_posix()]) != file.read_bytes():
+                  raise RuntimeError(f'Bundled file differs: {file.name}')
       - name: Check out the pre-marker helper (v24.10)
         uses: actions/checkout@v6
         with:
@@ -55,6 +69,11 @@ jobs:
           go -C build/legacy/tools/helper build -trimpath -ldflags '-s -w -H=windowsgui' -o $env:RM_TEST_LEGACY .
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           go -C tools/helper test -run '^TestHelperProcesses$' -count=1 -timeout=180s -v .
+      - uses: actions/upload-artifact@v6
+        with:
+          name: RouteMind-Web
+          path: browser/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v6
         with:
           name: RouteMind-Windows

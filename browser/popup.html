@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>RouteMind 网页助手</title>
+<link rel="stylesheet" href="popup.css">
+<header><h1>RouteMind <span>网页助手</span></h1><button id="check">重新检查</button></header>
+<main>
+  <section>
+    <h2>网页</h2>
+    <p id="timing">正在检查当前页…</p>
+    <button id="reload" disabled>正常刷新网页</button>
+  </section>
+  <section>
+    <h2>可见图片</h2>
+    <p id="images">—</p>
+    <button id="retry" disabled>重试失败图片</button>
+  </section>
+  <section>
+    <h2>视频</h2>
+    <p id="video">—</p>
+    <button id="buffer" disabled>先缓冲再续播</button>
+  </section>
+</main>
+<footer id="message" role="status" aria-live="polite">仅检查当前页，不清理缓存。</footer>
+<script src="page.js"></script>
+<script src="popup.js"></script>
+</html>
