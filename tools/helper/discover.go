@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,27 +15,47 @@ var (
 	flagSecret     string
 )
 
-// Discover：找到 mihomo 内核的控制接口。
-// 顺序：命令行指定 → Windows 命名管道（Clash Party 默认方式）→ 配置文件里的 external-controller。
-func Discover() (*Ctl, error) {
+// Discover respects an explicitly selected controller. Otherwise try the
+// Windows named pipes before reading the generated configuration files.
+func Discover(stale *Ctl) (*Ctl, ProxyPorts, error) {
 	if flagController != "" {
-		c := newHTTPCtl(flagController, flagSecret)
-		if _, err := c.Version(); err != nil {
-			return nil, err
-		}
-		return c, nil
+		return probeController(newHTTPCtl(flagController, flagSecret))
 	}
-	for _, c := range platformCandidates() {
-		if _, err := c.Version(); err == nil {
-			return c, nil
+	return discoverFrom(stale, platformCandidates, configFileCandidates)
+}
+
+// A restarting core can still answer /version. Return the validated ports
+// with the controller so the first request need not fetch /configs twice.
+func probeController(c *Ctl) (*Ctl, ProxyPorts, error) {
+	if _, err := c.Version(); err != nil {
+		return nil, ProxyPorts{}, err
+	}
+	ports, err := c.LocalProxyPorts(context.Background())
+	if err != nil {
+		return nil, ProxyPorts{}, err
+	}
+	return c, ports, nil
+}
+
+func discoverFrom(stale *Ctl, sources ...func() []*Ctl) (*Ctl, ProxyPorts, error) {
+	var retry *Ctl
+	for _, source := range sources {
+		for _, c := range source() {
+			// Discovery recreates the objects. Retry the failed address last,
+			// unless the configuration now supplies different credentials.
+			if stale != nil && c.Desc == stale.Desc && c.secret == stale.secret {
+				retry = c
+				continue
+			}
+			if ctl, ports, err := probeController(c); err == nil {
+				return ctl, ports, nil
+			}
 		}
 	}
-	for _, c := range configFileCandidates() {
-		if _, err := c.Version(); err == nil {
-			return c, nil
-		}
+	if retry != nil {
+		return probeController(retry)
 	}
-	return nil, errors.New("没找到 Clash Party 的内核（Clash Party 没开，或者内核没在运行）")
+	return nil, ProxyPorts{}, errors.New("未找到提供有效本地代理端口的 Clash Party 内核")
 }
 
 // configFileCandidates：读 Clash Party 生成的内核配置，找 external-controller 和 secret。

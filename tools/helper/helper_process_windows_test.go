@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -124,25 +125,24 @@ func TestHelperProcesses(t *testing.T) {
 	t.Run("core-restart", func(t *testing.T) {
 		dst := prepareProcessInstall(t, current, legacy)
 		work := filepath.Join(os.Getenv("APPDATA"), "mihomo-party", "work")
-		if err := os.MkdirAll(work, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		config := filepath.Join(work, "config.yaml")
-		startCore := func(ports string) *httptest.Server {
+		startCore := func(dir, ports string) (*httptest.Server, func()) {
 			t.Helper()
-			mux := http.NewServeMux()
-			mux.HandleFunc("GET /version", func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.WriteString(w, `{"version":"fixture"}`)
-			})
-			mux.HandleFunc("GET /configs", func(w http.ResponseWriter, r *http.Request) {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var offline atomic.Bool
+			core := testController(t, func(w http.ResponseWriter, r *http.Request) {
+				if offline.Load() {
+					http.Error(w, "restarting", http.StatusServiceUnavailable)
+					return
+				}
 				_, _ = io.WriteString(w, ports)
 			})
-			core := httptest.NewServer(mux)
-			t.Cleanup(core.Close)
+			config := filepath.Join(dir, "config.yaml")
 			if err := os.WriteFile(config, []byte("external-controller: "+core.Listener.Addr().String()+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			return core
+			return core, func() { offline.Store(true) }
 		}
 		client := &http.Client{Timeout: 5 * time.Second}
 		defer client.CloseIdleConnections()
@@ -161,12 +161,17 @@ func TestHelperProcesses(t *testing.T) {
 		pid := runProcessImage(t, dst, dataDir(), "--run")
 		checkProcessInstall(t, current, legacy, "live", Version)
 		check(http.StatusServiceUnavailable, "")
-		first := startCore(`{"mixed-port":17001}`)
+		first, _ := startCore(work, `{"mixed-port":17001}`)
 		time.Sleep(1100 * time.Millisecond) // Failed discovery has a one-second cooldown.
 		check(http.StatusOK, "17001")
-		startCore(`{"port":17002}`) // Allocate a different address while the first is still bound.
+		// Allocate a different address while the first is still bound.
+		_, disableSecond := startCore(work, `{"port":17002}`)
 		first.Close()
 		check(http.StatusOK, "17002")
+		// Leave the second address listed first with a working /version only.
+		startCore(filepath.Join(work, "new"), `{"mixed-port":17003}`)
+		disableSecond()
+		check(http.StatusOK, "17003")
 		if err := waitForPreviousRun(pid, mutexName, time.Second); err != nil {
 			t.Fatal("core restart interrupted the helper process:", err)
 		}

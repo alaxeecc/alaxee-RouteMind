@@ -113,5 +113,6 @@ GitHub 三次 HTML 均在 1.36 秒内接收完毕。前两次首次内容绘制�
 
 - v26.7 将助手运行状态与端口可用性分开。面板刷新时清除过期端口，复制前重新检查助手身份和端口。未确认当前安装或读取失败时保留剪贴板。助手先绑定监听端口，再报告就绪。
 - 模拟已缓存的 HTTP 控制接口接受连接后不响应，替代接口已就绪。修复前一次恢复耗时 2.007 秒。限制旧接口的读取等待后，三次为 207–213 毫秒。模拟管道阻塞也能取消。首次发现、核心启动或多个控制接口的查找仍可能超过 profile 的 900 毫秒请求时限。此时保留原环境，待核心就绪后重新打开 PowerShell 或重新复制命令。
-- [Windows 构建记录](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/52577469517)对应 `e411cea`。打包助手在 GitHub 托管环境的 10 项进程测试通过，覆盖其他实例、端口占用、模拟核心离线与换址、重装、升级、回退及失败恢复。PowerShell 5.1 和 7 回归使用临时 profile。面板更新与助手回退方式见[使用说明](../README.md)。
+- 补测时让失效接口仍排在首位，`/version` 返回 200，`/configs` 返回 503。修复前助手未尝试可用的第二个接口。修复后首次发现和运行中换址均能读取有效端口。另测旧接口挂起且仍排在首位，三次恢复为 217、202、206 毫秒。显式指定控制地址时只检查指定地址。
+- [Windows 构建记录](https://github.com/alaxeecc/alaxee-RouteMind/actions/runs/52577469517)对应补测前的 `e411cea`。打包助手在 GitHub 托管环境的 10 项进程测试通过，覆盖其他实例、端口占用、模拟核心离线与换址、重装、升级、回退及失败恢复。后续提交的验证以[开发分支 Windows 构建](https://github.com/alaxeecc/alaxee-RouteMind/actions/workflows/windows.yml?query=branch%3Afeat%2Fexperience-validation)对应提交为准。PowerShell 5.1 和 7 回归使用临时 profile。面板更新与助手回退方式见[使用说明](../README.md)。
 - 固定入口实验结束后退出隔离实例并清理临时文件，日常配置文件哈希与实验前一致。未更改日常路由、浏览器启动参数、IDM 队列或已安装的 RouteMind。

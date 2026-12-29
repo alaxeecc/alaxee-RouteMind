@@ -20,11 +20,17 @@ func TestShellPortConcurrentStartupAndShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var discoveries atomic.Int32
-	read := proxyPortReader(func() (*Ctl, error) {
+	var configs atomic.Int32
+	read := proxyPortReader(func(*Ctl) (*Ctl, ProxyPorts, error) {
 		discoveries.Add(1)
-		return &Ctl{base: "http://test", rt: func(*http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"port":17890}`))}, nil
-		}}, nil
+		return probeController(&Ctl{base: "http://test", rt: func(r *http.Request) (*http.Response, error) {
+			body := `{"version":"fixture"}`
+			if r.URL.Path == "/configs" {
+				configs.Add(1)
+				body = `{"port":17890}`
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}})
 	})
 	stopped := make(chan error, 1)
 	go func() { stopped <- serveShellPort(ctx, ln, read) }()
@@ -48,8 +54,8 @@ func TestShellPortConcurrentStartupAndShutdown(t *testing.T) {
 			t.Error("shell startup failed")
 		}
 	}
-	if discoveries.Load() != 1 {
-		t.Errorf("expected shared controller discovery, got %d", discoveries.Load())
+	if discoveries.Load() != 1 || configs.Load() != clients {
+		t.Errorf("expected shared discovery and one config read per client, got %d discoveries, %d reads", discoveries.Load(), configs.Load())
 	}
 	cancel()
 	select {
@@ -149,26 +155,37 @@ func TestShellPortUsesActiveMixedPortAndReturnsServiceError(t *testing.T) {
 	}
 }
 
+func testController(t *testing.T, configs http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /version", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"version":"fixture"}`)
+	})
+	mux.HandleFunc("GET /configs", configs)
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
 func TestShellPortRediscoversReplacedController(t *testing.T) {
-	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	first := testController(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"mixed-port":17001}`)
-	}))
-	defer first.Close()
-	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	})
+	second := testController(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"port":17002}`)
-	}))
-	defer second.Close()
+	})
 	discoveries := 0
-	handler := shellHandler(proxyPortReader(func() (*Ctl, error) {
+	handler := shellHandler(proxyPortReader(func(stale *Ctl) (*Ctl, ProxyPorts, error) {
 		discoveries++
-		switch discoveries {
-		case 1:
-			return newHTTPCtl(first.URL, ""), nil
-		case 2:
-			return newHTTPCtl(second.URL, ""), nil
-		default:
-			return nil, io.EOF
-		}
+		return discoverFrom(stale, func() []*Ctl {
+			switch discoveries {
+			case 1:
+				return []*Ctl{newHTTPCtl(first.URL, "")}
+			case 2:
+				return []*Ctl{newHTTPCtl(second.URL, "")}
+			}
+			return nil
+		})
 	}))
 	check := func(status int, port string, calls int) {
 		t.Helper()
@@ -187,9 +204,39 @@ func TestShellPortRediscoversReplacedController(t *testing.T) {
 	check(503, "", 3)
 }
 
+func TestShellPortSkipsVersionOnlyController(t *testing.T) {
+	var offline atomic.Bool
+	var reads atomic.Int32
+	old := testController(t, func(w http.ResponseWriter, r *http.Request) {
+		if offline.Load() {
+			http.Error(w, "restarting", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, `{"mixed-port":17001}`)
+	})
+	next := testController(t, func(w http.ResponseWriter, r *http.Request) {
+		reads.Add(1)
+		_, _ = io.WriteString(w, `{"port":17002}`)
+	})
+	discover := func(stale *Ctl) (*Ctl, ProxyPorts, error) {
+		return discoverFrom(stale, func() []*Ctl { return []*Ctl{newHTTPCtl(old.URL, "")} },
+			func() []*Ctl { return []*Ctl{newHTTPCtl(next.URL, "")} })
+	}
+	read := proxyPortReader(discover)
+	if ports, err := read(); err != nil || ports.MixedPort != 17001 || reads.Load() != 0 {
+		t.Fatalf("unexpected initial discovery: %+v, %v", ports, err)
+	}
+	offline.Store(true)
+	for i, get := range []func() (ProxyPorts, error){read, proxyPortReader(discover)} {
+		if ports, err := get(); err != nil || ports.HTTPPort != 17002 || reads.Load() != int32(i+1) {
+			t.Fatalf("request %d: got %+v, %v after %d replacement reads", i+1, ports, err, reads.Load())
+		}
+	}
+}
+
 func TestShellPortCanReplaceUnresponsiveControllerWithinProfileTimeout(t *testing.T) {
 	var firstRequest atomic.Bool
-	stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	stale := testController(t, func(w http.ResponseWriter, r *http.Request) {
 		if !firstRequest.Swap(true) {
 			_, _ = io.WriteString(w, `{"mixed-port":17001}`)
 			return
@@ -199,19 +246,15 @@ func TestShellPortCanReplaceUnresponsiveControllerWithinProfileTimeout(t *testin
 		case <-r.Context().Done():
 		case <-time.After(2 * time.Second):
 		}
-	}))
-	defer stale.Close()
-	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	})
+	healthy := testController(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"port":17002}`)
-	}))
-	defer healthy.Close()
-	discoveries := 0
-	read := proxyPortReader(func() (*Ctl, error) {
-		discoveries++
-		if discoveries == 1 {
-			return newHTTPCtl(stale.URL, ""), nil
-		}
-		return newHTTPCtl(healthy.URL, ""), nil
+	})
+	read := proxyPortReader(func(previous *Ctl) (*Ctl, ProxyPorts, error) {
+		// The stalled address is still first in the newly enumerated list.
+		return discoverFrom(previous, func() []*Ctl {
+			return []*Ctl{newHTTPCtl(stale.URL, ""), newHTTPCtl(healthy.URL, "")}
+		})
 	})
 	if ports, err := read(); err != nil || ports.MixedPort != 17001 {
 		t.Fatalf("initial controller: %+v, %v", ports, err)
@@ -253,17 +296,47 @@ func TestShellPortCancelsStalledPipeRead(t *testing.T) {
 	}
 }
 
+func TestShellPortRetriesOnlyCandidateAndHonorsExplicitController(t *testing.T) {
+	var requests atomic.Int32
+	core := testController(t, func(w http.ResponseWriter, r *http.Request) {
+		switch requests.Add(1) {
+		case 1:
+			_, _ = io.WriteString(w, `{"mixed-port":17001}`)
+		case 3:
+			_, _ = io.WriteString(w, `{"port":17002}`)
+		default:
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}
+	})
+	read := proxyPortReader(func(stale *Ctl) (*Ctl, ProxyPorts, error) {
+		return discoverFrom(stale, func() []*Ctl { return []*Ctl{newHTTPCtl(core.URL, "")} })
+	})
+	if p, err := read(); err != nil || p.MixedPort != 17001 {
+		t.Fatalf("initial discovery: %+v, %v", p, err)
+	}
+	if p, err := read(); err != nil || p.HTTPPort != 17002 {
+		t.Fatalf("same address after restart: %+v, %v", p, err)
+	}
+	original := flagController
+	t.Cleanup(func() { flagController = original })
+	flagController = core.URL
+	if c, _, err := Discover(nil); err == nil || c != nil || requests.Load() != 4 {
+		t.Fatal("explicit controller without a working /configs was accepted")
+	}
+}
+
 func TestShellPortReadsCurrentPortEveryTime(t *testing.T) {
-	calls := 0
-	ctl := &Ctl{base: "http://test", rt: func(r *http.Request) (*http.Response, error) {
-		calls++
+	var calls atomic.Int32
+	core := testController(t, func(w http.ResponseWriter, r *http.Request) {
 		body := `{"mixed-port":17890}`
-		if calls == 2 {
+		if calls.Add(1) == 2 {
 			body = `{"mixed-port":17892}`
 		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
-	}}
-	read := proxyPortReader(func() (*Ctl, error) { return ctl, nil })
+		_, _ = io.WriteString(w, body)
+	})
+	read := proxyPortReader(func(*Ctl) (*Ctl, ProxyPorts, error) {
+		return probeController(newHTTPCtl(core.URL, ""))
+	})
 	for _, want := range []int{17890, 17892} {
 		ports, err := read()
 		if err != nil || ports.MixedPort != want {

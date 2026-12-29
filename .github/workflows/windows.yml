@@ -25,6 +25,10 @@ jobs:
           python-version: '3.13'
       - run: go -C tools/helper test ./...
       - run: go -C tools/helper vet ./...
+      - name: Check concurrent port discovery for data races
+        env:
+          CGO_ENABLED: '1'
+        run: go -C tools/helper test -race -count=1 -run '^TestShellPort' .
       - name: Check experience tools offline
         run: |
           foreach ($script in Get-ChildItem tools/experience/*.cjs) {

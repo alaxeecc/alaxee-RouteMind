@@ -48,27 +48,11 @@ func shellHandler(shellProxy func() (ProxyPorts, error)) http.Handler {
 // Cache the controller, never its proxy port. A core restart may change the pipe
 // or HTTP address. Share discovery across concurrent shell startups and bound
 // each request to one discovery, including the retry after a stale connection.
-func proxyPortReader(discover func() (*Ctl, error)) func() (ProxyPorts, error) {
+func proxyPortReader(discover func(*Ctl) (*Ctl, ProxyPorts, error)) func() (ProxyPorts, error) {
 	var mu sync.Mutex
 	var current *Ctl
 	var lastErr error
 	var retryAfter time.Time
-	lookup := func(stale *Ctl) (*Ctl, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if current != nil && current != stale {
-			return current, nil
-		}
-		if lastErr != nil && time.Now().Before(retryAfter) {
-			return nil, lastErr
-		}
-		current, lastErr = discover()
-		if lastErr != nil {
-			current = nil
-			retryAfter = time.Now().Add(time.Second)
-		}
-		return current, lastErr
-	}
 	return func() (ProxyPorts, error) {
 		mu.Lock()
 		ctl := current
@@ -83,11 +67,24 @@ func proxyPortReader(discover func() (*Ctl, error)) func() (ProxyPorts, error) {
 				return ports, nil
 			}
 		}
-		replacement, err := lookup(ctl)
-		if err != nil {
-			return ProxyPorts{}, err
+		mu.Lock()
+		if current != nil && current != ctl {
+			// Another request finished discovery while this read was in flight.
+			replacement := current
+			mu.Unlock()
+			return replacement.LocalProxyPorts(context.Background())
 		}
-		return replacement.LocalProxyPorts(context.Background())
+		defer mu.Unlock()
+		if lastErr != nil && time.Now().Before(retryAfter) {
+			return ProxyPorts{}, lastErr
+		}
+		var ports ProxyPorts
+		current, ports, lastErr = discover(ctl)
+		if lastErr != nil {
+			current = nil
+			retryAfter = time.Now().Add(time.Second)
+		}
+		return ports, lastErr
 	}
 }
 
