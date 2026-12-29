@@ -16,6 +16,67 @@ test('video compares only read-ahead, reverses order and ends at the baseline', 
   assert.deepEqual(trials.filter(t => t.readAhead === 24), base.map(t => ({ ...t, readAhead: 24 })))
 })
 
+test('web and 1080p load pairs alternate only the download, then restore solo playback', () => {
+  const web = planTrials('load', [], { LAB_D: '7890' })
+  const video = videoTrials('load')
+  for (const trials of [web, video]) {
+    assert.deepEqual(trials.map(t => t.round), [1, 1, 2, 2, 3, 3])
+    assert.deepEqual(trials.map(t => t.paired), [true, false, false, true, true, false])
+  }
+  assert.ok(web.every(t => t.path === 'D' && t.mode === 'web' && !t.parallel))
+  assert.throws(() => planTrials('load', ['A'], { LAB_D: '7890' }))
+  assert.throws(() => planTrials('load', [], {}))
+  assert.ok(video.every(t => t.hd && t.readAhead === 12 && t.segments === 15 && t.maxSeconds === 90))
+  const [long] = videoTrials('long')
+  assert.ok(long.hd && !long.paired && long.segments * 4 === 300 && long.maxSeconds > 300)
+})
+
+test('viewport counts distinguish loaded, pending, broken and absent images', () => {
+  const { snapshot } = require('./web.cjs')
+  const images = []
+  const measure = () => require('node:vm').runInNewContext(`(${snapshot})()`, {
+    document: { images }, innerWidth: 1440, innerHeight: 900, window: { metrics: {} },
+    performance: { now: () => 8000, getEntriesByType: () => [{}], getEntriesByName: () => [] },
+  })
+  assert.equal(measure().images, 0)
+  const image = (currentSrc, complete, naturalWidth, top = 0) => ({
+    currentSrc, complete, naturalWidth, getAttribute: () => 'image.jpg',
+    getBoundingClientRect: () => ({ width: 10, height: 10, left: 0, right: 10, top, bottom: top + 10 }),
+  })
+  images.push(image('ok', true, 10), image('broken', true, 0), image('waiting', false, 0),
+    image('', false, 0), image('below', true, 10, 900))
+  const result = measure()
+  assert.deepEqual([result.images, result.loaded, result.pending, result.broken], [4, 1, 2, 1])
+})
+
+test('background load accounts for interruption, reports failure and stops on errors', async t => {
+  const { EventEmitter } = require('node:events')
+  const { withDownload } = require('./load.cjs')
+  const before = process.env.LAB_D
+  t.after(() => {
+    if (before === undefined) delete process.env.LAB_D
+    else process.env.LAB_D = before
+  })
+  let child
+  t.mock.method(require('node:child_process'), 'spawn', () => {
+    child = new EventEmitter()
+    child.stdout = new EventEmitter()
+    child.kill = () => { child.killed = true; child.emit('close', null) }
+    return child
+  })
+  delete process.env.LAB_D
+  await assert.rejects(withDownload(() => assert.fail('started without proxy')), /proxy port/)
+  process.env.LAB_D = '7890'
+  const { load } = await withDownload(() => child.stdout.emit('data', Buffer.from('part')))
+  assert.equal(load.bytes, 4)
+  assert.equal(load.completed, 0)
+  assert.equal(child.killed, true)
+  const truncated = await withDownload(() => child.emit('close', 0))
+  assert.equal(truncated.load.failed, true)
+  await assert.rejects(withDownload(() => { throw Error('page') }), /page/)
+  assert.equal(child.killed, true)
+})
+
 test('use the final response and only a strong tag or valid UTC date for If-Range', () => {
   const date = 'Wed, 21 Oct 2015 07:28:00 GMT'
   const headers = `HTTP/1.1 200 Connection established\r\nETag: "proxy"\r\n\r\nHTTP/2 206\r\n` +

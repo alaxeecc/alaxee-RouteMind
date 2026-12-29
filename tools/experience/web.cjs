@@ -1,6 +1,6 @@
 // These checks only return timings and aggregate counts from isolated public pages.
-const { chromium } = require('playwright-core')
-const { localProxy } = require('./checks.cjs')
+const { localProxy, loadOrder } = require('./checks.cjs')
+const { withDownload } = require('./load.cjs')
 const { setTimeout: wait } = require('node:timers/promises')
 
 const sites = {
@@ -30,8 +30,11 @@ function snapshot() {
   const visible = [...document.images].filter(im => {
     const r = im.getBoundingClientRect()
     return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 &&
-      r.top < innerHeight && r.left < innerWidth && !!im.currentSrc
+      r.top < innerHeight && r.left < innerWidth && (im.currentSrc || im.getAttribute('src') || im.srcset)
   })
+  // A lazy image may not have a selected source yet. Don't count it as loaded or broken.
+  const loaded = visible.filter(im => im.complete && im.naturalWidth > 0).length
+  const broken = visible.filter(im => im.currentSrc && im.complete && !im.naturalWidth).length
   return {
     ...window.metrics,
     lastScript: last(r => r.initiatorType === 'script'),
@@ -43,12 +46,11 @@ function snapshot() {
     htmlEnd: Math.round(nav.responseEnd) || null,
     dom: Math.round(nav.domContentLoadedEventEnd) || null,
     fcp: Math.round(performance.getEntriesByName('first-contentful-paint')[0]?.startTime) || null,
-    images: visible.length,
-    loaded: visible.filter(im => im.complete && im.naturalWidth > 0).length,
+    images: visible.length, loaded, broken, pending: visible.length - loaded - broken,
   }
 }
 
-async function measure(ctx, site, disableCache) {
+async function measure(ctx, site, disableCache, followUp = false) {
   const out = { site, errors: {}, aborted: 0 }
   const page = await ctx.newPage()
   const count = req => {
@@ -73,6 +75,10 @@ async function measure(ctx, site, disableCache) {
     if (!response.ok()) return { ...out, failure: 'http' }
     await wait(Math.max(0, 8000 - (performance.now() - start)))
     Object.assign(out, await page.evaluate(snapshot))
+    if (followUp && (!out.lcp || !out.images || out.pending || out.broken)) {
+      await wait(Math.max(0, 15000 - (performance.now() - start)))
+      out.late = await page.evaluate(snapshot)
+    }
   } catch (err) {
     out.failure = err.name
   } finally {
@@ -82,17 +88,19 @@ async function measure(ctx, site, disableCache) {
 }
 
 async function run() {
+  const { chromium } = require('playwright-core')
   const mode = process.argv[2] ?? 'sites'
-  if (!['sites', 'cache'].includes(mode)) throw Error('Expected sites or cache')
+  if (!['sites', 'cache', 'load'].includes(mode)) throw Error('Expected sites, cache or load')
   const browser = await chromium.launch({ channel: 'msedge', headless: true, proxy: localProxy(process.env.LAB_D) })
   try {
     const names = Object.keys(sites)
     for (let n = 0; n < 3; n++) {
       const order = mode === 'cache' ? ['github'] : names.slice(n).concat(names.slice(0, n))
-      for (const site of order) {
+      for (const site of order) for (const paired of mode === 'load' ? loadOrder(n + 1) : [false]) {
         const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
         try {
-          const initial = await measure(ctx, site)
+          const visit = () => measure(ctx, site, undefined, mode === 'load')
+          const initial = paired ? await withDownload(visit) : await visit()
           console.log(JSON.stringify({ round: n + 1, visit: 'initial', ...initial }))
           if (mode !== 'cache') continue
           // Share the initial visit in each pair. Bypass applies to one new page only.
@@ -110,4 +118,5 @@ async function run() {
   }
 }
 
-run().catch(err => { console.error(err.name); process.exitCode = 1 })
+if (require.main === module) run().catch(err => { console.error(err.name); process.exitCode = 1 })
+module.exports = { measure, snapshot }
