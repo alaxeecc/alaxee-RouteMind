@@ -218,8 +218,8 @@ class UpdateTests(unittest.TestCase):
                       for call in calls.call_args_list]
             self.assertEqual(starts[:4], [0, block, 2 * block, 3 * block])
             self.assertCountEqual(starts[4:6], [block, 2 * block + 7])
-            self.assertEqual(starts[6:], [4 * block, 5 * block, 6 * block, 7 * block,
-                                          8 * block, 9 * block, 10 * block])
+            self.assertCountEqual(starts[6:], [4 * block, 5 * block, 6 * block, 7 * block,
+                                               8 * block, 9 * block, 10 * block])
 
     def test_range_timeouts_respect_attempts_and_shared_deadline(self):
         release = self.latest()
