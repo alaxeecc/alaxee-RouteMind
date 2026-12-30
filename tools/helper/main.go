@@ -20,7 +20,7 @@ import (
 
 const title = "RouteMind PowerShell 助手"
 const exeName = "routemind-helper.exe"
-const Version = "26.11"
+const Version = "26.12"
 
 func main() {
 	run := flag.Bool("run", false, "后台运行")

@@ -91,7 +91,7 @@ async function run() {
   const { chromium } = require('playwright-core')
   const mode = process.argv[2] ?? 'sites'
   if (!['sites', 'cache', 'load'].includes(mode)) throw Error('Expected sites, cache or load')
-  const browser = await chromium.launch({ channel: 'msedge', headless: true, proxy: localProxy(process.env.LAB_D) })
+  const browser = await chromium.launch({ channel: 'msedge', headless: true, chromiumSandbox: true, proxy: localProxy(process.env.LAB_D) })
   try {
     const names = Object.keys(sites)
     for (let n = 0; n < 3; n++) {

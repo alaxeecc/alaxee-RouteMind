@@ -603,6 +603,100 @@ test('CDP throttling requires matching evidence on both main documents in either
   }
 })
 
+test('direct visits are a separate comparison to clicks, with the same protocol and load', () => {
+  const env = { LAB_D: '7890' }
+  assert.throws(() => planTrials('direct', ['D'], env))
+  assert.throws(() => planTrials('direct', [], {}))
+  const trials = planTrials('direct', [], env)
+  assert.equal(trials.length, 12)
+  for (const paired of [true, false]) {
+    const rows = trials.filter(t => t.paired === paired)
+    assert.deepEqual(rows.map(t => t.direct), [true, false, false, true, true, false])
+    assert.deepEqual(rows.map(t => t.round), [1, 1, 2, 2, 3, 3])
+    assert.ok(rows.every(t => t.path === 'D' && !t.parallel && t.streams && !t.disableHttp2))
+  }
+  assert.equal(trials.at(-1).paired, false)
+})
+
+test('direct visits require one exact 200 document, a commit and a visible heading', async () => {
+  const { EventEmitter } = require('node:events')
+  const { navigate } = require('./edge.cjs')
+  for (const fault of ['http', 'address', 'replacement', 'response', 'heading', null]) {
+    const page = new EventEmitter()
+    const url = 'https://huggingface.co/models'
+    const frame = { url: () => url }
+    page.mainFrame = () => frame
+    page.url = frame.url
+    page.waitForURL = async () => {}
+    const timeout = () => { throw Object.assign(Error(), { name: 'TimeoutError' }) }
+    page.getByRole = () => ({ first: () => ({ waitFor: async () => { if (fault === 'heading') timeout() } }) })
+    const visits = []
+    page.goto = async (target, options) => {
+      visits.push([target, options])
+      const req = { frame: () => frame, isNavigationRequest: () => true, redirectedFrom: () => null,
+        url: () => fault === 'address' ? url + '?other' : url }
+      page.emit('request', req)
+      if (fault === 'response') timeout()
+      page.emit('response', { request: () => req, status: () => fault === 'http' ? 500 : 200 })
+      if (fault === 'replacement') page.emit('request', { ...req })
+      page.emit('framenavigated', frame)
+    }
+    const out = {}
+    await navigate(page, null, out)
+    assert.deepEqual(visits, [[url, { waitUntil: 'commit', timeout: 10000 }]])
+    assert.equal(out.stage ?? null, fault)
+    assert.equal(out.clickReturned, undefined)
+    assert.equal(out.navigation !== undefined, !fault)
+    assert.equal(page.eventNames().length, 0)
+  }
+})
+
+test('cold visits measure only the selected path, including bytes received before a failure', async t => {
+  const { EventEmitter } = require('node:events')
+  const { browse } = require('./edge.cjs')
+  const home = 'https://huggingface.co/', models = home + 'models'
+  let clock = 0
+  t.mock.method(performance, 'now', () => clock)
+  for (const { direct, fail, path, total, received, click } of [
+    { direct: true, path: [models], total: 120, received: 12 },
+    { direct: false, path: [home, models], total: 220, received: 22, click: 100 },
+    { direct: false, fail: true, path: [home], received: 10 },
+  ]) {
+    const visits = []
+    let bytes = 100, current = 'about:blank', closed = false
+    const page = new EventEmitter()
+    const frame = { url: () => current }
+    page.mainFrame = () => frame
+    page.url = frame.url
+    page.addInitScript = async () => { bytes += 5; clock += 50 }
+    function document(url) {
+      visits.push(url)
+      current = url
+      clock += 100
+      bytes += 10
+      const req = { frame: () => frame, url: () => url, isNavigationRequest: () => true,
+        redirectedFrom: () => null, resourceType: () => 'document' }
+      const response = { request: () => req, status: () => fail ? 503 : 200, ok: () => !fail }
+      page.emit('request', req)
+      page.emit('response', response)
+      page.emit('framenavigated', frame)
+      return response
+    }
+    page.goto = document
+    page.locator = () => ({ first: () => ({ waitFor() {}, click: () => document(models) }) })
+    page.waitForURL = () => {}
+    page.getByRole = () => ({ first: () => ({ waitFor() { clock += 20; bytes += 2 } }) })
+    const browser = { newContext: () => ({ newPage: () => page, close() { closed = true; bytes += 10 } }) }
+    const result = await browse(browser, '8123', { direct }, () => bytes)
+    assert.equal(closed, true)
+    assert.deepEqual(visits, path)
+    assert.equal(result.stage, fail ? 'home' : undefined)
+    assert.equal(result.totalMs, total)
+    assert.equal(result.downloadBytes, received)
+    assert.equal(result.clickAtMs, click)
+  }
+})
+
 test('protocol pairs keep the entry and workload fixed, ending on defaults', () => {
   const trials = planTrials('protocol', [], { LAB_D: '7890' })
   assert.throws(() => planTrials('protocol', ['D'], { LAB_D: '7890' }))
@@ -663,6 +757,22 @@ test('background load accounts for interruption, reports failure and stops on er
   assert.equal(load.bytes, 4)
   assert.equal(load.completed, 0)
   assert.equal(child.killed, true)
+  const warmed = withDownload(async bytes => {
+    assert.equal(bytes(), 5)
+    child.stdout.emit('data', Buffer.from('during'))
+    return { received: bytes() }
+  }, { waitForData: true })
+  child.stdout.emit('data', Buffer.from('first'))
+  const sample = await warmed
+  assert.equal(sample.load.bytes, 11)
+  assert.equal(sample.received, 11)
+  assert.equal(sample.load.ready, true)
+  const failed = withDownload(bytes => ({ received: bytes() }), { waitForData: true })
+  child.emit('close', 1)
+  const earlyExit = await failed
+  assert.equal(earlyExit.load.ready, false)
+  assert.equal(earlyExit.load.failed, true)
+  assert.equal(earlyExit.received, 0)
   const truncated = await withDownload(() => child.emit('close', 0))
   assert.equal(truncated.load.failed, true)
   await assert.rejects(withDownload(() => { throw Error('page') }), /page/)

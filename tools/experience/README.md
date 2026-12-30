@@ -245,6 +245,20 @@ node tools/experience/edge.cjs scroll
 2. 打开工具栏弹窗，核对所示地址恰为公开的 `https://huggingface.co/models`。一侧点击「在隐私窗口打开此链接」，另一侧在同一浏览器另开普通窗口访问同一地址。原标签保留，两次都从开窗操作开始各限 10 秒。对照前重新确认原导航还在等待。
 3. 分别核实窗口归属、目标地址、HTTP 200 和 Models 标题可见。开发机只记相对时间和是否同一上下文，不输出标识。目标出现在地址栏不代表已提交。对照用的直达不计入首次点击。完成对照后关闭临时进程，执行 `edge.cjs load` 复核原流程。
 
+### 直接打开与首页点击
+
+```powershell
+node tools/experience/edge.cjs direct
+```
+
+用 `LAB_D` 在全新沙箱 Edge 中交替比较直接打开固定公开 Models 地址和从首页尽早点击。默认协议，启用内存连接观测，单独与限速下载各三对，第二对反序。首页提交限 8 秒，随后等链接可见限 3 秒，出现即点击，省去常规流程的 8 秒观察。直达以一次 `goto` 等待提交，限 10 秒。两侧沿用相同的目标地址、单次主文档请求、HTTP 200、主框架提交和标题可见检查。
+
+并行组在访问前最多等 8 秒，收到首批下载数据后即开始。`load.ready` 表示等待结束时已有数据。`web.downloadBytes` 只统计开始访问至标题可见或失败之间收到的数据。未就绪、期间无数据或负载失败时单列，不计入有效并行对照。
+
+`totalMs` 从发起首个页面请求前计至标题可见，包含首页耗时，不含启动浏览器和等待下载开始。`navigation` 从打开目标或点击算起。失败保留阶段，禁止与常规首跳混算。两种访问方式的首页资源、站点状态、请求来源和连接复用均可能不同，结果只能衡量路径整体表现。直接打开成功不能证明首页点击故障已修复。
+
+复核桌面直达入口时，按下方兼容窗口的隔离步骤启动。调用 `arguments(profile, port, direct=True)`，先核实末尾为固定 Models 地址、保留 `--inprivate` 且没有 `--disable-http2`，再把地址换成 `about:blank` 接入观测。使用 `direct` 每对相反的顺序，两个窗口都保持默认协议，只改变起始地址和是否点击。使用 CDP 检查协议，不采集连接跟踪。每次关闭独立进程，最后用 `edge.cjs load` 复核原流程。
+
 ### 导航协议对照
 
 ```powershell
@@ -259,7 +273,7 @@ node tools/experience/edge.cjs protocol
 
 ### 兼容窗口复核
 
-使用系统 Edge 和手动指定的 `LAB_D`，不启动安装版或查询实际助手。分别用全新临时目录调用 [models_window.py](../../models_window.py) 的 `arguments` 生成参数。桌面入口直接打开固定首页。为先接好观测，在自动化复核中只把末尾首页换成 `about:blank`，添加 `--headless`、`--remote-debugging-pipe`、`--enable-automation`、`--disable-background-networking`。用 `launchPersistentContext` 打开该目录，保留沙箱，关闭默认启动参数和下载，视口设为 1440 × 900。核对启动参数后再访问首页。
+使用系统 Edge 和手动指定的 `LAB_D`，不启动安装版或查询实际助手。分别用全新临时目录调用 [models_window.py](../../models_window.py) 的 `arguments` 生成参数。兼容入口打开固定首页。为先接好观测，在自动化复核中只把末尾首页换成 `about:blank`，添加 `--headless`、`--remote-debugging-pipe`、`--enable-automation`、`--disable-background-networking`。用 `launchPersistentContext` 打开该目录，保留沙箱，关闭默认启动参数和下载，视口设为 1440 × 900。核对启动参数后再访问首页。
 
 - 沿用 `planTrials('protocol', [], process.env)` 的 12 次顺序。两侧保留 `--inprivate`，仅对照侧去掉 `--disable-http2`。反序批逐对交换两侧。随后按 `load` 的六次顺序同时去掉这两个开关，保留观测。最后用原版 `edge.cjs load` 独立复核。
 - 使用 `observeProtocol`、`imageCounts` 和 `navigate`，不拦截请求。并行组在进程就绪后用 `withDownload` 包裹页面操作。约第 8 秒实际点击首页可见的 Models 链接。首跳通过须有目标 HTTP 200、提交到准确的 `https://huggingface.co/models` 且标题按时可见。缺失、超时与重试分列。
