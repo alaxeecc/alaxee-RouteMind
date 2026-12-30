@@ -112,8 +112,8 @@ class Panel(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("RouteMind · 会话代理与网页助手")
-        self.geometry("760x510")
-        self.minsize(700, 460)
+        # Let Tk expand with scaled fonts and status changes instead of clipping the toolbar.
+        self.minsize(760, 510)
         self.configure(bg=BG, padx=24, pady=18)
         self.option_add("*Font", (FONT, 10))
         self.manager = None
@@ -151,7 +151,7 @@ class Panel(tk.Tk):
 
         footer = tk.Frame(self, bg=BG)
         footer.pack(fill="x", pady=(10, 0))
-        label(footer, "PowerShell 5.1 / 7 的 profile 由你显式启用；不会改变系统代理。", fg=MUTED).pack(side="left")
+        label(footer, "按需启用 PowerShell 5.1 / 7 的 profile，系统代理不变。", fg=MUTED).pack(side="left")
         self.update_button = tk.Button(
             footer, text=f"{VERSION} · 检查面板更新", command=self.check_panel_update,
             font=(FONT, 9), cursor="hand2", bg=BG, fg=TEAL, relief="flat", bd=0,
@@ -281,7 +281,7 @@ class Panel(tk.Tk):
         label(win, f"PowerShell 助手：{installed() or '未安装'}", 14, TEAL, True).pack(fill="x")
         label(win, "RouteMind 不再提供网络规则、DNS、测速、下载池、浏览器规则或 IDM 管理。",
               fg=MUTED, wraplength=560, justify="left").pack(fill="x", pady=10)
-        label(win, "此处管理 PowerShell 会话代理。网页助手可从主面板单独导出。",
+        label(win, "主面板顶部的「网页助手」可打开独立 Edge 窗口或导出扩展。",
               fg=MUTED, wraplength=560, justify="left").pack(fill="x", pady=(0, 12))
         line = tk.Frame(win, bg=BG)
         line.pack(fill="x", pady=5)

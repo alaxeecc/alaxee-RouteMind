@@ -1,4 +1,4 @@
-"""Exercise desktop status without starting Tk, a helper, or the installed application."""
+"""Exercise desktop layout and status without starting a helper or the installed application."""
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -206,6 +206,40 @@ class PanelUpdateTests(unittest.TestCase):
                 self.assertEqual(restart.called, error is None)
                 self.assertEqual(panel.destroy.called, not (error or launch_error))
                 self.assertEqual(dialogs.showerror.called, bool(error or launch_error))
+
+
+@unittest.skipUnless(models_window.os.name == 'nt', 'Windows only')
+class PanelLayoutTests(unittest.TestCase):
+    def test_scaled_panel_keeps_web_assistant_and_other_actions_visible(self):
+        tk = desktop.tk
+        initialize = tk.Tk.__init__
+
+        def transparent_panel(panel):
+            initialize(panel)
+            panel.attributes('-alpha', 0)
+            panel.tk.call('tk', 'scaling', 192 / 72)
+
+        def buttons(parent):
+            for child in parent.winfo_children():
+                if isinstance(child, tk.Button):
+                    yield child
+                yield from buttons(child)
+
+        with patch.object(tk.Tk, '__init__', transparent_panel), patch.object(desktop.Panel, 'after'), \
+                patch.object(desktop, 'installed', return_value=desktop.VERSION), \
+                patch.object(desktop, 'helper_state', return_value='live'), \
+                patch.object(desktop.shell_integration, 'fetch_active_port', return_value=8123):
+            panel = desktop.Panel()
+            self.addCleanup(panel.destroy)
+            panel.refresh()
+            panel.update()
+            actions = {widget['text']: widget for widget in buttons(panel)}
+            self.assertIn('网页助手', actions)
+            for name, widget in actions.items():
+                with self.subTest(button=name):
+                    self.assertTrue(widget.winfo_ismapped())
+                    self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())
+                    self.assertGreaterEqual(widget.winfo_height(), widget.winfo_reqheight())
 
 
 class DesktopStatusTests(unittest.TestCase):
