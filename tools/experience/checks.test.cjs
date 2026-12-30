@@ -160,14 +160,36 @@ test('HTTP/2 diagnostics require a unique stream and never return raw trace fiel
   const io = [...rows, reply, alive, job, pool, init, bytes(1, 500), bytes(7, 110), bytes(8, 130),
     bytes(10, 600, 2), { ...bytes(9, 800), pid: 10 }, bytes(325, 700), bytes(360, 900),
     event('SOCKET_BYTES_SENT', 6, 'sock', { byte_count: 80, bytes: 'private' })]
-  assert.deepEqual((await run(io)).socketBytes, { sent: 80, received: 240 })
+  assert.deepEqual((await run(io)).socketBytes, { sent: 80, received: 240, receivedBefore: 500 })
   const resetAtSend = event('HTTP2_SESSION_SEND_RST_STREAM', 6, 'session', { stream_id: 3 })
-  assert.deepEqual((await run([...io, resetAtSend])).socketBytes, { sent: 0, received: 0 })
-  assert.deepEqual((await run(io.filter(row => row !== reply))).socketBytes, { sent: 80, received: 1840 })
+  assert.deepEqual((await run([...io, resetAtSend])).socketBytes, { sent: 0, received: 0, receivedBefore: 500 })
+  assert.deepEqual((await run(io.filter(row => row !== reply))).socketBytes, { sent: 80, received: 1840, receivedBefore: 500 })
+  const tls = (time, count) => event('SSL_SOCKET_BYTES_RECEIVED', time, 'sock', { byte_count: count, bytes: 'private' })
+  const window = (time, size) => event('HTTP2_SESSION_UPDATE_RECV_WINDOW', time, 'session', { window_size: size })
+  const header = stream_id => event('HTTP2_SESSION_RECV_HEADERS', 3, 'session', { stream_id, fin: false })
+  const flow = await run([...io, tls(4, 420), tls(6, 93), tls(325, 555), window(2, 600), window(5, 500),
+    window(6, 300), window(325, 0), header(1), header(5), header(7),
+    event('HTTP2_SESSION_RECV_DATA', 4, 'session', { stream_id: 5, fin: true }),
+    event('HTTP2_SESSION_RECV_RST_STREAM', 5, 'session', { stream_id: 7 })])
+  assert.equal(flow.receiveWindowBefore, 500)
+  assert.equal(flow.minReceiveWindow, 300)
+  assert.equal(flow.priorOpenResponses, 1)
+  assert.deepEqual(flow.socketBytes, { sent: 80, received: 240, receivedBefore: 500, tlsReceivedBefore: 420, tlsReceived: 93 })
+  assert.equal((await run([...io, tls(4, 420)])).socketBytes.tlsReceived, 0)
+  assert.equal((await run([...io, tls(7, 93)])).socketBytes.tlsReceived, undefined)
+  assert.equal((await run([...io, window(2, 0)])).receiveWindowBefore, 0)
+  const otherSession = await run([...io, { ...window(5, 0), pid: 8 }, { ...header(3), pid: 8 },
+    event('SSL_SOCKET_BYTES_RECEIVED', 4, 'sock', { byte_count: 20 }, 2)])
+  assert.equal(otherSession.receiveWindowBefore, undefined)
+  assert.equal(otherSession.minReceiveWindow, undefined)
+  assert.equal(otherSession.priorOpenResponses, 0)
+  assert.equal(otherSession.socketBytes.tlsReceivedBefore, undefined)
+  assert.equal((await run([...io, window(2, 15), window(7, 0), resetAtSend])).minReceiveWindow, 15)
+  assert.equal((await run([...io, event('HTTP2_SESSION_RECV_HEADERS', 4, 'session', { stream_id: 5 })])).priorOpenResponses, undefined)
   assert.equal((await run(io, true)).socketBytes, undefined)
   assert.equal((await run(io.map(row => row === job ? { ...row, pid: 10 } : row))).socketBytes, undefined)
   const close = event('HTTP2_SESSION_CLOSE', 8, 'session', { net_error: -352 })
-  assert.deepEqual((await run([...io, close])).socketBytes, { sent: 80, received: 110 })
+  assert.deepEqual((await run([...io, close])).socketBytes, { sent: 80, received: 110, receivedBefore: 500 })
   for (const link of [alive, job, pool, init]) {
     assert.equal((await run([...io, link])).socketBytes, undefined)
     assert.equal((await run(io.filter(row => row !== link))).socketBytes, undefined)

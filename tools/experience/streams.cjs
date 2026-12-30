@@ -10,6 +10,7 @@ const events = new Set([
   'HTTP2_SESSION_SEND_RST_STREAM', 'HTTP2_SESSION_CLOSE', 'HTTP2_SESSION_RECV_GOAWAY',
   'HTTP2_SESSION_PING', 'HTTP2_SESSION_INITIALIZED', 'SOCKET_POOL_BOUND_TO_SOCKET',
   'SOCKET_POOL_BOUND_TO_CONNECT_JOB', 'SOCKET_ALIVE', 'SOCKET_BYTES_SENT', 'SOCKET_BYTES_RECEIVED',
+  'SSL_SOCKET_BYTES_RECEIVED', 'HTTP2_SESSION_UPDATE_RECV_WINDOW',
 ])
 
 // Discard headers, URLs, socket addresses and unrelated events at ingestion.
@@ -27,6 +28,8 @@ function select(event) {
     name, document, time: event.ts, process: event.pid, id: event.id2?.local,
     created: p.source_start_time, job: p.source_dependency?.id, stream: p.stream_id,
     bytes: Number.isSafeInteger(p.byte_count) && p.byte_count > 0 ? p.byte_count : undefined,
+    windowSize: name === 'HTTP2_SESSION_UPDATE_RECV_WINDOW' && Number.isSafeInteger(p.window_size) ? p.window_size : undefined,
+    fin: typeof p.fin === 'boolean' ? p.fin : undefined,
     error: Number.isInteger(p.net_error) ? p.net_error : undefined,
     ack: typeof p.is_ack === 'boolean' ? p.is_ack : undefined,
   }
@@ -66,13 +69,22 @@ function socketActivity(rows, session, sent, until) {
   if (!Number.isSafeInteger(job?.job) || job.time > pool.time) return
   const socket = only(local.filter(e => e.name === 'SOCKET_ALIVE' && e.job === job.job))
   if (!socket?.id || socket.created == null || socket.time > job.time) return
-  const io = local.filter(e => sameSource(e, socket) && e.bytes && e.time >= socket.time &&
-    (e.name === 'SOCKET_BYTES_SENT' || e.name === 'SOCKET_BYTES_RECEIVED'))
-  if (!io.some(e => e.time <= init.time)) return
-  const waiting = io.filter(e => e.time >= sent.time && e.time < until)
-  const total = name => waiting.reduce((n, e) => n + (e.name === name ? e.bytes : 0), 0)
-  // Socket totals include other streams and control frames, even on a silent target stream.
-  return { sent: total('SOCKET_BYTES_SENT'), received: total('SOCKET_BYTES_RECEIVED') }
+  const io = local.filter(e => sameSource(e, socket) && e.bytes && e.time >= socket.time && e.time < until)
+  if (!io.some(e => e.time <= init.time && (e.name === 'SOCKET_BYTES_SENT' || e.name === 'SOCKET_BYTES_RECEIVED'))) return
+  const before = io.filter(e => e.time < sent.time)
+  const waiting = io.filter(e => e.time >= sent.time)
+  const total = (events, name) => events.reduce((n, e) => n + (e.name === name ? e.bytes : 0), 0)
+  // Both layers count traffic for the whole connection. Never add them together.
+  const result = {
+    sent: total(waiting, 'SOCKET_BYTES_SENT'), received: total(waiting, 'SOCKET_BYTES_RECEIVED'),
+    receivedBefore: total(before, 'SOCKET_BYTES_RECEIVED'),
+  }
+  const tlsBefore = total(before, 'SSL_SOCKET_BYTES_RECEIVED')
+  if (tlsBefore) {
+    result.tlsReceivedBefore = tlsBefore
+    result.tlsReceived = total(waiting, 'SSL_SOCKET_BYTES_RECEIVED')
+  }
+  return result
 }
 
 function summarize(rows, lost) {
@@ -92,17 +104,28 @@ function summarize(rows, lost) {
   const waiting = after.filter(e => e.time < until)
   const other = waiting.filter(e => e.stream !== sent.stream && incoming(e))
   // Count observed sends still waiting for their first headers, not all active streams.
-  const pending = new Set()
+  const pending = new Set(), open = new Set()
+  let windowBefore, minWindow, unknownFin = false
   for (const e of session) {
-    if (e.time >= sent.time) break
-    if (!Number.isInteger(e.stream)) continue
+    if (e.time < until && e.windowSize !== undefined) {
+      if (e.time < sent.time) windowBefore = e.windowSize
+      minWindow = Math.min(minWindow ?? Infinity, e.windowSize)
+    }
+    if (e.time >= sent.time || !Number.isInteger(e.stream)) continue
     if (e.name === 'HTTP2_SESSION_SEND_HEADERS') pending.add(e.stream)
     if (e.name === 'HTTP2_SESSION_RECV_HEADERS' || e.name.endsWith('_RST_STREAM')) pending.delete(e.stream)
+    if (incoming(e)) {
+      if (e.fin === undefined) unknownFin = true
+      if (e.fin === false) open.add(e.stream)
+    }
+    if ((incoming(e) && e.fin === true) || e.name.endsWith('_RST_STREAM')) open.delete(e.stream)
   }
   const ms = e => e && Math.round((e.time - start.time) / 1000)
   return {
     state: 'matched', sameHomeSession: first && sameSource(first.sent, sent),
     firstStream: sent.stream === 1, priorWithoutHeaders: pending.size,
+    priorOpenResponses: unknownFin ? undefined : open.size,
+    receiveWindowBefore: windowBefore, minReceiveWindow: minWindow,
     socketBytes: socketActivity(rows, session, sent, until),
     pingMs: ms(waiting.find(e => e.name === 'HTTP2_SESSION_PING' && e.ack === false)),
     pingAckMs: ms(waiting.find(e => e.name === 'HTTP2_SESSION_PING' && e.ack === true)),
