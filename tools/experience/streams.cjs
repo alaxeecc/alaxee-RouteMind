@@ -28,6 +28,7 @@ function select(event) {
     name, document, time: event.ts, process: event.pid, id: event.id2?.local,
     created: p.source_start_time, job: p.source_dependency?.id, stream: p.stream_id,
     bytes: Number.isSafeInteger(p.byte_count) && p.byte_count > 0 ? p.byte_count : undefined,
+    dataSize: name === 'HTTP2_SESSION_RECV_DATA' && Number.isSafeInteger(p.size) && p.size >= 0 ? p.size : undefined,
     windowSize: name === 'HTTP2_SESSION_UPDATE_RECV_WINDOW' && Number.isSafeInteger(p.window_size) ? p.window_size : undefined,
     fin: typeof p.fin === 'boolean' ? p.fin : undefined,
     error: Number.isInteger(p.net_error) ? p.net_error : undefined,
@@ -85,6 +86,28 @@ function socketActivity(rows, session, sent, until) {
     result.tlsReceived = total(waiting, 'SSL_SOCKET_BYTES_RECEIVED')
   }
   return result
+}
+
+// Count only frames on streams for which this trace saw an earlier send on this
+// session. A local reset can precede queued response data; it is not a drain.
+function earlierTraffic(session, sent, until) {
+  const earlier = new Set(), reset = new Set(), active = new Set()
+  let frames = 0, bytes = 0, afterReset = 0, missingSize = false
+  for (const event of session) {
+    if (event.time >= until) break
+    const id = event.stream
+    if (!Number.isInteger(id) || id <= 0 || id === sent.stream) continue
+    if (event.name === 'HTTP2_SESSION_SEND_HEADERS' && event.time < sent.time) earlier.add(id)
+    if (!earlier.has(id)) continue
+    if (event.name === 'HTTP2_SESSION_SEND_RST_STREAM') reset.add(id)
+    if (event.time < sent.time || event.name !== 'HTTP2_SESSION_RECV_DATA') continue
+    active.add(id)
+    frames++
+    if (event.dataSize === undefined) missingSize = true
+    else bytes += event.dataSize
+    if (reset.has(id)) afterReset++
+  }
+  return { streams: active.size, frames, bytes: missingSize ? undefined : bytes, afterReset }
 }
 
 function summarize(rows, lost) {
@@ -147,6 +170,7 @@ function summarize(rows, lost) {
     priorOpenResponses: unknownFin ? undefined : open.size,
     receiveWindowBefore: windowBefore, minReceiveWindow: minWindow,
     socketBytes: socketActivity(rows, session, sent, until),
+    earlierData: earlierTraffic(session, sent, until),
     pingMs: ms(waiting.find(e => e.name === 'HTTP2_SESSION_PING' && e.ack === false)),
     pingAckMs: ms(waiting.find(e => e.name === 'HTTP2_SESSION_PING' && e.ack === true)),
     sendMs: ms(sent), replyMs: ms(reply), lastInboundBeforeSendMs: ms(previous),

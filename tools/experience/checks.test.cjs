@@ -426,6 +426,24 @@ test('HTTP/2 diagnostics require a unique stream and never return raw trace fiel
   assert.equal((await run([...io, event('HTTP2_SESSION_RECV_HEADERS', 4, 'session', { stream_id: 5 })])).priorOpenResponses, undefined)
   assert.equal((await run(io, true)).socketBytes, undefined)
   assert.equal((await run(io.map(row => row === job ? { ...row, pid: 10 } : row))).socketBytes, undefined)
+  const earlier = (ms, stream_id, size) => event('HTTP2_SESSION_RECV_DATA', ms, 'session', { stream_id, size })
+  const backlog = [
+    ...rows, reply,
+    event('HTTP2_SESSION_SEND_HEADERS', 1, 'session', { stream_id: 1 }),
+    event('HTTP2_SESSION_SEND_HEADERS', 2, 'session', { stream_id: 7 }),
+    event('HTTP2_SESSION_SEND_HEADERS', 9, 'session', { stream_id: 9 }),
+    event('HTTP2_SESSION_SEND_RST_STREAM', 5, 'session', { stream_id: 7 }),
+    earlier(4, 1, 90), earlier(6, 1, 45), earlier(7, 7, 123), earlier(7, 3, 500),
+    earlier(8, 1, 0), earlier(11, 9, 400), earlier(12, 11, 500), earlier(325, 1, 800),
+    { ...earlier(10, 1, 900), pid: 9 }, { ...earlier(11, 1, 50), id2: { local: 'other' } },
+  ]
+  assert.deepEqual((await run(backlog)).earlierData, { streams: 2, frames: 3, bytes: 168, afterReset: 1 })
+  for (const size of [undefined, -1, 1.5]) {
+    assert.equal((await run([...backlog, earlier(50, 7, size)])).earlierData.bytes, undefined)
+  }
+  assert.deepEqual((await run([...backlog, event('HTTP2_SESSION_RECV_RST_STREAM', 7, 'session',
+    { stream_id: 3 })])).earlierData, { streams: 1, frames: 1, bytes: 45, afterReset: 0 })
+  assert.equal((await run(backlog, true)).earlierData, undefined)
   const close = event('HTTP2_SESSION_CLOSE', 8, 'session', { net_error: -352 })
   assert.deepEqual((await run([...io, close])).socketBytes, { sent: 80, received: 110, receivedBefore: 500 })
   for (const link of [alive, job, pool, init]) {
