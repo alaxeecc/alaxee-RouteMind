@@ -82,11 +82,12 @@ function render(data) {
   const hints = {
     paused: '请先播放视频。', stream: '直播或未知时长，保留播放器控制。',
     error: '播放出错，请在播放器内重试。', enough: '缓冲充足，无需暂停。',
-    ready: '暂停至缓冲 6 秒，连续 2 秒无进展时提前续播。',
+    ready: '目标为可播 6 秒，停止加载时提前续播。',
+    buffering: '正在缓冲，最多等待 10 秒。',
   }
+  const available = video?.playable == null ? '' : `当前倍速可播 ${video.playable.toFixed(1)} 秒。`
   byId('video').textContent = !video ? '当前视口没有可检查的视频。'
-    : buffering ? '正在缓冲，最多等待 10 秒。'
-    : `${video.height ? video.height + 'p · ' : ''}已缓冲 ${video.seconds.toFixed(1)} 秒。${hints[video.state]}`
+    : `${video.height ? video.height + 'p · ' : ''}${available}${hints[video.state]}`
   byId('message').textContent = data.retried ? `已重试 ${data.retried} 张，正在复查…`
     : data.offline ? (data.watching ? '当前离线。1 分钟内恢复联网后继续重试可见图片。' : '当前离线。可开启自动重试，等待网络恢复。')
     : data.watching ? '优先重试可见的大图，每批最多 2 张，共 12 张。关闭弹窗后继续。'

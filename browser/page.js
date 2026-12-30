@@ -136,7 +136,7 @@ function inspectPage(action) {
   if (active) {
     if (action === 'resume') active.finish(true)
     else {
-      result.video = { state: 'buffering' }
+      result.video = active.snapshot()
       return result
     }
   }
@@ -157,30 +157,38 @@ function inspectPage(action) {
     }
     return 0
   }
-  const seconds = ahead()
-  let state = 'ready'
-  if (video.error) state = 'error'
-  else if (video.ended || video.paused || video.seeking) state = 'paused'
-  else if (!Number.isFinite(video.duration) || !video.currentSrc || video.srcObject) state = 'stream'
-  else if (seconds >= 6 || video.duration - video.currentTime <= seconds + 0.25) state = 'enough'
-  result.video = { state, seconds, height: video.videoHeight }
-  if (action !== 'buffer' || state !== 'ready') return result
+  function snapshot() {
+    const seconds = ahead()
+    const rate = video.playbackRate
+    const playable = Number.isFinite(rate) && rate > 0 ? seconds / rate : null
+    return { state: 'buffering', seconds, playable, height: video.videoHeight }
+  }
+  const info = result.video = snapshot()
+  if (video.error) info.state = 'error'
+  else if (video.ended || video.paused || video.seeking || info.playable === null) info.state = 'paused'
+  else if (!Number.isFinite(video.duration) || !video.currentSrc || video.srcObject) info.state = 'stream'
+  else if (info.playable >= 6 || video.duration - video.currentTime <= info.seconds + 0.25) info.state = 'enough'
+  else info.state = 'ready'
+  if (action !== 'buffer' || info.state !== 'ready') return result
 
   // Keep the bounded wait in the tab so closing the popup cannot strand a paused video.
   const source = video.currentSrc
   const cancel = () => finish(false)
-  let best = seconds, idleTicks = 0
+  let best = info.seconds, lastGrowth = performance.now()
   const sameMedia = () => video.isConnected && video.currentSrc === source &&
-    !video.srcObject && Number.isFinite(video.duration)
+    !video.srcObject && Number.isFinite(video.duration) && Number.isFinite(video.playbackRate) && video.playbackRate > 0
   const check = () => {
     if (!sameMedia()) return cancel()
-    const available = ahead()
-    if (available > best) {
-      best = available
-      idleTicks = 0
-    } else idleTicks++
-    // Some players only fetch while playing. Don't hold them paused for the full timeout.
-    if (idleTicks >= 8 || available >= Math.min(6, video.duration - video.currentTime - 0.1)) finish(true)
+    const { seconds, playable } = snapshot()
+    const now = performance.now()
+    if (seconds > best) {
+      best = seconds
+      lastGrowth = now
+    }
+    // Only wait longer for a slow segment if the player demonstrably fetches while paused.
+    const idleLimit = best - info.seconds >= 0.25 && playable < 2 ? 4000 : 2000
+    if (now - lastGrowth >= idleLimit || playable >= 6 ||
+        seconds >= video.duration - video.currentTime - 0.1) finish(true)
   }
   const events = ['play', 'seeking', 'emptied', 'ended', 'error', 'loadstart']
   function finish(resume) {
@@ -193,7 +201,7 @@ function inspectPage(action) {
     if (resume && sameMedia() && video.paused && !video.ended && !video.error &&
         !video.seeking) video.play().catch(() => {})
   }
-  globalThis.routeMindBuffer = { finish }
+  globalThis.routeMindBuffer = { finish, snapshot }
   const timer = setTimeout(() => finish(true), 10000)
   for (const name of events) video.addEventListener(name, cancel)
   // MSE players may append data without a native progress event.

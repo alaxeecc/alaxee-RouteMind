@@ -30,6 +30,7 @@ function fixture(images = [], videos = []) {
 function media() {
   return Object.assign(new EventTarget(), {
     isConnected: true, paused: false, currentSrc: 'blob:private', videoHeight: 1080, currentTime: 20, duration: 60,
+    playbackRate: 1,
     getBoundingClientRect: rect, buffered: { length: 2, start: i => [0, 24][i], end: i => [21, 48][i] },
     pause() { this.paused = true }, async play() { this.paused = false },
   })
@@ -293,6 +294,72 @@ test('bound a burst of automatic retries and clean up at twelve or offline expir
   ctx.window.dispatchEvent(new Event('online'))
   assert.equal(timers.size, 0)
   assert.equal(attempts.length, 12)
+})
+
+test('use contiguous viewing time at the current speed, including changes and the last segment', () => {
+  const v = media()
+  let end = 26
+  v.buffered = { length: 1, start: () => 0, end: () => end }
+  const { run, timers } = fixture([], [v])
+  v.playbackRate = 2
+  assert.equal(run('check').video.playable, 3)
+  assert.equal(run('buffer').video.state, 'buffering')
+  end = 28
+  timers.get(250)()
+  assert.equal(v.paused, true)
+  assert.equal(run('refresh').video.playable, 4)
+  v.playbackRate = 1.25
+  timers.get(250)()
+  assert.equal(v.paused, false)
+  v.playbackRate = 0.5
+  end = 23
+  assert.equal(run('buffer').video.state, 'enough')
+  v.playbackRate = 2
+  v.duration = 24
+  run('buffer')
+  end = 24
+  timers.get(250)()
+  assert.equal(v.paused, false)
+  assert.equal(timers.size, 0)
+  for (const rate of [0, -1, NaN, Infinity]) {
+    v.playbackRate = rate
+    end = 20.5
+    assert.equal(run('buffer').video.state, 'paused')
+    assert.equal(v.paused, false)
+  }
+})
+
+test('popup shows effective viewing time and permits immediate resume', async () => {
+  const video = { state: 'buffering', height: 1080, seconds: 7, playable: 3.5 }
+  const { fields, injections } = await popupFixture({ pendingUrl: undefined }, { video })
+  assert.match(fields.video.textContent, /可播 3.5 秒/)
+  assert.equal(fields.buffer.disabled, false)
+  await fields.buffer.onclick()
+  assert.equal(injections.at(-1).action, 'resume')
+})
+
+test('allow a slow segment only for a growing, nearly exhausted buffer, with a bounded exit', () => {
+  for (const mode of ['arrives', 'stalled', 'no-growth', 'user-play']) {
+    const v = media()
+    const { run, timers } = fixture([], [v])
+    run('buffer')
+    const tick = timers.get(250)
+    if (mode !== 'no-growth') {
+      v.buffered.end = () => 21.5
+      tick()
+    }
+    for (let i = 0; i < 8; i++) tick()
+    if (mode === 'no-growth') {
+      assert.equal(v.paused, false)
+      continue
+    }
+    assert.equal(v.paused, true)
+    if (mode === 'arrives') v.buffered.end = () => 26
+    if (mode === 'user-play') v.dispatchEvent(new Event('play'))
+    for (let i = 0; i < 8 && timers.has(250); i++) tick()
+    assert.equal(v.paused, mode === 'user-play')
+    assert.equal(timers.size, 0)
+  }
 })
 
 test('resume on stalled buffering, reset the wait on progress and reject changed streams', () => {
