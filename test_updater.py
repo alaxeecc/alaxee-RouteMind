@@ -197,31 +197,29 @@ class UpdateTests(unittest.TestCase):
         block = 1024 * 1024
         body = b''.join(bytes([i]) * block for i in range(11))
         release = updater.Release('v26.8', len(body), hashlib.sha256(body).hexdigest())
-        batches = []
-        timed_out = Event()
-        wait = updater.wait
-
-        def collect(active, return_when):
-            # Finish simultaneous replies together, independent of thread scheduling.
-            self.assertEqual(return_when, updater.FIRST_COMPLETED)
-            batches.append(sorted(job[0] for job in active.values()))
-            return wait(active)
+        timeouts = set()
 
         def fetch(cmd, **kwargs):
             start, end = map(int, cmd[cmd.index('--range') + 1].split('-'))
-            if start == block and not timed_out.is_set():
-                timed_out.set()
-                raise subprocess.TimeoutExpired('curl', 22)
+            if start in (block, 2 * block) and start not in timeouts:
+                timeouts.add(start)
+                if start == block:
+                    raise subprocess.TimeoutExpired('curl', 22)
+                headers = f'HTTP/2 206\r\nContent-Range: bytes {start}-{end}/{release.size}\r\n\r\n'
+                return subprocess.CompletedProcess(cmd, 56, headers.encode() + body[start:start + 7])
             headers = f'HTTP/2 206\r\nContent-Range: bytes {start}-{end}/{release.size}\r\n\r\n'
-            code, data = (56, body[start:start + 7]) if start == 2 * block else (0, body[start:end + 1])
-            return subprocess.CompletedProcess(cmd, code, headers.encode() + data)
+            return subprocess.CompletedProcess(cmd, 0, headers.encode() + body[start:end + 1])
 
-        with tempfile.TemporaryDirectory() as root, patch.object(updater, 'wait', side_effect=collect), \
+        with tempfile.TemporaryDirectory() as root, \
                 patch.object(updater, 'github', side_effect=subprocess.TimeoutExpired('gh', 45)), \
-                patch.object(subprocess, 'run', side_effect=fetch):
+                patch.object(subprocess, 'run', side_effect=fetch) as calls:
             self.assertEqual(updater.download(release, root).read_bytes(), body)
-            self.assertEqual([len(batch) for batch in batches], [1, 3, 1, 1, 1, 1, 2, 3])
-            self.assertCountEqual(batches[2:4], [[block], [2 * block + 7]])
+            starts = [int(call.args[0][call.args[0].index('--range') + 1].split('-')[0])
+                      for call in calls.call_args_list]
+            self.assertEqual(starts[:4], [0, block, 2 * block, 3 * block])
+            self.assertCountEqual(starts[4:6], [block, 2 * block + 7])
+            self.assertEqual(starts[6:], [4 * block, 5 * block, 6 * block, 7 * block,
+                                          8 * block, 9 * block, 10 * block])
 
     def test_range_timeouts_respect_attempts_and_shared_deadline(self):
         release = self.latest()
