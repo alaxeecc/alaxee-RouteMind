@@ -9,46 +9,114 @@ test('navigation timeouts distinguish a pending document from a blocked click or
   const { EventEmitter } = require('node:events')
   const { navigate } = require('./edge.cjs')
   for (const [fault, expected] of [['blocked', 'click'], ['pending', 'response'], ['failed', 'request'],
-    ['headers', 'commit'], ['http', 'http'], ['noNavigation', 'navigation'], ['heading', 'heading'], ['ok', null]]) {
+    ['headers', 'commit'], ['http', 'http'], ['noNavigation', 'navigation'], ['wrongTarget', 'address'],
+    ['wrongCommit', 'address'], ['wrongFinal', 'address'], ['heading', 'heading'], ['ok', null]]) {
     const page = new EventEmitter()
-    const frame = { url: () => 'https://huggingface.co/models' }
+    let currentUrl = 'https://huggingface.co/'
+    const frame = { url: () => currentUrl }
     page.mainFrame = () => frame
-    const target = { isNavigationRequest: () => true, url: frame.url, frame: () => frame }
+    page.url = frame.url
+    const target = { isNavigationRequest: () => true, url: () => 'https://huggingface.co/models', frame: () => frame, redirectedFrom: () => null }
     const timeout = () => { throw Object.assign(Error(), { name: 'TimeoutError' }) }
     const link = { click: async opts => {
       assert.equal(opts.timeout, 10000)
       page.emit('request', { ...target, frame: () => ({}) })
-      page.emit('request', { ...target, url: () => 'https://example.org/models' })
+      page.emit('request', { ...target, isNavigationRequest: () => false })
       page.emit('request', { ...target, frame: () => { throw Error('no frame yet') } })
       if (fault === 'blocked') timeout()
       if (fault === 'noNavigation') return
+      if (fault === 'wrongTarget') {
+        page.emit('request', { ...target, url: () => 'https://huggingface.co/models?different' })
+        return
+      }
       page.emit('request', target)
       if (fault === 'pending') timeout()
       if (fault === 'failed') { page.emit('requestfailed', target); timeout() }
       page.emit('response', { request: () => target, status: () => fault === 'http' ? 503 : 200 })
       if (fault === 'headers') timeout()
+      if (fault === 'http') return
+      currentUrl = target.url()
+      if (fault === 'wrongCommit') currentUrl += '?different'
       page.emit('framenavigated', frame)
     } }
     page.waitForURL = async (matches, options) => {
       assert.deepEqual(options, { waitUntil: 'commit', timeout: 10000 })
-      assert.ok(matches(new URL(frame.url())))
-      assert.ok(!matches(new URL(frame.url() + '-other')))
-      assert.ok(!matches(new URL('https://example.org/models')))
       if (fault === 'noNavigation') timeout()
+      assert.equal(matches, 'https://huggingface.co/models')
     }
     page.getByRole = () => ({ first: () => ({ waitFor: async options => {
       assert.equal(options.timeout, 12000)
       if (fault === 'heading') timeout()
+      if (fault === 'wrongFinal') currentUrl += '#changed'
     } }) })
     const out = {}
     await navigate(page, link, out)
     assert.equal(out.stage ?? null, expected, fault)
     if (expected) {
-      assert.equal(out.failure, expected === 'http' ? 'http' : 'TimeoutError')
+      assert.equal(out.failure, ['http', 'address', 'replacement'].includes(expected) ? expected : 'TimeoutError')
       assert.equal(out.navigation, undefined)
     } else assert.ok(out.navigation >= out.modelsCommit)
     assert.equal(page.eventNames().length, 0)
   }
+})
+
+test('a visible heading cannot rescue missing evidence, a redirect or a failed first document', async () => {
+  const { EventEmitter } = require('node:events')
+  const { navigate } = require('./edge.cjs')
+  for (const [fault, stage] of [['history', 'navigation'], ['missingHeaders', 'response'], ['missingCommit', 'commit'],
+    ['redirect', 'replacement'], ['retry', 'request'], ['status', 'http'], ['duringHeading', 'replacement']]) {
+    const page = new EventEmitter()
+    const frame = { url: () => 'https://huggingface.co/models' }
+    const first = { isNavigationRequest: () => true, frame: () => frame, url: frame.url, redirectedFrom: () => null }
+    const next = { ...first, redirectedFrom: () => fault === 'redirect' ? first : null }
+    const respond = (req, code) => page.emit('response', { request: () => req, status: () => code })
+    function replace() {
+      page.emit('request', next)
+      respond(next, 200)
+      page.emit('framenavigated', frame)
+      page.emit('requestfinished', next)
+      page.emit('domcontentloaded')
+    }
+    page.mainFrame = () => frame
+    page.url = frame.url
+    page.waitForURL = async () => {}
+    page.getByRole = () => ({ first: () => ({ waitFor: async () => {
+      if (fault === 'duringHeading') replace()
+    } }) })
+    const out = {}
+    await navigate(page, { click: async () => {
+      if (fault === 'history') return
+      page.emit('request', first)
+      if (fault === 'retry') {
+        page.emit('requestfailed', first)
+        respond(first, 200)
+        page.emit('framenavigated', frame)
+        page.emit('requestfinished', first)
+        page.emit('domcontentloaded')
+      } else if (fault !== 'missingHeaders') respond(first, fault === 'status' ? 204 : 200)
+      if (['retry', 'status', 'redirect'].includes(fault)) replace()
+      else if (fault !== 'missingCommit') page.emit('framenavigated', frame)
+    } }, out)
+    assert.equal(out.stage, stage, fault)
+    assert.equal(out.failure, stage, fault)
+    assert.equal(out.navigation, undefined)
+    assert.equal(out.exact, true)
+    assert.equal(out.modelsFinished, undefined)
+    assert.equal(out.modelsDom, undefined)
+    if (fault === 'retry') assert.equal(out.modelsHttp, undefined)
+    if (fault === 'status') assert.equal(out.modelsHttp, 204)
+    if (stage === 'replacement') assert.equal(out.documentRequests, 2)
+    assert.equal(page.eventNames().length, 0)
+  }
+  const closed = new EventEmitter()
+  closed.mainFrame = () => { throw Error('closed') }
+  closed.url = () => { throw Error('closed') }
+  const out = {}
+  await navigate(closed, { click: async () => {} }, out)
+  assert.equal(out.exact, false)
+  assert.equal(out.stage, 'navigation')
+  assert.equal(out.failure, 'TypeError')
+  assert.equal(closed.eventNames().length, 0)
 })
 
 test('document completion and DOM readiness are distinct from heading visibility', async () => {
@@ -57,8 +125,8 @@ test('document completion and DOM readiness are distinct from heading visibility
   for (const state of ['partial', 'finished', 'dom']) {
     const page = new EventEmitter()
     const frame = { url: () => 'https://huggingface.co/models' }
-    const req = { isNavigationRequest: () => true, frame: () => frame, url: frame.url }
-    const replacement = { ...req }
+    const req = { isNavigationRequest: () => true, frame: () => frame, url: frame.url, redirectedFrom: () => null }
+    const replacement = { ...req, redirectedFrom: () => req }
     page.mainFrame = () => frame
     page.url = frame.url
     page.waitForURL = async () => {}
@@ -71,17 +139,13 @@ test('document completion and DOM readiness are distinct from heading visibility
       page.emit('request', req)
       respond(req)
       page.emit('framenavigated', frame)
-      page.emit('requestfinished', req)
-      page.emit('domcontentloaded')
-      page.emit('request', replacement)
-      respond(replacement)
-      page.emit('requestfinished', req)
-      page.emit('domcontentloaded')
-      page.emit('framenavigated', frame)
-      if (state !== 'partial') page.emit('requestfinished', replacement)
+      if (state !== 'partial') page.emit('requestfinished', req)
       if (state === 'dom') page.emit('domcontentloaded')
     } }, out)
     assert.equal(out.stage, 'heading')
+    assert.equal(out.failure, 'TimeoutError')
+    assert.equal(out.documentRequests, 1)
+    assert.equal(out.exact, true)
     assert.equal(out.navigation, undefined)
     assert.equal(Number.isFinite(out.modelsFinished), state !== 'partial')
     assert.equal(Number.isFinite(out.modelsDom), state === 'dom')

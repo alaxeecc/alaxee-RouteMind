@@ -5,7 +5,8 @@ const { withDownload } = require('./load.cjs')
 
 const seconds = ms => Math.round(ms) / 1000
 
-const modelsUrl = url => url.origin === 'https://huggingface.co' && url.pathname === '/models'
+const home = 'https://huggingface.co/'
+const models = home + 'models'
 
 // Keep connection IDs in memory only. No protocol or reuse inference on a missing response.
 async function observeProtocol(ctx, page, out) {
@@ -15,7 +16,7 @@ async function observeProtocol(ctx, page, out) {
   session.on('Network.requestWillBeSent', ({ type, frameId, request, requestId, timestamp }) => {
     if (type !== 'Document' || frameId !== frameTree.frame.id) return
     // Redirects can reuse the CDP request ID. Never count a different document's body.
-    const target = modelsUrl(new URL(request.url))
+    const target = request.url === models
     if (!target && (!targetId || targetId !== requestId)) return
     targetId = target ? requestId : undefined
     start = timestamp
@@ -27,10 +28,10 @@ async function observeProtocol(ctx, page, out) {
   })
   session.on('Network.responseReceived', ({ type, frameId, response, requestId }) => {
     if (type !== 'Document' || frameId !== frameTree.frame.id) return
-    if (response.url === 'https://huggingface.co/') {
+    if (response.url === home) {
       out.homeProtocol = response.protocol
       homeConnection = response.connectionId
-    } else if (targetId && requestId === targetId && !out.modelsTransfer && modelsUrl(new URL(response.url))) {
+    } else if (targetId && requestId === targetId && !out.modelsTransfer && response.url === models) {
       out.modelsProtocol = response.protocol
       if (homeConnection && response.connectionId) out.sameConnection = homeConnection === response.connectionId
       out.modelsDecodedBytes = 0
@@ -77,7 +78,7 @@ async function browse(browser, port, protocols = false, streams = false, deferIm
     })
     stage = 'home'
     start = performance.now()
-    const response = await page.goto('https://huggingface.co/', { waitUntil: 'commit', timeout: 8000 })
+    const response = await page.goto(home, { waitUntil: 'commit', timeout: 8000 })
     out.http = response.status()
     if (!response.ok()) return Object.assign(out, { failure: 'http', stage })
     if (scroll) {
@@ -93,13 +94,14 @@ async function browse(browser, port, protocols = false, streams = false, deferIm
     await link.waitFor({ timeout: 3000 })
     if (scroll) out.clickAtMs = Math.round(elapsed())
     await navigate(page, link, out)
-    if (imageProbe) out.exact = page.url() === 'https://huggingface.co/models'
   } catch (err) {
     out.stage = stage
     out.failure = err.name
   } finally {
     // A response during trace shutdown must not change the timed navigation result.
-    Object.assign(out, protocol)
+    // CDP tracks the latest target. Don't attach a replacement's body to the first request.
+    if (out.documentRequests === 1 && out.modelsRequest !== undefined) Object.assign(out, protocol)
+    else if (protocol.homeProtocol) out.homeProtocol = protocol.homeProtocol
     if (stopTrace) out.stream = await stopTrace().catch(() => ({ state: 'incomplete' }))
     await ctx.close()
   }
@@ -109,42 +111,53 @@ async function browse(browser, port, protocols = false, streams = false, deferIm
 // click() waits for navigation too. Separate a blocked link from a pending document.
 // Keep the original deadlines; classify by observed events, not Playwright error text.
 async function navigate(page, link, out) {
-  const target = modelsUrl
   const start = performance.now()
   const elapsed = () => seconds(performance.now() - start)
-  let document, stage = 'click'
+  let document, stage = 'click', invalid
+  out.documentRequests = 0
   const events = {
     request(req) {
-      if (!req.isNavigationRequest() || !target(new URL(req.url()))) return
+      if (!req.isNavigationRequest()) return
       // Playwright can report a navigation before its frame exists.
       try { if (req.frame() !== page.mainFrame()) return } catch { return }
+      out.documentRequests++
+      // Freeze the first attempt even when the page retries or redirects on its own.
+      if (out.documentRequests > 1 || req.redirectedFrom()) {
+        invalid ??= req.url() === models ? 'replacement' : 'address'
+        return
+      }
+      if (req.url() !== models) {
+        invalid = 'address'
+        return
+      }
       document = req
       out.modelsRequest = elapsed()
-      delete out.modelsHttp
-      delete out.modelsResponse
-      delete out.modelsCommit
-      delete out.modelsFinished
-      delete out.modelsDom
       stage = 'response'
     },
     requestfinished(req) {
-      if (req === document) out.modelsFinished = elapsed()
+      if (req === document && !invalid) out.modelsFinished = elapsed()
     },
     domcontentloaded() {
-      if (document && out.modelsCommit !== undefined && target(new URL(page.url()))) out.modelsDom = elapsed()
+      if (!invalid && out.modelsCommit !== undefined && page.url() === models) out.modelsDom = elapsed()
     },
     requestfailed(req) {
-      if (req === document) stage = 'request'
+      if (req === document) invalid ??= 'request'
     },
     response(res) {
-      if (res.request() !== document) return
+      if (!document || invalid || res.request() !== document) return
       out.modelsHttp = res.status()
       out.modelsResponse = elapsed()
+      if (out.modelsHttp !== 200) invalid = 'http'
       stage = 'commit'
     },
     framenavigated(frame) {
-      if (frame !== page.mainFrame() || !target(new URL(frame.url()))) return
-      out.modelsCommit = elapsed()
+      if (frame !== page.mainFrame() || invalid || !document) return
+      if (frame.url() !== models) {
+        invalid = 'address'
+        return
+      }
+      if (out.modelsResponse === undefined) return
+      out.modelsCommit ??= elapsed()
       stage = 'navigation'
     },
   }
@@ -152,21 +165,26 @@ async function navigate(page, link, out) {
   try {
     await link.click({ timeout: 10000 })
     out.clickReturned = elapsed()
+    if (invalid) return
     if (stage === 'click') stage = 'navigation'
-    await page.waitForURL(target, { waitUntil: 'commit', timeout: 10000 })
-    if (out.modelsHttp >= 400) {
-      out.stage = out.failure = 'http'
+    await page.waitForURL(models, { waitUntil: 'commit', timeout: 10000 })
+    if (invalid) return
+    if (!document || out.modelsHttp !== 200 || out.modelsCommit === undefined) {
+      invalid = stage
       return
     }
     stage = 'heading'
     await page.getByRole('heading', { name: /^Models\b/i }).first().waitFor({ timeout: 12000 })
-    out.navigation = elapsed()
+    if (page.url() !== models) invalid ??= 'address'
+    if (!invalid) out.navigation = elapsed()
   } catch (err) {
-    out.stage = stage
+    out.stage = invalid ?? stage
     out.failure = err.name
-    out.failedAfter = elapsed()
   } finally {
     for (const [name, handler] of Object.entries(events)) page.off(name, handler)
+    try { out.exact = page.url() === models } catch { out.exact = false }
+    if (invalid && !out.failure) out.stage = out.failure = invalid
+    if (out.failure) out.failedAfter = elapsed()
   }
 }
 

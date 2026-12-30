@@ -143,6 +143,8 @@ node tools/experience/video.cjs compare
 
 `stage` 记录失败时观察到的阶段。`click` 表示点击调用尚未返回且未见目标导航，`response` 表示已见请求但还没收到响应，`request` 表示浏览器报告该请求失败，`commit` 表示已见响应但未见提交。`navigation` 表示仍在完成导航或确认目标网址，`http` 表示目标返回错误状态，`heading` 表示未等到标题。浏览器报告请求不证明服务器已收到。
 
+Models 首跳只认首次顶层文档请求：必须恰为 `https://huggingface.co/models`（无查询、片段）、返回 HTTP 200、观察到该主框架提交，且在原时限内出现 Models 标题。`documentRequests` 计首次点击后的顶层文档请求；重定向、第二次主文档请求或最终地址变更均判失败。后续响应和 DOM 事件不得覆盖首个失败。`exact` 只表示结束时地址完全匹配，不能单独算成功。
+
 ```powershell
 node tools/experience/web.cjs load
 ```
@@ -181,7 +183,7 @@ node tools/experience/edge.cjs viewport
 
 只用 `LAB_D` 和同一公开首页。先单独浏览三对，再限速并行三对，各自第二对反转顺序。两组都开启 `streams` 跟踪和 Playwright 请求拦截，HTTP 缓存随之关闭。最后另用六个新进程按原 `load` 流程复核，不拦截、不跟踪。共 18 次，退出即撤销，不加载网页助手。
 
-`deferImages` 为 `true` 时，只有同源图片的所有匹配 `img` 都隐藏或在视口外才暂缓，每 120 毫秒复查。进入视口、没有匹配元素、检查失败或离开首页时放行。`false` 组也检查图片，但不暂缓。`web.viewport` 是点击前快照，`held`、`released` 分别记录暂缓过的请求和因进入视口放行的请求数，`unmatched`、`errors` 分别记录未找到元素和检查失败数。`images`、`loaded` 只看视口，`allImages`、`allLoaded` 包括视口外和隐藏元素。请求数与元素数不可直接相减。`web.exact` 核对操作结束时是否为固定目标地址。
+`deferImages` 为 `true` 时，只有同源图片的所有匹配 `img` 都隐藏或在视口外才暂缓，每 120 毫秒复查。进入视口、没有匹配元素、检查失败或离开首页时放行。`false` 组也检查图片，但不暂缓。`web.viewport` 是点击前快照，`held`、`released` 分别记录暂缓过的请求和因进入视口放行的请求数，`unmatched`、`errors` 分别记录未找到元素和检查失败数。`images`、`loaded` 只看视口，`allImages`、`allLoaded` 包括视口外和隐藏元素。请求数与元素数不可直接相减。`web.documentRequests` 是首次点击后的顶层文档请求数。`web.exact` 核对操作结束时是否为精确固定地址；失败的重定向、第二次文档请求或最终地址变化不会用后续成功覆盖首次结果。只有一次精确目标请求、HTTP 200、准确提交和原时限内标题可见才算首跳通过。
 
 对照按首次点击、目标 HTTP 200、地址一致、已提交且标题可见验收，超时和取消单列。暂缓可能延迟首页加载完成事件，不能把首屏全部显示当作整页全部加载。该实验不适用于日常浏览器。
 
