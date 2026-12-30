@@ -9,14 +9,20 @@ const rect = () => ({ left: 0, top: 0, right: 100, bottom: 80, width: 100, heigh
 
 function fixture(images = [], videos = []) {
   const timers = new Map()
-  const timer = (fn, ms) => { timers.set(ms, fn); return ms }
+  let now = 0
+  const timer = (fn, ms) => {
+    assert.ok(!timers.has(ms), `unexpected duplicate timer at ${ms} ms`)
+    timers.set(ms, () => { now += ms; fn() })
+    return ms
+  }
   const ctx = vm.createContext({
     location: { protocol: 'https:', reload() { this.refreshed = true } },
-    window: new EventTarget(), innerWidth: 640, innerHeight: 480,
+    window: new EventTarget(), navigator: { onLine: true }, innerWidth: 640, innerHeight: 480,
     document: Object.assign(new EventTarget(), { images, querySelectorAll: () => videos }),
     HTMLImageElement: class {},
-    performance: { getEntriesByType: () => [{ responseStart: 135 }], getEntriesByName: () => [{ startTime: 780 }] },
-    setTimeout: timer, setInterval: timer, clearTimeout: id => timers.delete(id), clearInterval: id => timers.delete(id),
+    performance: { now: () => now, getEntriesByType: () => [{ responseStart: 135 }], getEntriesByName: () => [{ startTime: 780 }] },
+    setTimeout: (fn, ms) => timer(() => { timers.delete(ms); fn() }, ms), setInterval: timer,
+    clearTimeout: id => timers.delete(id), clearInterval: id => timers.delete(id),
   })
   return { timers, ctx, run(action) { ctx.action = action; return inspect.runInContext(ctx) } }
 }
@@ -48,12 +54,12 @@ test('manual activation only, no site permissions or persistent worker', () => {
 
 // Run the real popup against a disposable active tab. Simulate Chrome withholding the
 // private Window object when the extension has no permission to inspect private tabs.
-async function popupFixture(change = {}) {
+async function popupFixture(change = {}, report = {}) {
   const fields = Object.fromEntries([...read('popup.html').matchAll(/id="(\w+)"/g)]
     .map(([, id]) => [id, { textContent: '', disabled: true }]))
   const tab = { id: 7, active: true, incognito: false, status: 'loading', url: 'https://fixture.invalid/',
     pendingUrl: 'https://fixture.invalid/next', ...change }
-  const opened = []
+  const opened = [], injections = []
   class HTMLAnchorElement {}
   const link = Object.assign(new HTMLAnchorElement(), {
     href: tab.pendingUrl, hasAttribute: name => name === 'href', getBoundingClientRect: rect,
@@ -62,17 +68,41 @@ async function popupFixture(change = {}) {
   const chrome = {
     tabs: { query: async () => [tab], get: async id => id === tab.id ? tab : undefined },
     windows: { async create({ incognito, url }) { opened.push({ incognito, url }) } },
-    scripting: { async executeScript({ target, func, args }) {
-      if (func.name === 'inspectPage') return [{ documentId: 'doc', result: { loaded: 1, pending: 0, broken: 0 } }]
+    scripting: { async executeScript({ target, func, args, injectImmediately }) {
+      injections.push({ target, action: args[0], injectImmediately })
+      if (func.name === 'inspectPage') return [{ documentId: 'doc', result: { loaded: 1, pending: 0, broken: 0, ...report } }]
       if (target.tabId !== tab.id || target.documentIds?.[0] !== 'doc') throw Error('wrong target')
       return [{ documentId: 'doc', result: vm.runInNewContext(`(${func})(url)`, { ...page, url: args[0] }) }]
     } },
   }
   const window = { close() { this.closed = true } }
-  await vm.runInNewContext(read('popup.js'), { chrome, URL, window, clearTimeout, inspectPage() {},
+  const tasks = new Map()
+  await vm.runInNewContext(read('popup.js'), { chrome, URL, window, inspectPage() {},
+    setTimeout(fn, delay) { tasks.set(delay, fn); return delay }, clearTimeout(id) { tasks.delete(id) },
     document: { getElementById: key => fields[key], querySelectorAll: () => Object.values(fields) } })
-  return { fields, tab, opened, link, chrome, page, window }
+  return { fields, tab, opened, link, chrome, page, window, injections, tasks }
 }
+
+test('loading snapshots are bounded, stay in the same document and never reload', async () => {
+  const { tasks, injections } = await popupFixture({ pendingUrl: undefined }, { loading: true })
+  for (const delay of [1000, 2000, 4000]) {
+    const callback = tasks.get(delay)
+    tasks.delete(delay)
+    await callback()
+  }
+  assert.equal(tasks.size, 0)
+  assert.deepEqual(injections.map(x => x.action), ['check', 'refresh', 'refresh', 'refresh'])
+  for (const { target } of injections.slice(1)) assert.deepEqual([...target.documentIds], ['doc'])
+})
+
+test('inspect loading documents immediately and bind actions to that document', async () => {
+  const { fields, injections } = await popupFixture()
+  assert.equal(injections.length, 2)
+  await fields.watch.onclick()
+  assert.ok(injections.every(item => item.injectImmediately === true))
+  assert.equal(injections[2].action, 'watch')
+  assert.deepEqual([...injections[2].target.documentIds], ['doc'])
+})
 
 test('pending navigation recovery opens one confirmed link only on a user click', async () => {
   const { fields, tab, opened, window } = await popupFixture()
@@ -172,18 +202,97 @@ test('temporary image recovery retries once, cancels on navigation, stop, expiry
     if (mode === 'removed') image.isConnected = false
     if (mode === 'loaded') image.naturalWidth = 20
     if (mode === 'hidden') image.checkVisibility = () => false
-    if (timers.has(750)) {
-      const fire = timers.get(750)
-      timers.delete(750)
-      fire()
+    if (timers.has(400)) {
+      timers.get(400)()
       run('watch')
-      assert.equal(timers.has(750), false)
+      assert.equal(timers.has(400), false)
       run('stop')
     }
     assert.equal(attempts, mode === 'recover' ? 1 : 0)
     assert.equal(timers.size, 0)
     assert.equal(run('check').watching, false)
   }
+})
+
+function failedGallery(count) {
+  const attempts = []
+  const images = Array.from({ length: count }, (_, index) => ({
+    getBoundingClientRect: () => ({ ...rect(), right: 100 + index }),
+    currentSrc: `https://fixture.invalid/${index}`, isConnected: true, complete: true, naturalWidth: 0,
+    hasAttribute: k => k === 'src', getAttribute: () => `/${index}`, setAttribute() { attempts.push(index) },
+  }))
+  return { ...fixture(images), attempts, images }
+}
+
+test('offline and hidden documents keep the image budget until visible and online', () => {
+  const { ctx, timers, run, attempts, images } = failedGallery(6)
+  ctx.navigator.onLine = false
+  assert.equal(run('watch').queued, 6)
+  assert.deepEqual([...timers.keys()], [60000])
+  ctx.navigator.onLine = true
+  ctx.window.dispatchEvent(new Event('online'))
+  ctx.document.hidden = true
+  ctx.document.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(timers.has(750), false)
+  ctx.document.hidden = false
+  ctx.document.dispatchEvent(new Event('visibilitychange'))
+  images[5].naturalWidth = 90
+  images[3].currentSrc += '?replaced'
+  timers.get(750)()
+  assert.deepEqual(attempts, [4, 2])
+  ctx.navigator.onLine = false
+  ctx.window.dispatchEvent(new Event('offline'))
+  assert.equal(timers.has(750), false)
+  assert.equal(run('check').automatic, 2)
+  ctx.navigator.onLine = true
+  ctx.window.dispatchEvent(new Event('online'))
+  timers.get(750)()
+  assert.deepEqual(attempts, [4, 2, 1, 0])
+  assert.equal(run('check').queued, 0)
+  run('stop')
+  ctx.window.dispatchEvent(new Event('online'))
+  assert.equal(timers.size, 0)
+})
+
+test('advance the next image batch early only when both original requests loaded', () => {
+  const { ctx, timers, run, images, attempts } = failedGallery(5)
+  const loaded = image => {
+    image.naturalWidth = 16
+    ctx.document.dispatchEvent(Object.defineProperty(new Event('load'), 'target', { value: image }))
+  }
+  run('watch')
+  timers.get(400)()
+  loaded(images[4])
+  loaded(images[4])
+  assert.equal(timers.has(50), false)
+  loaded(images[3])
+  assert.equal(timers.has(750), false)
+  timers.get(50)()
+  assert.deepEqual(attempts, [4, 3, 2, 1])
+  run('stop')
+  loaded(images[2])
+  loaded(images[1])
+  assert.equal(timers.size, 0)
+})
+
+test('bound a burst of automatic retries and clean up at twelve or offline expiry', () => {
+  const { ctx, timers, run, attempts } = failedGallery(15)
+  assert.equal(run('watch').queued, 12)
+  for (let batch = 1; batch <= 6; batch++) {
+    timers.get(batch === 1 ? 400 : 750)()
+    assert.equal(attempts.length, 2 * batch)
+    assert.equal(new Set(attempts).size, attempts.length)
+  }
+  assert.equal(run('check').watching, false)
+  assert.equal(timers.size, 0)
+  ctx.navigator.onLine = false
+  assert.equal(run('retry').retried, 0)
+  run('watch')
+  timers.get(60000)()
+  ctx.navigator.onLine = true
+  ctx.window.dispatchEvent(new Event('online'))
+  assert.equal(timers.size, 0)
+  assert.equal(attempts.length, 12)
 })
 
 test('resume on stalled buffering, reset the wait on progress and reject changed streams', () => {

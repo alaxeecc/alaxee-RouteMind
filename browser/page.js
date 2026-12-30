@@ -17,6 +17,7 @@ function inspectPage(action) {
   const paint = performance.getEntriesByName('first-contentful-paint', 'paint')[0]
   const result = {
     response: nav?.responseStart || null, paint: paint?.startTime || null,
+    offline: !navigator.onLine, loading: document.readyState !== 'complete',
     loaded: 0, broken: 0, pending: 0, retryable: 0, retried: 0, video: null,
   }
   function retryAttribute(image) {
@@ -33,19 +34,57 @@ function inspectPage(action) {
   if (action === 'watch' && !globalThis.routeMindImages) {
     const pending = new Map()
     const seen = new WeakSet()
-    const session = { count: 0, schedule, stop }
-    function schedule(image) {
+    const batch = new Map()
+    const expires = performance.now() + 60000
+    const session = { count: 0, get queued() { return pending.size }, schedule, stop }
+    let timer
+    function schedule(image, delay = 750) {
       if (seen.has(image) || session.count + pending.size >= 12 || !retryAttribute(image) || !area(image)) return
-      const src = image.currentSrc
       seen.add(image)
-      pending.set(image, setTimeout(() => {
-        pending.delete(image)
+      pending.set(image, { src: image.currentSrc, due: performance.now() + delay })
+      arm(delay)
+    }
+    const onAvailability = () => arm()
+    function arm(delay = 750) {
+      if (globalThis.routeMindImages !== session) return
+      if (performance.now() >= expires) return stop()
+      if (!navigator.onLine || document.hidden) {
+        clearTimeout(timer)
+        timer = undefined
+      } else if (pending.size && timer === undefined) timer = setTimeout(drain, delay)
+    }
+    function drain() {
+      timer = undefined
+      if (globalThis.routeMindImages !== session || !navigator.onLine || document.hidden) return
+      const now = performance.now()
+      if (now >= expires) return stop()
+      // Read layout before any writes. Give the largest visible failures the first slots.
+      const ready = []
+      for (const [image, { src, due }] of pending) {
+        if (now < due) continue
         const attr = retryAttribute(image)
-        if (!attr || !image.isConnected || image.currentSrc !== src || !area(image)) return
+        const size = attr && image.isConnected && image.currentSrc === src && area(image)
+        if (size) ready.push({ image, attr, size })
+        else pending.delete(image)
+      }
+      batch.clear()
+      for (const { image, attr } of ready.sort((a, b) => b.size - a.size).slice(0, 2)) {
+        pending.delete(image)
+        batch.set(image, image.currentSrc)
         session.count++
         retry(image, attr)
-        if (session.count === 12) stop()
-      }, 750))
+      }
+      if (session.count === 12) stop()
+      else arm()
+    }
+    function onLoad({ target }) {
+      if (!batch.has(target) || target.currentSrc !== batch.get(target) || !target.naturalWidth) return
+      batch.delete(target)
+      // Fast connections needn't wait out the pacing delay after a successful batch.
+      if (!batch.size && pending.size && timer !== undefined && navigator.onLine && !document.hidden) {
+        clearTimeout(timer)
+        timer = setTimeout(drain, 50)
+      }
     }
     function onError(event) {
       if (event.target instanceof HTMLImageElement) schedule(event.target)
@@ -54,13 +93,22 @@ function inspectPage(action) {
       if (globalThis.routeMindImages !== session) return
       delete globalThis.routeMindImages
       clearTimeout(expiry)
-      for (const timer of pending.values()) clearTimeout(timer)
+      clearTimeout(timer)
       pending.clear()
+      batch.clear()
+      document.removeEventListener('load', onLoad, true)
+      window.removeEventListener('online', onAvailability)
+      window.removeEventListener('offline', onAvailability)
+      document.removeEventListener('visibilitychange', onAvailability)
       document.removeEventListener('error', onError, true)
       window.removeEventListener('pagehide', stop)
     }
     globalThis.routeMindImages = session
     const expiry = setTimeout(stop, 60000)
+    document.addEventListener('load', onLoad, true)
+    window.addEventListener('online', onAvailability)
+    window.addEventListener('offline', onAvailability)
+    document.addEventListener('visibilitychange', onAvailability)
     document.addEventListener('error', onError, true)
     window.addEventListener('pagehide', stop)
   }
@@ -75,12 +123,14 @@ function inspectPage(action) {
     const attr = retryAttribute(image)
     if (!attr) continue
     result.retryable++
-    if (action === 'watch') watch.schedule(image)
-    if (action === 'retry' && !watch && result.retried < 12) {
+    // Already broken when the user opted in. Newly arriving errors get more time.
+    if (action === 'watch') watch.schedule(image, 400)
+    if (action === 'retry' && !result.offline && !watch && result.retried < 12) {
       retry(image, attr)
       result.retried++
     }
   }
+  result.queued = watch?.queued || 0
 
   const active = globalThis.routeMindBuffer
   if (active) {
