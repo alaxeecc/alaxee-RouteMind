@@ -79,11 +79,11 @@ async function observeProtocol(ctx, page, out, throttle) {
   if (throttle !== undefined) return limitSite(session, frameTree.frame.id, throttle)
 }
 
-async function browse(browser, port, { disableHttp2, streams, deferImages, scroll, throttle, direct } = {}) {
+async function browse(browser, port, { disableHttp2, streams, deferImages, scroll, throttle, direct } = {}, bytes) {
   const ctx = await browser.newContext({ proxy: localProxy(port), viewport: { width: 1440, height: 900 } })
   const out = { errors: 0, aborted: 0, lcp: null }
   const protocol = {}
-  let stage = 'setup', stopTrace, verifyRules
+  let stage = 'setup', stopTrace, verifyRules, initialBytes
   try {
     const page = await ctx.newPage()
     if (disableHttp2 !== undefined || streams || throttle) verifyRules = await observeProtocol(ctx, page, protocol, throttle)
@@ -105,6 +105,7 @@ async function browse(browser, port, { disableHttp2, streams, deferImages, scrol
       new PerformanceObserver(list => { window.lastLcp = list.getEntries().at(-1).startTime })
         .observe({ type: 'largest-contentful-paint', buffered: true })
     })
+    initialBytes = bytes?.()
     start = performance.now()
     let link = null
     if (!direct) {
@@ -134,6 +135,7 @@ async function browse(browser, port, { disableHttp2, streams, deferImages, scrol
     out.stage = stage
     out.failure = err.name
   } finally {
+    if (initialBytes !== undefined) out.downloadBytes = bytes() - initialBytes
     // A response during trace shutdown must not change the timed navigation result.
     // CDP tracks the latest target. Don't attach a replacement's body to the first request.
     if (verifyRules) out.rulesVerified = verifyRules()
@@ -258,8 +260,8 @@ async function trial(browser, settings) {
   const { mode, path, paired, source } = settings
   const daily = process.env.LAB_D
   if (mode === 'web') {
-    const visit = async () => ({ web: await browse(browser, daily, settings) })
-    return paired ? withDownload(visit) : visit()
+    const visit = async bytes => ({ web: await browse(browser, daily, settings, bytes) })
+    return paired ? withDownload(visit, { waitForData: settings.direct !== undefined }) : visit()
   }
   const ctx = await browser.newContext({ proxy: localProxy(process.env[`LAB_${path}`]), acceptDownloads: true })
   try {

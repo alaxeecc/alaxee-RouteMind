@@ -3,8 +3,9 @@ const childProcess = require('node:child_process')
 const { createHash } = require('node:crypto')
 const { localProxy, sample } = require('./checks.cjs')
 
-async function withDownload(task) {
+async function withDownload(task, { waitForData = false } = {}) {
   const { server } = localProxy(process.env.LAB_D)
+  const firstData = waitForData ? Promise.withResolvers() : null
   const load = { bytes: 0, completed: 0, maxGapMs: 0 }
   let child, stopped = false, last = performance.now()
   function progress() {
@@ -26,6 +27,7 @@ async function withDownload(task) {
         hash.update(chunk)
         size += chunk.length
         load.bytes += chunk.length
+        if (load.bytes === chunk.length && chunk.length) firstData?.resolve()
       })
       const code = await new Promise((resolve, reject) => {
         child.once('error', reject)
@@ -42,7 +44,14 @@ async function withDownload(task) {
   }
   const running = transfer().catch(() => { load.failed = true })
   try {
-    return { ...await task(), load }
+    // A short cold visit can finish before curl connects. Keep failed starts in the results.
+    if (firstData) {
+      const timer = setTimeout(firstData.resolve, 8000)
+      await Promise.race([firstData.promise, running])
+      clearTimeout(timer)
+      load.ready = load.bytes > 0
+    }
+    return { ...await task(firstData ? () => load.bytes : undefined), load }
   } finally {
     progress()
     stopped = true

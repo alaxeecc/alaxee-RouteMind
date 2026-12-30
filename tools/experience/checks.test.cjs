@@ -711,6 +711,22 @@ test('background load accounts for interruption, reports failure and stops on er
   assert.equal(load.bytes, 4)
   assert.equal(load.completed, 0)
   assert.equal(child.killed, true)
+  const warmed = withDownload(async bytes => {
+    assert.equal(bytes(), 5)
+    child.stdout.emit('data', Buffer.from('during'))
+    return { received: bytes() }
+  }, { waitForData: true })
+  child.stdout.emit('data', Buffer.from('first'))
+  const sample = await warmed
+  assert.equal(sample.load.bytes, 11)
+  assert.equal(sample.received, 11)
+  assert.equal(sample.load.ready, true)
+  const failed = withDownload(bytes => ({ received: bytes() }), { waitForData: true })
+  child.emit('close', 1)
+  const earlyExit = await failed
+  assert.equal(earlyExit.load.ready, false)
+  assert.equal(earlyExit.load.failed, true)
+  assert.equal(earlyExit.received, 0)
   const truncated = await withDownload(() => child.emit('close', 0))
   assert.equal(truncated.load.failed, true)
   await assert.rejects(withDownload(() => { throw Error('page') }), /page/)
