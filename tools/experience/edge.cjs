@@ -11,22 +11,42 @@ const modelsUrl = url => url.origin === 'https://huggingface.co' && url.pathname
 async function observeProtocol(ctx, page, out) {
   const session = await ctx.newCDPSession(page)
   const { frameTree } = await session.send('Page.getFrameTree')
-  let homeConnection
-  session.on('Network.requestWillBeSent', ({ type, frameId, request }) => {
-    if (type !== 'Document' || frameId !== frameTree.frame.id || !modelsUrl(new URL(request.url))) return
+  let homeConnection, targetId, start
+  session.on('Network.requestWillBeSent', ({ type, frameId, request, requestId, timestamp }) => {
+    if (type !== 'Document' || frameId !== frameTree.frame.id) return
+    // Redirects can reuse the CDP request ID. Never count a different document's body.
+    const target = modelsUrl(new URL(request.url))
+    if (!target && (!targetId || targetId !== requestId)) return
+    targetId = target ? requestId : undefined
+    start = timestamp
     delete out.modelsProtocol
     delete out.sameConnection
+    delete out.modelsDecodedBytes
+    delete out.modelsLastDataMs
+    delete out.modelsTransfer
   })
-  session.on('Network.responseReceived', ({ type, frameId, response }) => {
+  session.on('Network.responseReceived', ({ type, frameId, response, requestId }) => {
     if (type !== 'Document' || frameId !== frameTree.frame.id) return
     if (response.url === 'https://huggingface.co/') {
       out.homeProtocol = response.protocol
       homeConnection = response.connectionId
-    } else if (modelsUrl(new URL(response.url))) {
+    } else if (targetId && requestId === targetId && !out.modelsTransfer && modelsUrl(new URL(response.url))) {
       out.modelsProtocol = response.protocol
       if (homeConnection && response.connectionId) out.sameConnection = homeConnection === response.connectionId
+      out.modelsDecodedBytes = 0
     }
   })
+  session.on('Network.dataReceived', ({ requestId, dataLength, timestamp }) => {
+    if (!targetId || requestId !== targetId || out.modelsDecodedBytes === undefined ||
+        out.modelsTransfer || !(dataLength > 0)) return
+    out.modelsDecodedBytes += dataLength
+    if (timestamp >= start) out.modelsLastDataMs = Math.round((timestamp - start) * 1000)
+  })
+  for (const [event, state] of [['loadingFinished', 'finished'], ['loadingFailed', 'failed']]) {
+    session.on(`Network.${event}`, ({ requestId }) => {
+      if (targetId && requestId === targetId && !out.modelsTransfer) out.modelsTransfer = state
+    })
+  }
   await session.send('Network.enable')
 }
 

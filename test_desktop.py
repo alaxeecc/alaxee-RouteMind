@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import desktop
+import models_window
 
 
 class WebExtensionTests(unittest.TestCase):
@@ -39,6 +40,141 @@ class WebExtensionTests(unittest.TestCase):
                 patch.object(desktop, 'export_web_extension') as export:
             desktop.Panel.export_browser(Mock(), Mock())
             export.assert_not_called()
+
+
+class ModelsWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.connect = self.enterContext(patch.object(models_window.socket, 'create_connection'))
+
+    def test_cancel_does_not_contact_helper_or_launch_browser(self):
+        with patch.object(desktop.messagebox, 'askokcancel', return_value=False), \
+                patch.object(desktop, 'installed') as installed, \
+                patch.object(desktop.shell_integration, 'fetch_active_port') as fetch, \
+                patch.object(models_window, 'open_home') as launch:
+            desktop.Panel.open_models_home(Mock(), Mock())
+            installed.assert_not_called()
+            fetch.assert_not_called()
+            launch.assert_not_called()
+
+    def test_confirm_requires_live_helper_and_fresh_port_each_time(self):
+        with patch.object(desktop, 'messagebox') as dialogs, \
+                patch.object(desktop, 'installed', side_effect=['', '26.9', '26.9', '26.9', '26.9', '26.9']), \
+                patch.object(desktop, 'helper_state', side_effect=['busy', 'stopped', 'live', 'live', 'live']), \
+                patch.object(desktop.shell_integration, 'fetch_active_port', side_effect=[
+                    desktop.shell_integration.ShellIntegrationError('offline'), 8123, 8124]) as fetch, \
+                patch.object(models_window, 'open_home', side_effect=[FileNotFoundError(), None]) as launch:
+            for _ in range(3):
+                desktop.Panel.open_models_home(Mock(), Mock())
+            fetch.assert_not_called()
+            desktop.Panel.open_models_home(Mock(), Mock())
+            launch.assert_not_called()
+            desktop.Panel.open_models_home(Mock(), Mock())
+            launch.assert_called_once_with(8123)
+            desktop.Panel.open_models_home(Mock(), Mock())
+            launch.assert_called_with(8124)
+            self.assertEqual(dialogs.showerror.call_count, 5)
+            self.assertEqual(dialogs.askokcancel.call_count, 6)
+
+    def test_edge_must_be_in_a_system_install_directory(self):
+        with TemporaryDirectory() as root, patch.dict(models_window.os.environ, {
+                'ProgramFiles(x86)': '', 'ProgramFiles': 'relative', 'ProgramW6432': root}):
+            with self.assertRaises(FileNotFoundError):
+                models_window.system_edge()
+            edge = Path(root) / 'Microsoft/Edge/Application/msedge.exe'
+            edge.parent.mkdir(parents=True)
+            edge.touch()
+            self.assertEqual(models_window.system_edge(), edge)
+
+    def test_only_explicit_loopback_port_and_public_home(self):
+        for bad in (True, None, 0, -1, 65536, '1234', '1 --disable-web-security'):
+            with self.assertRaises(ValueError):
+                models_window.arguments(Path('example'), bad)
+        for port in (1, 65535):
+            self.assertEqual(models_window.arguments(Path('test profile'), port), [
+                '--user-data-dir=test profile', '--inprivate', '--disable-http2', '--no-first-run',
+                '--disable-background-mode', '--disable-sync', '--no-default-browser-check',
+                '--edge-skip-compat-layer-relaunch', f'--proxy-server=http://127.0.0.1:{port}',
+                'https://huggingface.co/',
+            ])
+
+    def test_unreachable_port_never_launches_or_falls_back(self):
+        with TemporaryDirectory() as root, patch.object(models_window.tempfile, 'tempdir', root), \
+                patch.object(models_window, 'system_edge', return_value=Path('msedge.exe')), \
+                patch.object(models_window.subprocess, 'Popen') as popen:
+            with self.assertRaises(ValueError):
+                models_window.open_home(True)
+            self.connect.assert_not_called()
+            self.connect.side_effect = TimeoutError()
+            with self.assertRaisesRegex(OSError, '端口无法连接'):
+                models_window.open_home(8123)
+            self.connect.assert_called_once_with(('127.0.0.1', 8123), timeout=0.5)
+            popen.assert_not_called()
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    @unittest.skipUnless(models_window.os.name == 'nt', 'Windows only')
+    def test_locked_profile_is_kept_intact_until_released(self):
+        with TemporaryDirectory() as root, patch.object(models_window.time, 'sleep'):
+            profile = Path(root) / 'temp'
+            profile.mkdir()
+            original = profile.lstat()
+            (profile / 'keep').touch()
+            with (profile / 'lock').open('wb'):
+                models_window._cleanup(profile, original)
+                self.assertTrue((profile / 'keep').is_file())
+            models_window._cleanup(profile, original)
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    @unittest.skipUnless(models_window.os.name == 'nt', 'Windows only')
+    def test_bundled_dll_directory_restored_even_if_launch_fails(self):
+        with patch.object(models_window.sys, '_MEIPASS', 'bundle', create=True), \
+                patch.object(models_window.ctypes, 'WinDLL') as dll, \
+                patch.object(models_window.subprocess, 'Popen', side_effect=OSError()):
+            with self.assertRaises(OSError):
+                models_window._launch(Path('msedge.exe'), [])
+            calls = dll.return_value.SetDllDirectoryW.call_args_list
+            self.assertEqual([c.args for c in calls], [(None,), ('bundle',)])
+
+    def test_temp_profile_lives_until_its_process_exits(self):
+        edge = Path('system') / 'msedge.exe'
+        with TemporaryDirectory(prefix='models window ') as root, \
+                patch.object(models_window.tempfile, 'tempdir', root), \
+                patch.object(models_window, 'system_edge', return_value=edge), \
+                patch.object(models_window.subprocess, 'Popen') as popen, \
+                patch.object(models_window.threading, 'Thread') as thread:
+            profiles = []
+            for _ in range(2):
+                models_window.open_home(8123)
+                profile = Path(popen.call_args.args[0][1].removeprefix('--user-data-dir='))
+                self.assertTrue(profile.parent.samefile(root))
+                self.assertEqual(list(profile.iterdir()), [])
+                self.assertNotIn(profile, profiles)
+                profiles.append(profile)
+                popen.assert_called_with([str(edge), *models_window.arguments(profile, 8123)], cwd=edge.parent)
+                (profile / 'test').touch()
+            popen.return_value.wait.assert_not_called()
+            for index, invocation in enumerate(thread.call_args_list):
+                self.assertTrue(profiles[index].exists())
+                invocation.kwargs['target']()
+                self.assertFalse(profiles[index].exists())
+            self.assertEqual(popen.return_value.wait.call_count, 2)
+            popen.return_value.kill.assert_not_called()
+            popen.return_value.terminate.assert_not_called()
+
+    def test_start_failure_and_directory_replacement(self):
+        with TemporaryDirectory() as root, patch.object(models_window.tempfile, 'tempdir', root), \
+                patch.object(models_window, 'system_edge', return_value=Path('msedge.exe')), \
+                patch.object(models_window.subprocess, 'Popen', side_effect=OSError()):
+            other = Path(root) / 'unrelated'
+            other.mkdir()
+            with self.assertRaises(OSError):
+                models_window.open_home(1234)
+            self.assertEqual(list(Path(root).iterdir()), [other])
+            original = other.lstat()
+            other.rename(Path(root) / 'moved')
+            other.mkdir()
+            (other / 'keep').touch()
+            models_window._cleanup(other, original)
+            self.assertTrue((other / 'keep').exists())
 
 
 class PanelUpdateTests(unittest.TestCase):

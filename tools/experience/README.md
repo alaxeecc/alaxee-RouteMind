@@ -211,6 +211,16 @@ node tools/experience/edge.cjs protocol
 
 `disableHttp2` 只表示传入参数。`web.homeProtocol` 和 `web.modelsProtocol` 分别取自首页和目标主文档的实际响应。`web.sameConnection` 仅表示两次响应的连接标识是否相同。未收到目标响应时，不能从首页协议推断目标协议或连接是否复用。退出临时进程即撤销参数，不改日常浏览器设置。
 
+`modelsDecodedBytes` 累加目标主文档响应后 CDP `dataReceived.dataLength` 的解码字节数。已见响应但未见正长度数据时为 0。`modelsLastDataMs` 是从 CDP 记录该请求到最后一次正长度数据的毫秒数。`modelsTransfer` 仅在观测到 `loadingFinished` 或 `loadingFailed` 时分别记录 `finished` 或 `failed`。以上字段在启用协议观测时采集，按请求区分，导航判定结束后不再更新。不采集正文内容。未见结束事件不能推断传输失败，已传完也不代表标题已显示。
+
+### 兼容窗口复核
+
+使用系统 Edge 和手动指定的 `LAB_D`，不启动安装版或查询实际助手。分别用全新临时目录调用 [models_window.py](../../models_window.py) 的 `arguments` 生成参数。桌面入口直接打开固定首页。为先接好观测，在自动化复核中只把末尾首页换成 `about:blank`，添加 `--headless`、`--remote-debugging-pipe`、`--enable-automation`、`--disable-background-networking`。用 `launchPersistentContext` 打开该目录，保留沙箱，关闭默认启动参数和下载，视口设为 1440 × 900。核对启动参数后再访问首页。
+
+- 沿用 `planTrials('protocol', [], process.env)` 的 12 次顺序。两侧保留 `--inprivate`，仅对照侧去掉 `--disable-http2`。反序批逐对交换两侧。随后按 `load` 的六次顺序同时去掉这两个开关，保留观测。最后用原版 `edge.cjs load` 独立复核。
+- 使用 `observeProtocol`、`imageCounts` 和 `navigate`，不拦截请求。并行组在进程就绪后用 `withDownload` 包裹页面操作。约第 8 秒实际点击首页可见的 Models 链接。首跳通过须有目标 HTTP 200、提交到准确的 `https://huggingface.co/models` 且标题按时可见。缺失、超时与重试分列。
+- 点击前只在内存中对同源图片响应的非零连接标识去重。记录数量及目标是否共用其中任一连接。不要保存标识、请求头或原始事件。每轮关闭临时进程，清理该轮目录。无头测试不能覆盖桌面策略和可见窗口行为。
+
 ### 视频负载与长播放
 
 `video` 的 `load` 和 `long` 使用同一 Akamai 1080p 纯视频轨，预读阈值 12 秒。`load` 每次 60 秒、限时 90 秒；`long` 只单独连续播放一次 300 秒、限时 360 秒。两项合计按标称码率估计约 660 MB 视频流量，另计并行下载和传输开销。`slowSegments` 是下载超过 4 秒的媒体段数，不等同于实际卡顿，实际等待看 `stallMs`。首帧、分辨率、播完、丢帧分别检查。

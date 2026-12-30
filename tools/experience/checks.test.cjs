@@ -131,20 +131,75 @@ test('protocol observations require main document responses and omit connection 
   await observeProtocol({ newCDPSession: async () => session }, {}, out)
   const emit = (path, connectionId, frameId = 'root', type = 'Document') => {
     const response = { url: `https://huggingface.co/${path}`, protocol: 'h2', connectionId, headers: {} }
-    session.emit('Network.responseReceived', { type, frameId, response })
+    session.emit('Network.responseReceived', { type, frameId, response, requestId: path + connectionId })
   }
+  const request = requestId => session.emit('Network.requestWillBeSent', {
+    type: 'Document', frameId: 'root', requestId, request: { url: 'https://huggingface.co/models' },
+  })
   emit('', 1)
+  emit('models', 1)
+  assert.deepEqual(out, { homeProtocol: 'h2' })
+  request('models1')
   emit('models', 1, 'child')
   emit('models', 1, 'root', 'Fetch')
   assert.deepEqual(out, { homeProtocol: 'h2' })
   emit('models', 1)
-  assert.deepEqual(out, { homeProtocol: 'h2', modelsProtocol: 'h2', sameConnection: true })
+  assert.deepEqual(out, { homeProtocol: 'h2', modelsProtocol: 'h2', sameConnection: true, modelsDecodedBytes: 0 })
+  request('models2')
   emit('models', 2)
   assert.equal(out.sameConnection, false)
-  session.emit('Network.requestWillBeSent', {
-    type: 'Document', frameId: 'root', request: { url: 'https://huggingface.co/models' },
-  })
+  request('models3')
   assert.deepEqual(out, { homeProtocol: 'h2' })
+})
+
+test('CDP counts only the current Models document body through the first terminal event', async () => {
+  const { EventEmitter } = require('node:events')
+  const { observeProtocol } = require('./edge.cjs')
+  const session = new EventEmitter()
+  session.send = async () => ({ frameTree: { frame: { id: 'root' } } })
+  const out = {}
+  await observeProtocol({ newCDPSession: async () => session }, {}, out)
+  const doc = { type: 'Document', frameId: 'root' }
+  const url = 'https://huggingface.co/models'
+  const request = (requestId, href = url) => session.emit('Network.requestWillBeSent', {
+    ...doc, requestId, timestamp: 7, request: { url: href },
+  })
+  const response = requestId => session.emit('Network.responseReceived', {
+    ...doc, requestId, response: { url, protocol: 'http/1.1', connectionId: 12 },
+  })
+  const data = (requestId, dataLength, timestamp) => session.emit('Network.dataReceived', {
+    requestId, dataLength, timestamp, encodedDataLength: 777, data: 'private',
+  })
+  request('first')
+  data('first', 10, 7.1)
+  assert.deepEqual(out, {})
+  response('first')
+  data('first', 8, 7.2)
+  request('second')
+  response('first')
+  assert.deepEqual(out, {})
+  response('second')
+  data('first', 20, 7.3)
+  session.emit('Network.loadingFailed', { requestId: 'first' })
+  assert.deepEqual(out, { modelsProtocol: 'http/1.1', modelsDecodedBytes: 0 })
+  data('second', 4, 7.4)
+  data('second', 12, 7.55)
+  data('second', 0, 7.8)
+  session.emit('Network.loadingFinished', { requestId: 'second' })
+  session.emit('Network.loadingFailed', { requestId: 'second' })
+  data('second', 8, 7.9)
+  assert.deepEqual(out, { modelsProtocol: 'http/1.1', modelsDecodedBytes: 16,
+    modelsLastDataMs: 550, modelsTransfer: 'finished' })
+  request('third')
+  response('third')
+  request('third', 'https://huggingface.co/other')
+  response('third')
+  data('third', 8, 8)
+  session.emit('Network.loadingFinished', { requestId: 'third' })
+  assert.deepEqual(out, {})
+  request('fourth')
+  session.emit('Network.loadingFailed', { requestId: 'fourth' })
+  assert.deepEqual(out, { modelsTransfer: 'failed' })
 })
 
 test('stream diagnostics keep the original load pairs and never accept other paths', () => {

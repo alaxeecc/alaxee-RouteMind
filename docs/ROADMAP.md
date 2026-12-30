@@ -13,6 +13,7 @@
 | 已定位等待阶段 | [目标流在发送后等待响应头](EXPERIENCE_RESULTS.md#等待响应时的连接收发)。部分超时期间同一连接仍有入站数据，未观察到[会话接收窗口耗尽](EXPERIENCE_RESULTS.md#接收窗口和未结束的响应)。[绕缓存重开](EXPERIENCE_RESULTS.md#普通新页的缓存对照)和[限制首页并发](EXPERIENCE_RESULTS.md#首页子资源对照)均未稳定恢复，故障端待确认。 |
 | 诊断实验 | [暂缓视口外和隐藏图片](EXPERIENCE_RESULTS.md#按视口暂缓首页图片)与全放行的首次通过数，首批为 6/6 和 0/6，[复验](EXPERIENCE_RESULTS.md#不滚动时的仓库版复验)为 6/6 和 3/6，[滚动后](EXPERIENCE_RESULTS.md#滚动后再点击)为 6/6 和 1/6。滚动时两组点击前首页均未加载完。[限时放行](EXPERIENCE_RESULTS.md#滚动时限时放行图片)后首次仅 1/6，全放行组 3/6。[复测](EXPERIENCE_RESULTS.md#目标文档与标题等待)两组均 0/6，单独反序补测均 1/3。未加入扩展。 |
 | 开发版 | [Models 复用会话时等待响应头](EXPERIENCE_RESULTS.md#复用-http2-会话时的等待)。[公开链接手动恢复](EXPERIENCE_RESULTS.md#手动恢复待跳转链接)对照：首次 3/12 成功，超时后普通窗口 0/9、隐私窗口 9/9 成功。未消除首次超时，不复制登录状态。 |
+| 开发版 | [独立 Edge 兼容窗口](EXPERIENCE_RESULTS.md#独立-edge-兼容窗口)可在点击 Models 前启用。仅影响临时进程，首页可能更慢。普通窗口的首次超时仍待定位。 |
 | 待验收 | 在实际慢页面、图片和持续高码率视频上，分别复核单独使用与下载并行的表现，保留超时、失败和恢复结果。 |
 
 [体验优化方案](EXPERIENCE_PLAN.md)规定验收条件。[手动复测工具](../tools/experience/README.md)独立于桌面版，不接管日常网络。

@@ -12,6 +12,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
+import models_window
 import shell_integration
 import updater
 
@@ -212,20 +213,44 @@ class Panel(tk.Tk):
         win.title('网页助手 · Edge / Chrome')
         win.transient(self)
         win.resizable(False, False)
-        label(win, '网页、图片与视频', 14, TEAL, True).pack(fill='x')
+        width = min(win.winfo_screenwidth() - 100, win.winfo_pixels('390p'))
+        label(win, '网页、图片与视频扩展', 13, TEAL, True).pack(fill='x', pady=(0, 4))
         for line in (
-            '点击浏览器工具栏的 RouteMind，检查加载耗时、开启一分钟图片重试，或缓冲后续播。',
-            '1. 导出到长期保留的文件夹。扩展独立运行，无需启动 PowerShell 助手。',
-            '2. 在浏览器地址栏打开 edge://extensions 或 chrome://extensions。',
-            '3. 开启开发者模式，点击「加载解压缩的扩展」，选择导出的文件夹。',
-            '只在点击时访问当前网页。如需停用，在扩展管理页关闭或移除即可。',
+            '点击扩展查看耗时、重试图片或缓冲后续播。无需启动助手。',
+            '1. 将扩展导出到长期保留的文件夹。',
+            '2. 打开 edge://extensions 或 chrome://extensions。',
+            '3. 开启开发者模式，点「加载解压缩的扩展」，选择该文件夹。',
+            '只在点击时访问当前页。可在扩展管理页停用或移除。',
         ):
-            label(win, line, fg=MUTED, wraplength=490, justify='left').pack(fill='x', pady=6)
+            label(win, line, fg=MUTED, wraplength=width, justify='left').pack(fill='x', pady=3)
         actions = tk.Frame(win, bg=BG)
-        actions.pack(fill='x', pady=(12, 0))
+        actions.pack(fill='x', pady=(10, 0))
         button(actions, '导出网页助手…', lambda: self.export_browser(win), True)
-        button(actions, '关闭', win.destroy)
+        label(win, 'Hugging Face 的 Models 首次跳转超时', 13, TEAL, True).pack(fill='x', pady=(18, 6))
+        label(win, '点击后反复停在首页时，可用独立 Edge 窗口打开公开首页，再点 Models。'
+                   '此进程会禁用 HTTP/2，首页可能更慢。需启动助手，无需安装扩展。',
+              fg=MUTED, wraplength=width, justify='left').pack(fill='x')
+        controls = tk.Frame(win, bg=BG)
+        controls.pack(fill='x', pady=(12, 0))
+        button(controls, '用兼容窗口打开首页…', lambda: self.open_models_home(win))
+        button(controls, '关闭', win.destroy)
         win.grab_set()
+
+    def open_models_home(self, win):
+        if not messagebox.askokcancel(
+            '打开独立 Edge 窗口',
+            f'将通过助手当前的本地代理打开 {models_window.HOME}\n\n'
+            '使用临时配置，请只浏览公开内容。此进程的所有标签页共用启动时的代理端口，'
+            '不沿用日常登录状态。\n\n'
+            '关闭全部兼容窗口后，面板会尝试清理临时文件。提前退出面板可能留下文件。', parent=win,
+        ):
+            return
+        try:
+            if not installed() or helper_state() != 'live':
+                raise shell_integration.ShellIntegrationError('请先在「助手管理」中确认助手已启动。')
+            models_window.open_home(shell_integration.fetch_active_port())
+        except (shell_integration.ShellIntegrationError, OSError, ValueError) as error:
+            messagebox.showerror('未能启动兼容窗口', str(error), parent=win)
 
     def export_browser(self, win):
         parent = filedialog.askdirectory(parent=win, title='选择保存网页助手的位置', mustexist=True)
