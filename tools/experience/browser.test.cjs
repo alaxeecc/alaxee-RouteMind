@@ -9,14 +9,20 @@ const rect = () => ({ left: 0, top: 0, right: 100, bottom: 80, width: 100, heigh
 
 function fixture(images = [], videos = []) {
   const timers = new Map()
-  const timer = (fn, ms) => { timers.set(ms, fn); return ms }
+  let now = 0
+  const timer = (fn, ms) => {
+    assert.ok(!timers.has(ms), `unexpected duplicate timer at ${ms} ms`)
+    timers.set(ms, () => { now += ms; fn() })
+    return ms
+  }
   const ctx = vm.createContext({
     location: { protocol: 'https:', reload() { this.refreshed = true } },
-    window: new EventTarget(), innerWidth: 640, innerHeight: 480,
+    window: new EventTarget(), navigator: { onLine: true }, innerWidth: 640, innerHeight: 480,
     document: Object.assign(new EventTarget(), { images, querySelectorAll: () => videos }),
     HTMLImageElement: class {},
-    performance: { getEntriesByType: () => [{ responseStart: 135 }], getEntriesByName: () => [{ startTime: 780 }] },
-    setTimeout: timer, setInterval: timer, clearTimeout: id => timers.delete(id), clearInterval: id => timers.delete(id),
+    performance: { now: () => now, getEntriesByType: () => [{ responseStart: 135 }], getEntriesByName: () => [{ startTime: 780 }] },
+    setTimeout: (fn, ms) => timer(() => { timers.delete(ms); fn() }, ms), setInterval: timer,
+    clearTimeout: id => timers.delete(id), clearInterval: id => timers.delete(id),
   })
   return { timers, ctx, run(action) { ctx.action = action; return inspect.runInContext(ctx) } }
 }
@@ -24,6 +30,7 @@ function fixture(images = [], videos = []) {
 function media() {
   return Object.assign(new EventTarget(), {
     isConnected: true, paused: false, currentSrc: 'blob:private', videoHeight: 1080, currentTime: 20, duration: 60,
+    playbackRate: 1,
     getBoundingClientRect: rect, buffered: { length: 2, start: i => [0, 24][i], end: i => [21, 48][i] },
     pause() { this.paused = true }, async play() { this.paused = false },
   })
@@ -48,12 +55,12 @@ test('manual activation only, no site permissions or persistent worker', () => {
 
 // Run the real popup against a disposable active tab. Simulate Chrome withholding the
 // private Window object when the extension has no permission to inspect private tabs.
-async function popupFixture(change = {}) {
+async function popupFixture(change = {}, report = {}) {
   const fields = Object.fromEntries([...read('popup.html').matchAll(/id="(\w+)"/g)]
     .map(([, id]) => [id, { textContent: '', disabled: true }]))
   const tab = { id: 7, active: true, incognito: false, status: 'loading', url: 'https://fixture.invalid/',
     pendingUrl: 'https://fixture.invalid/next', ...change }
-  const opened = []
+  const opened = [], injections = []
   class HTMLAnchorElement {}
   const link = Object.assign(new HTMLAnchorElement(), {
     href: tab.pendingUrl, hasAttribute: name => name === 'href', getBoundingClientRect: rect,
@@ -62,17 +69,41 @@ async function popupFixture(change = {}) {
   const chrome = {
     tabs: { query: async () => [tab], get: async id => id === tab.id ? tab : undefined },
     windows: { async create({ incognito, url }) { opened.push({ incognito, url }) } },
-    scripting: { async executeScript({ target, func, args }) {
-      if (func.name === 'inspectPage') return [{ documentId: 'doc', result: { loaded: 1, pending: 0, broken: 0 } }]
+    scripting: { async executeScript({ target, func, args, injectImmediately }) {
+      injections.push({ target, action: args[0], injectImmediately })
+      if (func.name === 'inspectPage') return [{ documentId: 'doc', result: { loaded: 1, pending: 0, broken: 0, ...report } }]
       if (target.tabId !== tab.id || target.documentIds?.[0] !== 'doc') throw Error('wrong target')
       return [{ documentId: 'doc', result: vm.runInNewContext(`(${func})(url)`, { ...page, url: args[0] }) }]
     } },
   }
   const window = { close() { this.closed = true } }
-  await vm.runInNewContext(read('popup.js'), { chrome, URL, window, clearTimeout, inspectPage() {},
+  const tasks = new Map()
+  await vm.runInNewContext(read('popup.js'), { chrome, URL, window, inspectPage() {},
+    setTimeout(fn, delay) { tasks.set(delay, fn); return delay }, clearTimeout(id) { tasks.delete(id) },
     document: { getElementById: key => fields[key], querySelectorAll: () => Object.values(fields) } })
-  return { fields, tab, opened, link, chrome, page, window }
+  return { fields, tab, opened, link, chrome, page, window, injections, tasks }
 }
+
+test('loading snapshots are bounded, stay in the same document and never reload', async () => {
+  const { tasks, injections } = await popupFixture({ pendingUrl: undefined }, { loading: true })
+  for (const delay of [1000, 2000, 4000]) {
+    const callback = tasks.get(delay)
+    tasks.delete(delay)
+    await callback()
+  }
+  assert.equal(tasks.size, 0)
+  assert.deepEqual(injections.map(x => x.action), ['check', 'refresh', 'refresh', 'refresh'])
+  for (const { target } of injections.slice(1)) assert.deepEqual([...target.documentIds], ['doc'])
+})
+
+test('inspect loading documents immediately and bind actions to that document', async () => {
+  const { fields, injections } = await popupFixture()
+  assert.equal(injections.length, 2)
+  await fields.watch.onclick()
+  assert.ok(injections.every(item => item.injectImmediately === true))
+  assert.equal(injections[2].action, 'watch')
+  assert.deepEqual([...injections[2].target.documentIds], ['doc'])
+})
 
 test('pending navigation recovery opens one confirmed link only on a user click', async () => {
   const { fields, tab, opened, window } = await popupFixture()
@@ -172,17 +203,294 @@ test('temporary image recovery retries once, cancels on navigation, stop, expiry
     if (mode === 'removed') image.isConnected = false
     if (mode === 'loaded') image.naturalWidth = 20
     if (mode === 'hidden') image.checkVisibility = () => false
-    if (timers.has(750)) {
-      const fire = timers.get(750)
-      timers.delete(750)
-      fire()
+    if (timers.has(200)) {
+      timers.get(200)()
       run('watch')
-      assert.equal(timers.has(750), false)
+      assert.equal(timers.has(200), false)
       run('stop')
     }
     assert.equal(attempts, mode === 'recover' ? 1 : 0)
     assert.equal(timers.size, 0)
     assert.equal(run('check').watching, false)
+  }
+})
+
+function failedGallery(count) {
+  const attempts = []
+  const images = Array.from({ length: count }, (_, index) => ({
+    getBoundingClientRect: () => ({ ...rect(), right: 100 + index }),
+    currentSrc: `https://fixture.invalid/${index}`, isConnected: true, complete: true, naturalWidth: 0,
+    hasAttribute: k => k === 'src', getAttribute: () => `/${index}`, setAttribute() { attempts.push(index) },
+  }))
+  return { ...fixture(images), attempts, images }
+}
+
+test('offline and hidden documents keep the image budget until visible and online', () => {
+  const { ctx, timers, run, attempts, images } = failedGallery(6)
+  ctx.navigator.onLine = false
+  assert.equal(run('watch').queued, 6)
+  assert.deepEqual([...timers.keys()], [60000])
+  ctx.navigator.onLine = true
+  ctx.window.dispatchEvent(new Event('online'))
+  ctx.document.hidden = true
+  ctx.document.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(timers.has(750), false)
+  ctx.document.hidden = false
+  ctx.document.dispatchEvent(new Event('visibilitychange'))
+  images[5].naturalWidth = 90
+  images[3].currentSrc += '?replaced'
+  timers.get(750)()
+  assert.deepEqual(attempts, [4, 2])
+  ctx.navigator.onLine = false
+  ctx.window.dispatchEvent(new Event('offline'))
+  assert.equal(timers.has(750), false)
+  assert.equal(run('check').automatic, 2)
+  ctx.navigator.onLine = true
+  ctx.window.dispatchEvent(new Event('online'))
+  timers.get(750)()
+  assert.deepEqual(attempts, [4, 2, 1, 0])
+  assert.equal(run('check').queued, 0)
+  run('stop')
+  ctx.window.dispatchEvent(new Event('online'))
+  assert.equal(timers.size, 0)
+})
+
+test('advance the next image batch early only when both original requests loaded', () => {
+  const { ctx, timers, run, images, attempts } = failedGallery(5)
+  const loaded = image => {
+    image.naturalWidth = 16
+    ctx.document.dispatchEvent(Object.defineProperty(new Event('load'), 'target', { value: image }))
+  }
+  run('watch')
+  timers.get(200)()
+  loaded(images[4])
+  loaded(images[4])
+  assert.equal(timers.has(50), false)
+  loaded(images[3])
+  assert.equal(timers.has(750), false)
+  timers.get(50)()
+  assert.deepEqual(attempts, [4, 3, 2, 1])
+  run('stop')
+  loaded(images[2])
+  loaded(images[1])
+  assert.equal(timers.size, 0)
+})
+
+test('expand only after success, then stop refilling on a new failure or outage', () => {
+  for (const mode of ['error', 'offline', 'hidden']) {
+    const { ctx, timers, run, images, attempts } = failedGallery(10)
+    const emit = (type, image) => ctx.document.dispatchEvent(Object.defineProperty(new Event(type), 'target', { value: image }))
+    run('watch')
+    timers.get(200)()
+    for (const i of [9, 8]) {
+      images[i].naturalWidth = 24
+      emit('load', images[i])
+    }
+    timers.get(50)()
+    images[7].complete = images[6].complete = false
+    timers.get(150)()
+    images[5].complete = images[4].complete = false
+    timers.get(750)()
+    assert.deepEqual(attempts, [9, 8, 7, 6, 5, 4])
+    if (mode === 'error') {
+      images[7].complete = true
+      emit('error', images[7])
+    } else if (mode === 'offline') {
+      ctx.navigator.onLine = false
+      ctx.window.dispatchEvent(new Event('offline'))
+      ctx.navigator.onLine = true
+      ctx.window.dispatchEvent(new Event('online'))
+    } else {
+      ctx.document.hidden = true
+      ctx.document.dispatchEvent(new Event('visibilitychange'))
+      ctx.document.hidden = false
+      ctx.document.dispatchEvent(new Event('visibilitychange'))
+    }
+    images[7].complete = images[6].complete = true
+    for (const i of [7, 6]) {
+      images[i].naturalWidth = 24
+      emit('load', images[i])
+    }
+    timers.get(750)()
+    assert.equal(attempts.length, 6)
+    images[5].complete = images[4].complete = true
+    timers.get(750)()
+    assert.deepEqual(attempts, [9, 8, 7, 6, 5, 4, 3, 2])
+    assert.equal(timers.has(150), false)
+    run('stop')
+    assert.equal(timers.size, 0)
+  }
+})
+
+test('slow retries retain their slots, failures and missing events release them without a burst', () => {
+  for (const mode of ['error', 'both-fail', 'removed', 'changed', 'silent']) {
+    const { ctx, timers, run, images, attempts } = failedGallery(6)
+    const emit = (type, image) => ctx.document.dispatchEvent(Object.defineProperty(new Event(type), 'target', { value: image }))
+    run('watch')
+    timers.get(200)()
+    const [first, second] = [images[5], images[4]]
+    first.complete = second.complete = false
+    timers.get(750)()
+    assert.deepEqual(attempts, [5, 4])
+    if (mode === 'removed') first.isConnected = false
+    if (mode === 'changed') first.currentSrc += '?different'
+    if (mode === 'silent') first.complete = true
+    if (mode === 'error' || mode === 'both-fail') {
+      first.complete = second.complete = true
+      emit('error', first)
+      if (mode === 'error') second.naturalWidth = 90
+      emit(mode === 'error' ? 'load' : 'error', second)
+    }
+    assert.equal(timers.has(50), false)
+    timers.get(750)()
+    assert.deepEqual(attempts, second.complete ? [5, 4, 3, 2] : [5, 4, 3])
+    run('stop')
+    assert.equal(timers.size, 0)
+  }
+})
+
+test('pause scheduling mid-batch without losing active slots; cancel on stop, pagehide or expiry', () => {
+  for (const exit of ['stop', 'pagehide', 'expire']) {
+    const { ctx, timers, run, images, attempts } = failedGallery(5)
+    run('watch')
+    timers.get(200)()
+    images[4].complete = images[3].complete = false
+    ctx.document.hidden = true
+    ctx.document.dispatchEvent(new Event('visibilitychange'))
+    assert.deepEqual([...timers.keys()], [60000])
+    ctx.document.hidden = false
+    ctx.document.dispatchEvent(new Event('visibilitychange'))
+    timers.get(750)()
+    assert.deepEqual(attempts, [4, 3])
+    const late = timers.get(750)
+    if (exit === 'stop') run('stop')
+    if (exit === 'pagehide') ctx.window.dispatchEvent(new Event('pagehide'))
+    if (exit === 'expire') timers.get(60000)()
+    assert.equal(timers.size, 0)
+    images[4].complete = images[3].complete = true
+    late()
+    assert.deepEqual(attempts, [4, 3])
+    assert.equal(timers.size, 0)
+  }
+})
+
+test('image retries and video buffering coexist and release timers independently', () => {
+  const { ctx, timers, run, images } = failedGallery(4)
+  const v = media()
+  ctx.document.querySelectorAll = () => [v]
+  run('watch')
+  run('buffer')
+  timers.get(200)()
+  images[2].complete = images[3].complete = false
+  timers.get(250)()
+  assert.equal(run('refresh').video.state, 'buffering')
+  run('stop')
+  assert.deepEqual([...timers.keys()], [10000, 250])
+  run('resume')
+  assert.equal(v.paused, false)
+  assert.equal(timers.size, 0)
+})
+
+test('bound a burst of automatic retries and clean up at twelve or offline expiry', () => {
+  const { ctx, timers, run, attempts } = failedGallery(15)
+  assert.equal(run('watch').queued, 12)
+  for (let batch = 1; batch <= 6; batch++) {
+    timers.get(batch === 1 ? 200 : 750)()
+    assert.equal(attempts.length, 2 * batch)
+    assert.equal(new Set(attempts).size, attempts.length)
+  }
+  assert.equal(run('check').watching, false)
+  assert.equal(timers.size, 0)
+  ctx.navigator.onLine = false
+  assert.equal(run('retry').retried, 0)
+  run('watch')
+  timers.get(60000)()
+  ctx.navigator.onLine = true
+  ctx.window.dispatchEvent(new Event('online'))
+  assert.equal(timers.size, 0)
+  assert.equal(attempts.length, 12)
+})
+
+test('use contiguous viewing time at the current speed, including changes and the last segment', () => {
+  const v = media()
+  let end = 26
+  v.buffered = { length: 1, start: () => 0, end: () => end }
+  const { run, timers } = fixture([], [v])
+  v.playbackRate = 2
+  assert.equal(run('check').video.playable, 3)
+  assert.equal(run('buffer').video.state, 'buffering')
+  end = 28
+  timers.get(250)()
+  assert.equal(v.paused, true)
+  assert.equal(run('refresh').video.playable, 4)
+  v.playbackRate = 1.25
+  timers.get(250)()
+  assert.equal(v.paused, false)
+  v.playbackRate = 0.5
+  end = 23
+  assert.equal(run('buffer').video.state, 'enough')
+  v.playbackRate = 2
+  v.duration = 24
+  run('buffer')
+  end = 24
+  timers.get(250)()
+  assert.equal(v.paused, false)
+  assert.equal(timers.size, 0)
+  for (const rate of [0, -1, NaN, Infinity]) {
+    v.playbackRate = rate
+    end = 20.5
+    assert.equal(run('buffer').video.state, 'paused')
+    assert.equal(v.paused, false)
+  }
+})
+
+test('popup shows effective viewing time and permits immediate resume', async () => {
+  const video = { state: 'buffering', height: 1080, seconds: 7, playable: 3.5 }
+  const { fields, injections } = await popupFixture({ pendingUrl: undefined }, { video })
+  assert.match(fields.video.textContent, /可播 3.5 秒/)
+  assert.equal(fields.buffer.disabled, false)
+  await fields.buffer.onclick()
+  assert.equal(injections.at(-1).action, 'resume')
+})
+
+test('allow a slow segment only for a growing, nearly exhausted buffer, with a bounded exit', () => {
+  for (const mode of ['arrives', 'stalled', 'no-growth', 'user-play']) {
+    const v = media()
+    const { run, timers } = fixture([], [v])
+    run('buffer')
+    const tick = timers.get(250)
+    if (mode !== 'no-growth') {
+      v.buffered.end = () => 21.5
+      tick()
+    }
+    for (let i = 0; i < 8; i++) tick()
+    if (mode === 'no-growth') {
+      assert.equal(v.paused, false)
+      continue
+    }
+    assert.equal(v.paused, true)
+    if (mode === 'arrives') v.buffered.end = () => 26
+    if (mode === 'user-play') v.dispatchEvent(new Event('play'))
+    for (let i = 0; i < 8 && timers.has(250); i++) tick()
+    assert.equal(v.paused, mode === 'user-play')
+    assert.equal(timers.size, 0)
+  }
+})
+
+test('credit playable time toward the slow-segment allowance at the current rate', () => {
+  for (const [rate, growth, idleTicks] of [[1, 0.1, 8], [1, 0.5, 10], [2, 0.5, 13], [0.5, 0.5, 8]]) {
+    const v = media()
+    const { run, timers } = fixture([], [v])
+    run('buffer')
+    v.buffered.end = () => 21 + growth
+    v.playbackRate = rate
+    const tick = timers.get(250)
+    tick()
+    for (let i = 1; i < idleTicks; i++) tick()
+    assert.equal(v.paused, true)
+    tick()
+    assert.equal(v.paused, false)
+    assert.equal(timers.size, 0)
   }
 })
 

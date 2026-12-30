@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -67,13 +68,12 @@ def _range_response(raw):
             return code, [value.strip().lower() for value in ranges], raw
 
 
-def _download_ranges(release, staged):
+def _download_ranges(release, staged, start, stop, deadline):
     # Only public, version-pinned assets. Never pass GitHub credentials to curl.
     if not re.fullmatch(r'v[0-9]+\.[0-9]+', release.tag):
         raise ValueError('Invalid version')
     curl = Path(os.environ['SystemRoot']) / 'System32/curl.exe'
     url = f'https://{REPO}/releases/download/{release.tag}/{ASSET}'
-    deadline = monotonic() + 135
     block = 1024 * 1024
 
     def fetch(offset, end, attempt):
@@ -108,14 +108,15 @@ def _download_ranges(release, staged):
     # Probe alone. Refill each free slot without waiting for a slow neighbour.
     retries = deque()
     active = {}
-    start, limit, clean = 0, 1, 0
-    with staged.open('xb') as stream, ThreadPoolExecutor(max_workers=3) as pool:
-        while active or retries or start < release.size:
-            while len(active) < limit and (retries or start < release.size):
+    probe = start
+    limit, clean = 1, 0
+    with staged.open('r+b') as stream, ThreadPoolExecutor(max_workers=3) as pool:
+        while active or retries or start < stop:
+            while len(active) < limit and (retries or start < stop):
                 if retries:
                     job = retries.popleft()
                 else:
-                    job = (start, min(start + block, release.size) - 1, 1)
+                    job = (start, min(start + block, stop) - 1, 1)
                     start += block
                 active[pool.submit(fetch, *job)] = job
             done, _ = wait(active, return_when=FIRST_COMPLETED)
@@ -132,7 +133,7 @@ def _download_ranges(release, staged):
                         raise ValueError('分段下载失败，请稍后重试')
                     retries.append((offset + len(data), end, attempt + 1))
                     failures += 1
-                elif offset == 0 and attempt == 1:
+                elif offset == probe and attempt == 1:
                     limit = 3
                 elif attempt == 1:
                     clean += 1
@@ -143,6 +144,12 @@ def _download_ranges(release, staged):
                 limit, clean = min(3, limit + 1), 0
 
 
+def _verified(staged, release):
+    with staged.open('rb') as stream:
+        return (staged.stat().st_size == release.size and
+                hashlib.file_digest(stream, 'sha256').hexdigest() == release.sha256)
+
+
 def download(release, directory):
     folder = Path(tempfile.mkdtemp(prefix='.routemind-', dir=directory))
     staged = folder / ASSET
@@ -150,12 +157,31 @@ def download(release, directory):
         try:
             github('download', release.tag, '--pattern', ASSET, '--dir', str(folder), timeout=45)
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
-            staged.unlink(missing_ok=True)
-            _download_ranges(release, staged)
-        with staged.open('rb') as stream:
-            if (staged.stat().st_size != release.size or
-                    hashlib.file_digest(stream, 'sha256').hexdigest() != release.sha256):
-                raise ValueError('Release verification failed')
+            deadline = monotonic() + 135
+            # A killed CLI may leave a sequential prefix. Never trust its contents or
+            # resume across sessions. Small fragments aren't worth a repair round trip.
+            try:
+                info = staged.lstat()
+            except FileNotFoundError:
+                prefix = 0
+            else:
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+                        getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    raise ValueError('Invalid staged file')
+                prefix = info.st_size
+            if prefix > release.size or (prefix < release.size and prefix < 64 * 1024):
+                staged.unlink(missing_ok=True)
+                staged.touch(exist_ok=False)
+                prefix = 0
+            if prefix < release.size:
+                _download_ranges(release, staged, prefix, release.size, deadline)
+            if prefix:
+                if _verified(staged, release):
+                    return staged
+                # Replace only the unverified CLI portion, within the same time budget.
+                _download_ranges(release, staged, 0, prefix, deadline)
+        if not _verified(staged, release):
+            raise ValueError('Release verification failed')
         return staged
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)

@@ -29,7 +29,7 @@ function focusedLink(url) {
 async function stillPending(tabId, documentId, url) {
   if (!documentId || pendingLink(await chrome.tabs.get(tabId)) !== url) return false
   const [frame] = await chrome.scripting.executeScript({
-    target: { tabId, documentIds: [documentId] }, func: focusedLink, args: [url],
+    target: { tabId, documentIds: [documentId] }, injectImmediately: true, func: focusedLink, args: [url],
   })
   return frame?.documentId === documentId && frame.result === true && pendingLink(await chrome.tabs.get(tabId)) === url
 }
@@ -71,9 +71,9 @@ function render(data) {
   const { loaded, pending, broken, video } = data
   byId('images').textContent = loaded + pending + broken
     ? `已加载 ${loaded} · 等待 ${pending} · 失败 ${broken}` : '当前视口没有可检查的图片。'
-  byId('retry').disabled = !data.retryable || data.watching
+  byId('retry').disabled = !data.retryable || data.watching || data.offline
   byId('watch').disabled = false
-  byId('watch').textContent = data.watching ? `停止自动重试（已重试 ${data.automatic} 张）` : '自动重试 1 分钟'
+  byId('watch').textContent = data.watching ? `停止自动重试（已试 ${data.automatic} 张，排队 ${data.queued} 张）` : '自动重试 1 分钟'
   byId('watch').onclick = () => run(data.watching ? 'stop' : 'watch')
   byId('reload').disabled = false
   buffering = video?.state === 'buffering'
@@ -82,19 +82,21 @@ function render(data) {
   const hints = {
     paused: '请先播放视频。', stream: '直播或未知时长，保留播放器控制。',
     error: '播放出错，请在播放器内重试。', enough: '缓冲充足，无需暂停。',
-    ready: '暂停至缓冲 6 秒，连续 2 秒无进展时提前续播。',
+    ready: '目标为可播 6 秒，停止加载时提前续播。',
+    buffering: '正在缓冲，最多等待 10 秒。',
   }
+  const available = video?.playable == null ? '' : `当前倍速可播 ${video.playable.toFixed(1)} 秒。`
   byId('video').textContent = !video ? '当前视口没有可检查的视频。'
-    : buffering ? '正在缓冲，最多等待 10 秒。'
-    : `${video.height ? video.height + 'p · ' : ''}已缓冲 ${video.seconds.toFixed(1)} 秒。${hints[video.state]}`
+    : `${video.height ? video.height + 'p · ' : ''}${available}${hints[video.state]}`
   byId('message').textContent = data.retried ? `已重试 ${data.retried} 张，正在复查…`
-    : data.watching ? '只重试当前页可见的失败图片，每张一次，最多 12 张。关闭弹窗后继续。'
+    : data.offline ? (data.watching ? '当前离线。1 分钟内恢复联网后继续重试可见图片。' : '当前离线。可开启自动重试，等待网络恢复。')
+    : data.watching ? '优先重试可见的大图，每批最多 2 张，共 12 张。关闭弹窗后继续。'
     : broken ? '只重试失败的网络图片，每次最多 12 张。'
     : video?.state === 'ready' && video.height > 720 ? '若仍反复卡顿，可在播放器中临时试用 720p。'
     : '正常刷新会重新加载当前页，请先保存编辑内容。'
 }
 
-async function run(action) {
+async function run(action, loadingChecks = 0) {
   clearTimeout(timer)
   const previous = byId('destination').textContent
   hidePending()
@@ -108,7 +110,8 @@ async function run(action) {
     }
     // Bind actions to the inspected document, even if the tab navigated since the popup opened.
     const target = documentId && action !== 'check' ? { tabId, documentIds: [documentId] } : { tabId }
-    const [frame] = await chrome.scripting.executeScript({ target, func: inspectPage, args: [action] })
+    // Don't wait for document_idle behind slow resources. Recheck the same document as it fills in.
+    const [frame] = await chrome.scripting.executeScript({ target, injectImmediately: true, func: inspectPage, args: [action] })
     if (!frame?.result) throw Error('unsupported')
     documentId = frame.documentId
     if (action === 'reload') {
@@ -120,6 +123,8 @@ async function run(action) {
     if (!byId('pending').hidden) byId('message').textContent = '正常刷新只会重载原页。请先核对要打开的链接。'
     if (frame.result.retried || buffering || frame.result.watching) {
       timer = setTimeout(() => run('refresh'), buffering || frame.result.retried || action === 'watch' ? 1000 : 3000)
+    } else if (frame.result.loading && loadingChecks < 3) {
+      timer = setTimeout(() => run('refresh', loadingChecks + 1), 1000 * 2 ** loadingChecks)
     }
   } catch {
     byId('timing').textContent = '无法检查此页。'

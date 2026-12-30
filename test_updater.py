@@ -90,6 +90,77 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(updater.download(release, root).read_bytes(), body)
             self.assertCountEqual(calls, [i * 1048576 for i in (0, 1, 1, 2, 2, 3, 3, 4)])
 
+    def test_resume_cli_bytes_and_repair_only_bad_prefix_with_one_deadline(self):
+        block = 1024 * 1024
+        body = bytes(range(251)) * 13000
+        release = updater.Release('v26.10', len(body), hashlib.sha256(body).hexdigest())
+        cut = 2 * block + 127
+        for mode in ('partial', 'corrupt', 'complete', 'full-bad', 'oversize', 'bad-tail', 'expired'):
+            requests = []
+            now = 0
+
+            def interrupted(*args, **kwargs):
+                prefix = body[:cut]
+                if mode in ('complete', 'full-bad', 'oversize'):
+                    prefix = body + (b'x' if mode == 'oversize' else b'')
+                if mode in ('corrupt', 'full-bad', 'expired'):
+                    prefix = b'x' + prefix[1:]
+                (Path(args[-1]) / updater.ASSET).write_bytes(prefix)
+                raise subprocess.TimeoutExpired('gh', 45)
+
+            def fetch(cmd, **kwargs):
+                nonlocal now
+                start, end = map(int, cmd[cmd.index('--range') + 1].split('-'))
+                requests.append((start, end))
+                data = body[start:end + 1]
+                if mode == 'bad-tail' and start == cut:
+                    data = b'x' + data[1:]
+                if mode == 'expired' and end == len(body) - 1:
+                    now = 135
+                header = f'HTTP/2 206\r\nContent-Range: bytes {start}-{end}/{len(body)}\r\n\r\n'
+                return subprocess.CompletedProcess(cmd, 0, header.encode() + data)
+
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root, \
+                    patch.object(updater, 'github', side_effect=interrupted), \
+                    patch.object(updater, 'monotonic', side_effect=lambda: now), \
+                    patch.object(subprocess, 'run', side_effect=fetch):
+                if mode in ('bad-tail', 'expired'):
+                    with self.assertRaises(TimeoutError if mode == 'expired' else ValueError):
+                        updater.download(release, root)
+                    self.assertEqual(list(Path(root).iterdir()), [])
+                else:
+                    staged = updater.download(release, root)
+                    self.assertEqual(staged.read_bytes(), body)
+                    self.assertEqual(list(staged.parent.iterdir()), [staged])
+                if mode == 'complete':
+                    self.assertEqual(requests, [])
+                    continue
+                if mode not in ('oversize', 'full-bad'):
+                    self.assertEqual(requests[0][0], cut)
+                first = cut if mode in ('partial', 'expired') else 0
+                # Each missing byte is requested exactly once, even after prefix repair.
+                for start, end in sorted(requests):
+                    self.assertEqual(start, first)
+                    self.assertLessEqual(end - start + 1, block)
+                    first = end + 1
+                self.assertEqual(first, len(body))
+
+    def test_never_write_through_a_link_left_by_the_cli(self):
+        with tempfile.TemporaryDirectory() as root:
+            original = Path(root) / 'other'
+            original.write_bytes(b'x' * 65536)
+
+            def interrupted(*args, **kwargs):
+                (Path(args[-1]) / updater.ASSET).hardlink_to(original)
+                raise subprocess.TimeoutExpired('gh', 45)
+
+            with patch.object(updater, 'github', side_effect=interrupted), patch.object(subprocess, 'run') as fetch:
+                with self.assertRaises(ValueError):
+                    updater.download(updater.Release('v26.10', 65537, '0' * 64), root)
+                fetch.assert_not_called()
+                self.assertEqual(list(Path(root).iterdir()), [original])
+                self.assertEqual(original.read_bytes(), b'x' * 65536)
+
     def test_fallback_rejects_ignored_ranges_truncation_and_corruption(self):
         release = self.latest()
         partial = b'HTTP/1.1 206 Partial Content\r\n'
@@ -210,16 +281,25 @@ class UpdateTests(unittest.TestCase):
             headers = f'HTTP/2 206\r\nContent-Range: bytes {start}-{end}/{release.size}\r\n\r\n'
             return subprocess.CompletedProcess(cmd, 0, headers.encode() + body[start:end + 1])
 
+        windows = []
+        wait_all = updater.wait
+
+        def observe(active, *, return_when):
+            # Collect each wave in the coordinator, independent of worker execution order.
+            windows.append(sorted(offset for offset, _, _ in active.values()))
+            return wait_all(active)
+
         with tempfile.TemporaryDirectory() as root, \
                 patch.object(updater, 'github', side_effect=subprocess.TimeoutExpired('gh', 45)), \
-                patch.object(subprocess, 'run', side_effect=fetch) as calls:
+                patch.object(updater, 'wait', side_effect=observe), \
+                patch.object(subprocess, 'run', side_effect=fetch):
             self.assertEqual(updater.download(release, root).read_bytes(), body)
-            starts = [int(call.args[0][call.args[0].index('--range') + 1].split('-')[0])
-                      for call in calls.call_args_list]
-            self.assertEqual(starts[:4], [0, block, 2 * block, 3 * block])
-            self.assertCountEqual(starts[4:6], [block, 2 * block + 7])
-            self.assertCountEqual(starts[6:], [4 * block, 5 * block, 6 * block, 7 * block,
-                                               8 * block, 9 * block, 10 * block])
+            self.assertEqual([len(w) for w in windows], [1, 3, 1, 1, 1, 1, 2, 3])
+            self.assertEqual(windows[0], [0])
+            self.assertEqual(windows[1], [block, 2 * block, 3 * block])
+            self.assertCountEqual(windows[2:4], [[block], [2 * block + 7]])
+            self.assertEqual(windows[4:], [[4 * block], [5 * block], [6 * block, 7 * block],
+                                           [8 * block, 9 * block, 10 * block]])
 
     def test_range_timeouts_respect_attempts_and_shared_deadline(self):
         release = self.latest()
