@@ -1,4 +1,4 @@
-"""An opt-in, separate Edge process for the public Hugging Face home page."""
+"""Opt-in, isolated Edge windows for the public Hugging Face Models page or home page."""
 from __future__ import annotations
 
 import ctypes
@@ -15,6 +15,13 @@ import time
 
 
 HOME = 'https://huggingface.co/'
+MODELS = HOME + 'models'
+
+
+def target(direct: bool) -> str:
+    if type(direct) is not bool:
+        raise ValueError('打开方式无效。')
+    return MODELS if direct else HOME
 
 
 def system_edge() -> Path:
@@ -28,14 +35,17 @@ def system_edge() -> Path:
     raise FileNotFoundError('未找到系统安装的 Microsoft Edge。')
 
 
-def arguments(profile: Path, port: int) -> list[str]:
+def arguments(profile: Path, port: int, *, direct: bool = False) -> list[str]:
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError('本地代理端口无效。')
+    url = target(direct)
+    args = [f'--user-data-dir={profile}', '--inprivate']
+    if not direct:
+        args.append('--disable-http2')
     return [
-        f'--user-data-dir={profile}', '--inprivate', '--disable-http2',
-        '--no-first-run', '--disable-background-mode', '--disable-sync',
+        *args, '--no-first-run', '--disable-background-mode', '--disable-sync',
         '--no-default-browser-check', '--edge-skip-compat-layer-relaunch',
-        f'--proxy-server=http://127.0.0.1:{port}', HOME,
+        f'--proxy-server=http://127.0.0.1:{port}', url,
     ]
 
 
@@ -82,14 +92,14 @@ def _launch(edge: Path, args: list[str]) -> subprocess.Popen:
             set_directory(bundle)
 
 
-def open_home(port: int) -> None:
+def open_window(port: int, *, direct: bool = False) -> None:
     edge = system_edge()
     profile = Path(tempfile.mkdtemp(prefix='RouteMind-Edge-')).absolute()
     original = profile.lstat()
     if not _same_directory(profile, original):
         raise OSError('无法确认临时目录，未启动 Edge。')
     try:
-        args = arguments(profile, port)
+        args = arguments(profile, port, direct=direct)
         try:
             with socket.create_connection(('127.0.0.1', port), timeout=0.5):
                 pass
