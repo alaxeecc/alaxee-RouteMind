@@ -30,7 +30,7 @@ async function observeProtocol(ctx, page, out) {
   await session.send('Network.enable')
 }
 
-async function browse(browser, port, protocols = false, streams = false, deferImages) {
+async function browse(browser, port, protocols = false, streams = false, deferImages, scroll = false) {
   const ctx = await browser.newContext({ proxy: localProxy(port), viewport: { width: 1440, height: 900 } })
   const out = { errors: 0, aborted: 0, lcp: null }
   const protocol = {}
@@ -40,7 +40,10 @@ async function browse(browser, port, protocols = false, streams = false, deferIm
     if (protocols || streams) await observeProtocol(ctx, page, protocol)
     if (streams) stopTrace = await require('./streams.cjs').startTrace(browser)
     const imageProbe = deferImages === undefined ? null : require('./viewport.cjs')
-    const counts = await imageProbe?.observeImages(page, deferImages)
+    let start
+    const elapsed = () => performance.now() - start
+    const release = scroll ? () => elapsed() >= imageProbe.releaseMs : undefined
+    const counts = await imageProbe?.observeImages(page, deferImages, release)
     const tracked = req => ['image', 'xhr', 'fetch', 'stylesheet', 'script', 'font'].includes(req.resourceType())
     page.on('requestfailed', req => {
       if (!tracked(req)) return
@@ -53,16 +56,22 @@ async function browse(browser, port, protocols = false, streams = false, deferIm
         .observe({ type: 'largest-contentful-paint', buffered: true })
     })
     stage = 'home'
-    const start = performance.now()
+    start = performance.now()
     const response = await page.goto('https://huggingface.co/', { waitUntil: 'commit', timeout: 8000 })
     out.http = response.status()
     if (!response.ok()) return Object.assign(out, { failure: 'http', stage })
-    await wait(Math.max(0, 8000 - (performance.now() - start)))
+    if (scroll) {
+      stage = 'scroll'
+      out.shots = []
+      await imageProbe.scrollHome(page, counts, elapsed, out.shots)
+    }
+    await wait(Math.max(0, 8000 - elapsed()))
     out.lcp = await page.evaluate(() => window.lastLcp ? Math.round(window.lastLcp) / 1000 : null)
     if (imageProbe) out.viewport = await imageProbe.imageCounts(page, counts)
     stage = 'link'
     const link = page.locator('a[href="/models"]:visible').first()
     await link.waitFor({ timeout: 3000 })
+    if (scroll) out.clickAtMs = Math.round(elapsed())
     await navigate(page, link, out)
     if (imageProbe) out.exact = page.url() === 'https://huggingface.co/models'
   } catch (err) {
@@ -158,10 +167,10 @@ async function download(page, sample) {
   }
 }
 
-async function trial(browser, { mode, path, paired, source, disableHttp2, streams, deferImages }) {
+async function trial(browser, { mode, path, paired, source, disableHttp2, streams, deferImages, scroll }) {
   const daily = process.env.LAB_D
   if (mode === 'web') {
-    const visit = async () => ({ web: await browse(browser, daily, disableHttp2 !== undefined, streams, deferImages) })
+    const visit = async () => ({ web: await browse(browser, daily, disableHttp2 !== undefined, streams, deferImages, scroll) })
     return paired ? withDownload(visit) : visit()
   }
   const ctx = await browser.newContext({ proxy: localProxy(process.env[`LAB_${path}`]), acceptDownloads: true })

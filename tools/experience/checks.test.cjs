@@ -127,6 +127,67 @@ test('viewport trials pair the same load, reverse order and finish with unmodifi
   }
 })
 
+test('scroll pairs include a finite hold, reversed workload order and six standard visits', () => {
+  const env = { LAB_D: '7890' }
+  assert.throws(() => planTrials('scroll', ['D'], env))
+  assert.throws(() => planTrials('scroll', [], {}))
+  const trials = planTrials('scroll', [], env)
+  const reference = planTrials('viewport', [], env)
+  assert.deepEqual(trials.slice(0, 12), reference.slice(0, 12).map(t => ({
+    ...t, scroll: true, deferImages: !t.deferImages,
+  })))
+  assert.deepEqual(trials.slice(12), planTrials('load', [], env))
+})
+
+test('scroll deadline releases hidden requests and stops inspecting new ones', { timeout: 2000 }, async () => {
+  const { observeImages } = require('./viewport.cjs')
+  const { EventEmitter } = require('node:events')
+  const page = new EventEmitter()
+  let expired = false, inspected = 0, passed = 0
+  page.route = async (_, handle) => { page.handle = handle }
+  page.evaluate = async () => { inspected++; return false }
+  const counts = await observeImages(page, true, () => expired)
+  const request = () => page.handle({
+    request: () => ({ url: () => 'https://huggingface.co/hidden', resourceType: () => 'image' }),
+    fallback: async () => { passed++ },
+  })
+  const pending = request()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(counts.held, 1)
+  assert.equal(passed, 0)
+  expired = true
+  await pending
+  await request()
+  assert.equal(inspected, 1)
+  assert.equal(passed, 2)
+  assert.deepEqual(counts, { held: 1, released: 0, releasedAtLimit: 1, unmatched: 0, errors: 0 })
+})
+
+test('scroll snapshots distinguish an empty view, an incomplete document and a return to the top', async () => {
+  const { scrollHome, releaseMs } = require('./viewport.cjs')
+  const positions = [], shots = []
+  const context = require('node:vm').createContext({
+    document: { documentElement: { scrollHeight: 4100 }, images: [], readyState: 'interactive' },
+    innerHeight: 900, innerWidth: 1440, window: {}, scrollY: 0,
+    performance: { now: () => 8000, getEntriesByType: () => [{}], getEntriesByName: () => [] },
+    scrollTo({ top }) {
+      positions.push(top)
+      context.scrollY = top
+      if (!top) context.document.readyState = 'complete'
+    },
+  })
+  const page = { evaluate: async (fn, step) => {
+    context.step = step
+    return require('node:vm').runInContext(`(${fn})(step)`, context)
+  } }
+  assert.equal(releaseMs, 5600)
+  await scrollHome(page, {}, () => 8000, shots)
+  assert.deepEqual(positions, [800, 1600, 2400, 3200, 0])
+  assert.deepEqual(shots.map(s => s.step), [1, 2, 3, 4, 0])
+  assert.ok(shots.slice(0, 4).every(s => s.scrolled && !s.complete && !s.images))
+  assert.ok(!shots[4].scrolled && shots[4].complete)
+})
+
 test('viewport routing defers only hidden same-origin images and stops on navigation', async () => {
   const { observeImages } = require('./viewport.cjs')
   const { EventEmitter } = require('node:events')

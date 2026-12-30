@@ -102,10 +102,14 @@ function planTrials(scenario, paths, env) {
       loadOrder(round).map(disableHttp2 =>
         ({ mode: 'web', path: 'D', parallel: false, round, paired, disableHttp2 }))))
   }
-  if (scenario === 'viewport' && !paths.length) {
-    const pairs = [false, true].flatMap(paired => [1, 2, 3].flatMap(round =>
-      loadOrder(round).map(first => ({ mode: 'web', path: 'D', parallel: false, round, paired,
-        streams: true, deferImages: paired ? !first : first }))))
+  if (['viewport', 'scroll'].includes(scenario) && !paths.length) {
+    const scroll = scenario === 'scroll'
+    const pairs = [false, true].flatMap(paired => [1, 2, 3].flatMap(round => {
+      const order = loadOrder(round)
+      if (scroll !== paired) order.reverse()
+      return order.map(deferImages => ({ mode: 'web', path: 'D', parallel: false, round, paired,
+        streams: true, deferImages, ...(scroll ? { scroll: true } : {}) }))
+    }))
     return pairs.concat(planTrials('load', [], env))
   }
   if (scenario === 'streams' && !paths.length) {
@@ -116,7 +120,7 @@ function planTrials(scenario, paths, env) {
       ({ mode: 'web', path: 'D', parallel: false, round, paired })))
   }
   if (!paths.length || !['solo', 'paired', 'web', 'compare', 'routes'].includes(scenario)) {
-    throw Error('Expected load, streams, viewport, protocol or large alone, or solo, paired, web, compare or routes with entries')
+    throw Error('Expected load, streams, viewport, scroll, protocol or large alone, or solo, paired, web, compare or routes with entries')
   }
   const ports = new Set()
   for (const path of new Set(['D', ...paths])) {
