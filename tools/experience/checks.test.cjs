@@ -109,13 +109,13 @@ test('a visible heading cannot rescue missing evidence, a redirect or a failed f
     assert.equal(page.eventNames().length, 0)
   }
   const closed = new EventEmitter()
-  closed.mainFrame = () => { throw Error('closed') }
+  closed.waitForURL = async () => { throw Object.assign(Error('closed'), { name: 'TargetClosedError' }) }
   closed.url = () => { throw Error('closed') }
   const out = {}
   await navigate(closed, { click: async () => {} }, out)
   assert.equal(out.exact, false)
   assert.equal(out.stage, 'navigation')
-  assert.equal(out.failure, 'TypeError')
+  assert.equal(out.failure, 'TargetClosedError')
   assert.equal(closed.eventNames().length, 0)
 })
 
@@ -533,6 +533,74 @@ test('HTTP/2 diagnostics require a unique stream and never return raw trace fiel
   assert.equal((await run([...rows, sent])).state, 'unmatched')
   assert.equal((await run([...rows, bind])).state, 'unmatched')
   assert.equal((await run(rows, true)).state, 'incomplete')
+})
+
+test('throttling changes only the Models rule and finishes with six uninstrumented visits', () => {
+  const env = { LAB_D: '7890' }
+  const trials = planTrials('throttle', [], env)
+  assert.throws(() => planTrials('throttle', ['D'], env))
+  assert.throws(() => planTrials('throttle', [], {}))
+  assert.deepEqual(trials.slice(12), planTrials('load', [], env))
+  const pairs = trials.slice(0, 12)
+  assert.ok(pairs.every(t => t.streams && t.mode === 'web' && t.path === 'D' && !t.parallel &&
+    t.deferImages === undefined && t.disableHttp2 === undefined))
+  for (const paired of [true, false]) {
+    const rows = pairs.filter(t => t.paired === paired)
+    assert.deepEqual(rows.map(t => t.round), [1, 1, 2, 2, 3, 3])
+    assert.deepEqual(rows.map(t => t.throttle), ['exempt', 'shared', 'shared', 'exempt', 'exempt', 'shared'])
+  }
+})
+
+test('CDP throttling requires matching evidence on both main documents in either event order', async () => {
+  const { EventEmitter } = require('node:events')
+  const { observeProtocol } = require('./edge.cjs')
+  const home = 'https://huggingface.co/'
+  const site = { urlPattern: home + '*', latency: 0, downloadThroughput: 192 * 1024, uploadThroughput: -1 }
+  const target = { ...site, urlPattern: home + 'models', downloadThroughput: -1 }
+  async function setup(policy, ruleIds) {
+    const session = new EventEmitter()
+    session.send = async (method, params) => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'root' } } }
+      if (method === 'Network.enable') return
+      assert.equal(method, 'Network.emulateNetworkConditionsByRule')
+      assert.deepEqual(params, { offline: false, matchedNetworkConditions: policy === 'shared' ? [site] : [target, site] })
+      return { ruleIds }
+    }
+    const out = {}
+    const verify = await observeProtocol({ newCDPSession: async () => session }, {}, out, policy)
+    const request = (requestId, url, frameId = 'root', type = 'Document') => session.emit('Network.requestWillBeSent',
+      { requestId, type, frameId, request: { url } })
+    const extra = (requestId, appliedNetworkConditionsId) => session.emit('Network.requestWillBeSentExtraInfo',
+      { requestId, appliedNetworkConditionsId, headers: { private: 'secret' } })
+    return { out, verify, request, extra }
+  }
+  await assert.rejects(setup('unknown', []), /Unknown throttle/)
+  await assert.rejects(setup('exempt', ['one']), /ambiguous network rules/)
+  await assert.rejects(setup('exempt', ['one', 'one']), /ambiguous network rules/)
+  for (const policy of ['exempt', 'shared']) {
+    const ids = policy === 'exempt' ? ['free', 'limited'] : ['limited']
+    const { out, verify, request, extra } = await setup(policy, ids)
+    extra('first', 'limited')
+    request('first', home)
+    request('frame', target.urlPattern, 'child')
+    request('fetch', target.urlPattern, 'root', 'Fetch')
+    request('second', target.urlPattern)
+    assert.equal(verify(), false)
+    extra('second', ids[0])
+    assert.equal(verify(), true)
+    assert.deepEqual(out, {})
+    extra('second', ids[0])
+    assert.equal(verify(), false)
+  }
+  for (const fault of ['home', 'target', 'url', 'replacement', 'reused']) {
+    const { verify, request, extra } = await setup('exempt', ['free', 'limited'])
+    request('first', home)
+    extra('first', fault === 'home' ? 'free' : 'limited')
+    request(fault === 'reused' ? 'first' : 'second', target.urlPattern + (fault === 'url' ? '?q' : ''))
+    extra('second', fault === 'target' ? 'limited' : 'free')
+    if (fault === 'replacement') request('third', target.urlPattern)
+    assert.equal(verify(), false, fault)
+  }
 })
 
 test('protocol pairs keep the entry and workload fixed, ending on defaults', () => {

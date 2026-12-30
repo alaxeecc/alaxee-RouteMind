@@ -8,8 +8,35 @@ const seconds = ms => Math.round(ms) / 1000
 const home = 'https://huggingface.co/'
 const models = home + 'models'
 
+// Keep both pages on their normal connections. CDP applies the first matching rule.
+async function limitSite(session, frameId, policy) {
+  const rules = [{ urlPattern: home + '*', latency: 0, downloadThroughput: 192 * 1024, uploadThroughput: -1 }]
+  if (policy === 'exempt') rules.unshift({ urlPattern: models, latency: 0, downloadThroughput: -1, uploadThroughput: -1 })
+  else if (policy !== 'shared') throw Error('Unknown throttle policy')
+  const { ruleIds } = await session.send('Network.emulateNetworkConditionsByRule', {
+    offline: false, matchedNetworkConditions: rules,
+  })
+  if (ruleIds.length !== rules.length || new Set(ruleIds).size !== rules.length || !ruleIds.every(Boolean)) {
+    throw Error('Missing or ambiguous network rules')
+  }
+  // ExtraInfo can arrive before requestWillBeSent. Redirects can reuse request IDs.
+  const documents = [], applied = new Map()
+  session.on('Network.requestWillBeSent', ({ type, frameId: frame, request, requestId }) => {
+    if (type !== 'Document' || frame !== frameId) return
+    const first = documents.length === 0
+    const exact = request.url === (first ? home : models) && !request.urlFragment
+    documents.push({ requestId, exact })
+  })
+  session.on('Network.requestWillBeSentExtraInfo', ({ requestId, appliedNetworkConditionsId }) => {
+    applied.set(requestId, applied.has(requestId) ? null : appliedNetworkConditionsId)
+  })
+  return () => documents.length === 2 && documents[0].requestId !== documents[1].requestId &&
+    documents.every(({ requestId, exact }, index) => exact && !!requestId &&
+      applied.get(requestId) === (index === 0 ? ruleIds.at(-1) : ruleIds[0]))
+}
+
 // Keep connection IDs in memory only. No protocol or reuse inference on a missing response.
-async function observeProtocol(ctx, page, out) {
+async function observeProtocol(ctx, page, out, throttle) {
   const session = await ctx.newCDPSession(page)
   const { frameTree } = await session.send('Page.getFrameTree')
   let homeConnection, targetId, start
@@ -49,22 +76,24 @@ async function observeProtocol(ctx, page, out) {
     })
   }
   await session.send('Network.enable')
+  if (throttle !== undefined) return limitSite(session, frameTree.frame.id, throttle)
 }
 
-async function browse(browser, port, protocols = false, streams = false, deferImages, scroll = false) {
+async function browse(browser, port, protocols = false, streams = false, deferImages, scroll = false, throttle) {
   const ctx = await browser.newContext({ proxy: localProxy(port), viewport: { width: 1440, height: 900 } })
   const out = { errors: 0, aborted: 0, lcp: null }
   const protocol = {}
-  let stage = 'setup', stopTrace
+  let stage = 'setup', stopTrace, verifyRules
   try {
     const page = await ctx.newPage()
-    if (protocols || streams) await observeProtocol(ctx, page, protocol)
+    if (protocols || streams || throttle) verifyRules = await observeProtocol(ctx, page, protocol, throttle)
     if (streams) stopTrace = await require('./streams.cjs').startTrace(browser)
-    const imageProbe = deferImages === undefined ? null : require('./viewport.cjs')
+    const imageProbe = deferImages !== undefined || throttle ? require('./viewport.cjs') : null
     let start
     const elapsed = () => performance.now() - start
     const release = scroll ? () => elapsed() >= imageProbe.releaseMs : undefined
-    const counts = await imageProbe?.observeImages(page, deferImages, release)
+    // Taking a snapshot alone must not install routes or disable the HTTP cache.
+    const counts = deferImages === undefined ? {} : await imageProbe.observeImages(page, deferImages, release)
     const tracked = req => ['image', 'xhr', 'fetch', 'stylesheet', 'script', 'font'].includes(req.resourceType())
     page.on('requestfailed', req => {
       if (!tracked(req)) return
@@ -92,7 +121,7 @@ async function browse(browser, port, protocols = false, streams = false, deferIm
     stage = 'link'
     const link = page.locator('a[href="/models"]:visible').first()
     await link.waitFor({ timeout: 3000 })
-    if (scroll) out.clickAtMs = Math.round(elapsed())
+    if (scroll || throttle) out.clickAtMs = Math.round(elapsed())
     await navigate(page, link, out)
   } catch (err) {
     out.stage = stage
@@ -100,6 +129,7 @@ async function browse(browser, port, protocols = false, streams = false, deferIm
   } finally {
     // A response during trace shutdown must not change the timed navigation result.
     // CDP tracks the latest target. Don't attach a replacement's body to the first request.
+    if (verifyRules) out.rulesVerified = verifyRules()
     if (out.documentRequests === 1 && out.modelsRequest !== undefined) Object.assign(out, protocol)
     else if (protocol.homeProtocol) out.homeProtocol = protocol.homeProtocol
     if (stopTrace) out.stream = await stopTrace().catch(() => ({ state: 'incomplete' }))
@@ -213,10 +243,10 @@ async function download(page, sample) {
   }
 }
 
-async function trial(browser, { mode, path, paired, source, disableHttp2, streams, deferImages, scroll }) {
+async function trial(browser, { mode, path, paired, source, disableHttp2, streams, deferImages, scroll, throttle }) {
   const daily = process.env.LAB_D
   if (mode === 'web') {
-    const visit = async () => ({ web: await browse(browser, daily, disableHttp2 !== undefined, streams, deferImages, scroll) })
+    const visit = async () => ({ web: await browse(browser, daily, disableHttp2 !== undefined, streams, deferImages, scroll, throttle) })
     return paired ? withDownload(visit) : visit()
   }
   const ctx = await browser.newContext({ proxy: localProxy(process.env[`LAB_${path}`]), acceptDownloads: true })
@@ -244,7 +274,8 @@ async function run() {
     const { mode, path, parallel } = settings
     const args = parallel ? ['--enable-features=ParallelDownloading'] : []
     if (settings.disableHttp2) args.push('--disable-http2')
-    const browser = await chromium.launch({ channel: 'msedge', headless: true, proxy: localProxy(process.env.LAB_D), args })
+    const browser = await chromium.launch({ channel: 'msedge', headless: true, chromiumSandbox: true,
+      proxy: localProxy(process.env.LAB_D), args })
     try {
       const result = { version: browser.version(), ...settings, ...await trial(browser, settings) }
       console.log(JSON.stringify(result))

@@ -175,6 +175,16 @@ node tools/experience/edge.cjs streams
 
 `priorOpenResponses` 统计目标发送前已有响应头或数据、尚未观察到接收结束或重置的流。此前的接收帧缺少结束标记时留空。`receiveWindowBefore` 为目标发送前最近一次 HTTP/2 会话接收窗口更新后的字节数，`minReceiveWindow` 为跟踪开始至等待结束前的最小观测值。仅统计同一会话的更新事件，未观察到则留空。它们不代表单条流的窗口，也不能证明对端已收到窗口更新。
 
+### 分开核对站点限速和目标文档限速
+
+```powershell
+node tools/experience/edge.cjs throttle
+```
+
+通过 `LAB_D` 在隔离 Edge 中依次运行 18 次。前 12 次按 `protocol` 的顺序交替，每种负载各三对，保持默认协议和缓存，不拦截请求。`throttle=shared` 用 CDP 将 `https://huggingface.co/*` 的下载速率限制为 192 KiB/s。`throttle=exempt` 在相同规则前加一条精确匹配 `https://huggingface.co/models` 的不限速规则。目标页其他资源仍受原规则约束。两侧均不增加延迟，不限制上传。浏览器模拟不能代表真实链路，后台下载的 256 KiB/s 上限独立计算。
+
+`web.rulesVerified` 仅在 CDP 观察到首页、Models 两个主框架文档按序请求，且逐个核实命中预期规则时为真。它不证明实际吞吐量或每个子资源命中的规则。未核实的轮次保留首跳结果，单列为对照条件未确认。`web.viewport` 和 `web.clickAtMs` 记录点击前图片与点击时间。分别核对 `web.stream.replyMs`、`web.modelsResponse`、`web.navigation`，三者的起点和观测层次见[导航连接诊断](#导航连接诊断)。最后六次退出限速和额外跟踪，使用原 `load` 流程单列复核。
+
 ### 按视口暂缓图片对照
 
 ```powershell

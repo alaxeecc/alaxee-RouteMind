@@ -97,10 +97,12 @@ function planTrials(scenario, paths, env) {
       (index === 0 ? ['google', 'aliyun'] : ['aliyun', 'google']).map(source =>
         ({ mode: paired ? 'paired' : 'solo', path: 'D', parallel: false, round, source }))))
   }
-  if (scenario === 'protocol' && !paths.length) {
-    return [1, 2, 3].flatMap(round => loadOrder(round).flatMap(paired =>
-      loadOrder(round).map(disableHttp2 =>
-        ({ mode: 'web', path: 'D', parallel: false, round, paired, disableHttp2 }))))
+  if (['protocol', 'throttle'].includes(scenario) && !paths.length) {
+    const pairs = [1, 2, 3].flatMap(round => loadOrder(round).flatMap(paired =>
+      loadOrder(round).map(alternate => ({ mode: 'web', path: 'D', parallel: false, round, paired,
+        ...(scenario === 'protocol' ? { disableHttp2: alternate } :
+          { streams: true, throttle: alternate ? 'exempt' : 'shared' }) }))))
+    return scenario === 'protocol' ? pairs : pairs.concat(planTrials('load', [], env))
   }
   if (['viewport', 'scroll'].includes(scenario) && !paths.length) {
     const scroll = scenario === 'scroll'
@@ -120,7 +122,7 @@ function planTrials(scenario, paths, env) {
       ({ mode: 'web', path: 'D', parallel: false, round, paired })))
   }
   if (!paths.length || !['solo', 'paired', 'web', 'compare', 'routes'].includes(scenario)) {
-    throw Error('Expected load, streams, viewport, scroll, protocol or large alone, or solo, paired, web, compare or routes with entries')
+    throw Error('Expected load, streams, throttle, viewport, scroll, protocol or large alone, or solo, paired, web, compare or routes with entries')
   }
   const ports = new Set()
   for (const path of new Set(['D', ...paths])) {
