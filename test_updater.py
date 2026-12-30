@@ -6,6 +6,7 @@ import shutil
 import sys
 import subprocess
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -171,6 +172,56 @@ class UpdateTests(unittest.TestCase):
                 (2 * block, 3 * block - 1), (3 * block, len(body) - 1),
                 (3 * block + 12345, len(body) - 1),
             ])
+
+    def test_slow_range_does_not_block_healthy_slots(self):
+        block = 1024 * 1024
+        body = b''.join(bytes([i]) * block for i in range(5)) + b'tail'
+        release = updater.Release('v26.8', len(body), hashlib.sha256(body).hexdigest())
+        advanced = Event()
+
+        def fetch(cmd, **kwargs):
+            start, end = map(int, cmd[cmd.index('--range') + 1].split('-'))
+            if start == block:
+                self.assertTrue(advanced.wait(3), 'slow range blocked the next request')
+            if start == 4 * block:
+                advanced.set()
+            headers = f'HTTP/2 206\r\nContent-Range: bytes {start}-{end}/{release.size}\r\n\r\n'
+            return subprocess.CompletedProcess(cmd, 0, headers.encode() + body[start:end + 1])
+
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(updater, 'github', side_effect=subprocess.TimeoutExpired('gh', 45)), \
+                patch.object(subprocess, 'run', side_effect=fetch):
+            self.assertEqual(updater.download(release, root).read_bytes(), body)
+
+    def test_concurrency_falls_on_interruptions_then_recovers_only_after_clean_ranges(self):
+        block = 1024 * 1024
+        body = b''.join(bytes([i]) * block for i in range(11))
+        release = updater.Release('v26.8', len(body), hashlib.sha256(body).hexdigest())
+        batches = []
+        timed_out = Event()
+        wait = updater.wait
+
+        def collect(active, return_when):
+            # Finish simultaneous replies together, independent of thread scheduling.
+            self.assertEqual(return_when, updater.FIRST_COMPLETED)
+            batches.append(sorted(job[0] for job in active.values()))
+            return wait(active)
+
+        def fetch(cmd, **kwargs):
+            start, end = map(int, cmd[cmd.index('--range') + 1].split('-'))
+            if start == block and not timed_out.is_set():
+                timed_out.set()
+                raise subprocess.TimeoutExpired('curl', 22)
+            headers = f'HTTP/2 206\r\nContent-Range: bytes {start}-{end}/{release.size}\r\n\r\n'
+            code, data = (56, body[start:start + 7]) if start == 2 * block else (0, body[start:end + 1])
+            return subprocess.CompletedProcess(cmd, code, headers.encode() + data)
+
+        with tempfile.TemporaryDirectory() as root, patch.object(updater, 'wait', side_effect=collect), \
+                patch.object(updater, 'github', side_effect=subprocess.TimeoutExpired('gh', 45)), \
+                patch.object(subprocess, 'run', side_effect=fetch):
+            self.assertEqual(updater.download(release, root).read_bytes(), body)
+            self.assertEqual([len(batch) for batch in batches], [1, 3, 1, 1, 1, 1, 2, 3])
+            self.assertCountEqual(batches[2:4], [[block], [2 * block + 7]])
 
     def test_range_timeouts_respect_attempts_and_shared_deadline(self):
         release = self.latest()

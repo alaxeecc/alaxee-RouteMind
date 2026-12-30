@@ -1,5 +1,6 @@
 """Updates for the Windows one-file panel, using GitHub CLI's existing login."""
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from time import monotonic
 import hashlib
@@ -75,48 +76,71 @@ def _download_ranges(release, staged):
     deadline = monotonic() + 135
     block = 1024 * 1024
 
-    def fetch(start):
-        end = min(start + block, release.size) - 1
-        received = bytearray()
-        for attempt in range(3):
-            offset = start + len(received)
-            length = end - offset + 1
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise TimeoutError('更新下载超时')
-            try:
-                result = subprocess.run(
-                    [str(curl), '-q', '--proto', '=https', '--proto-redir', '=https', '-fsSL',
-                     '--include', '--suppress-connect-headers', '--max-time', '20',
-                     '--range', f'{offset}-{end}', '--max-filesize', str(length), url],
-                    stdin=subprocess.DEVNULL, capture_output=True, timeout=min(remaining, 22),
-                    creationflags=subprocess.CREATE_NO_WINDOW)
-            except subprocess.TimeoutExpired:
-                if attempt == 2:
-                    raise TimeoutError('更新下载超时') from None
-                continue
-            status, ranges, data = _range_response(result.stdout)
-            if status == 200 or result.returncode == 63:
-                break
-            if status != 206 or ranges != [f'bytes {offset}-{end}/{release.size}'.encode('ascii')]:
-                continue
-            if result.returncode == 0 and len(data) == length:
-                received.extend(data)
-                return received
-            # Only keep a prefix of an exact range after a partial transfer, timeout or reset.
-            # The release digest still gates replacement, including across retries.
-            if result.returncode in (18, 28, 56) and 0 < len(data) < length:
-                received.extend(data)
-        raise ValueError('分段下载失败，请稍后重试')
+    def fetch(offset, end, attempt):
+        length = end - offset + 1
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError('更新下载超时')
+        try:
+            result = subprocess.run(
+                [str(curl), '-q', '--proto', '=https', '--proto-redir', '=https', '-fsSL',
+                 '--include', '--suppress-connect-headers', '--max-time', '20',
+                 '--range', f'{offset}-{end}', '--max-filesize', str(length), url],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=min(remaining, 22),
+                creationflags=subprocess.CREATE_NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            if attempt == 3:
+                raise TimeoutError('更新下载超时') from None
+            return b''
+        status, ranges, data = _range_response(result.stdout)
+        if status == 200 or result.returncode == 63:
+            raise ValueError('分段下载失败，请稍后重试')
+        if status != 206 or ranges != [f'bytes {offset}-{end}/{release.size}'.encode('ascii')]:
+            return b''
+        if result.returncode == 0 and len(data) == length:
+            return data
+        # Only keep a prefix of an exact range after a partial transfer, timeout or reset.
+        # The release digest still gates replacement, including across retries.
+        if result.returncode in (18, 28, 56) and 0 < len(data) < length:
+            return data
+        return b''
 
-    # Probe range support before issuing parallel requests. Bound both memory and work on failure.
-    with staged.open('xb') as stream:
-        stream.write(fetch(0))
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            for start in range(block, release.size, 3 * block):
-                offsets = range(start, min(start + 3 * block, release.size), block)
-                for data in pool.map(fetch, offsets):
+    # Probe alone. Refill each free slot without waiting for a slow neighbour.
+    retries = deque()
+    active = {}
+    start, limit, clean = 0, 1, 0
+    with staged.open('xb') as stream, ThreadPoolExecutor(max_workers=3) as pool:
+        while active or retries or start < release.size:
+            while len(active) < limit and (retries or start < release.size):
+                if retries:
+                    job = retries.popleft()
+                else:
+                    job = (start, min(start + block, release.size) - 1, 1)
+                    start += block
+                active[pool.submit(fetch, *job)] = job
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            failures = 0
+            for future in done:
+                offset, end, attempt = active.pop(future)
+                data = future.result()
+                # Only the coordinator writes, including validated partial prefixes.
+                if data:
+                    stream.seek(offset)
                     stream.write(data)
+                if offset + len(data) <= end:
+                    if attempt == 3:
+                        raise ValueError('分段下载失败，请稍后重试')
+                    retries.append((offset + len(data), end, attempt + 1))
+                    failures += 1
+                elif offset == 0 and attempt == 1:
+                    limit = 3
+                elif attempt == 1:
+                    clean += 1
+            # Apply losses before refilling. Don't cancel healthy transfers in flight.
+            if failures:
+                limit, clean = max(1, limit - failures), 0
+            elif clean >= 2:
+                limit, clean = min(3, limit + 1), 0
 
 
 def download(release, directory):
