@@ -121,8 +121,28 @@ function summarize(rows, lost) {
     if ((incoming(e) && e.fin === true) || e.name.endsWith('_RST_STREAM')) open.delete(e.stream)
   }
   const ms = e => e && Math.round((e.time - start.time) / 1000)
+  // The browser may commit the document before the response stream ends.
+  // These observations can extend past the click deadline into trace shutdown.
+  let firstData, lastData, end
+  if (reply) {
+    let started = false
+    for (const e of after) {
+      if (e === reset || e === close) break
+      if (e === reply) started = true
+      if (!started || e.stream !== sent.stream || !incoming(e)) continue
+      if (e.name === 'HTTP2_SESSION_RECV_DATA') {
+        firstData ??= e
+        lastData = e
+      }
+      if (e.fin === true) {
+        end = e
+        break
+      }
+    }
+  }
   return {
     state: 'matched', sameHomeSession: first && sameSource(first.sent, sent),
+    firstDataMs: ms(firstData), lastDataMs: ms(lastData), endMs: ms(end),
     firstStream: sent.stream === 1, priorWithoutHeaders: pending.size,
     priorOpenResponses: unknownFin ? undefined : open.size,
     receiveWindowBefore: windowBefore, minReceiveWindow: minWindow,

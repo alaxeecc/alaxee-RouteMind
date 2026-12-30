@@ -103,7 +103,15 @@ async function navigate(page, link, out) {
       delete out.modelsHttp
       delete out.modelsResponse
       delete out.modelsCommit
+      delete out.modelsFinished
+      delete out.modelsDom
       stage = 'response'
+    },
+    requestfinished(req) {
+      if (req === document) out.modelsFinished = elapsed()
+    },
+    domcontentloaded() {
+      if (document && out.modelsCommit !== undefined && target(new URL(page.url()))) out.modelsDom = elapsed()
     },
     requestfailed(req) {
       if (req === document) stage = 'request'

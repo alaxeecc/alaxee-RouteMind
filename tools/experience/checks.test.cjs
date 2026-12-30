@@ -51,6 +51,48 @@ test('navigation timeouts distinguish a pending document from a blocked click or
   }
 })
 
+test('document completion and DOM readiness are distinct from heading visibility', async () => {
+  const { EventEmitter } = require('node:events')
+  const { navigate } = require('./edge.cjs')
+  for (const state of ['partial', 'finished', 'dom']) {
+    const page = new EventEmitter()
+    const frame = { url: () => 'https://huggingface.co/models' }
+    const req = { isNavigationRequest: () => true, frame: () => frame, url: frame.url }
+    const replacement = { ...req }
+    page.mainFrame = () => frame
+    page.url = frame.url
+    page.waitForURL = async () => {}
+    page.getByRole = () => ({ first: () => ({ waitFor: async () => {
+      throw Object.assign(Error(), { name: 'TimeoutError' })
+    } }) })
+    const out = {}
+    await navigate(page, { click: async () => {
+      const respond = r => page.emit('response', { request: () => r, status: () => 200 })
+      page.emit('request', req)
+      respond(req)
+      page.emit('framenavigated', frame)
+      page.emit('requestfinished', req)
+      page.emit('domcontentloaded')
+      page.emit('request', replacement)
+      respond(replacement)
+      page.emit('requestfinished', req)
+      page.emit('domcontentloaded')
+      page.emit('framenavigated', frame)
+      if (state !== 'partial') page.emit('requestfinished', replacement)
+      if (state === 'dom') page.emit('domcontentloaded')
+    } }, out)
+    assert.equal(out.stage, 'heading')
+    assert.equal(out.navigation, undefined)
+    assert.equal(Number.isFinite(out.modelsFinished), state !== 'partial')
+    assert.equal(Number.isFinite(out.modelsDom), state === 'dom')
+    assert.equal(page.eventNames().length, 0)
+    const frozen = { ...out }
+    page.emit('requestfinished', replacement)
+    page.emit('domcontentloaded')
+    assert.deepEqual(out, frozen)
+  }
+})
+
 test('video compares only read-ahead, reverses order and ends at the baseline', () => {
   assert.throws(() => videoTrials('other'))
   assert.equal(videoTrials('smoke')[0].segments, 2)
@@ -272,6 +314,25 @@ test('HTTP/2 diagnostics require a unique stream and never return raw trace fiel
   assert.equal(pending.otherFramesWhileWaiting, 1)
   assert.equal(pending.socketBytes, undefined)
   assert.equal((await run([...rows, reply])).replyMs, 325)
+  const data = (time, fin) => event('HTTP2_SESSION_RECV_DATA', time, 'session', { stream_id: 3, fin })
+  const body = await run([...rows, data(325, true), reply, data(326, false),
+    { ...data(327, true), pid: 12 }, event('HTTP2_SESSION_RECV_DATA', 328, 'session', { stream_id: 7, fin: true }),
+    event('HTTP2_SESSION_RECV_DATA', 329, 'session', { stream_id: 3, fin: true }, 2),
+    data(355, true), data(370, false)])
+  assert.deepEqual([body.firstDataMs, body.lastDataMs, body.endMs], [326, 355, 355])
+  const partial = await run([...rows, reply, data(326, false), data(331, undefined)])
+  assert.deepEqual([partial.firstDataMs, partial.lastDataMs, partial.endMs], [326, 331, undefined])
+  const noBody = await run([...rows, event('HTTP2_SESSION_RECV_HEADERS', 325, 'session', { stream_id: 3, fin: true })])
+  assert.equal(noBody.endMs, 325)
+  assert.equal(noBody.firstDataMs, undefined)
+  for (const terminal of ['HTTP2_SESSION_SEND_RST_STREAM', 'HTTP2_SESSION_RECV_RST_STREAM', 'HTTP2_SESSION_CLOSE']) {
+    const stopped = await run([...rows, reply, data(326, false),
+      event(terminal, 330, 'session', { stream_id: 3 }), data(340, true)])
+    assert.equal(stopped.lastDataMs, 326)
+    assert.equal(stopped.endMs, undefined)
+  }
+  assert.equal((await run([...rows, data(330, true)])).endMs, undefined)
+  assert.equal((await run([...rows, reply, data(330, true)], true)).endMs, undefined)
 
   const dependency = id => ({ source_dependency: { id } })
   const alive = event('SOCKET_ALIVE', 0, 'sock', dependency(40))
