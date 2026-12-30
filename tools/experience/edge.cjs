@@ -30,7 +30,7 @@ async function observeProtocol(ctx, page, out) {
   await session.send('Network.enable')
 }
 
-async function browse(browser, port, protocols = false, streams = false) {
+async function browse(browser, port, protocols = false, streams = false, deferImages) {
   const ctx = await browser.newContext({ proxy: localProxy(port), viewport: { width: 1440, height: 900 } })
   const out = { errors: 0, aborted: 0, lcp: null }
   const protocol = {}
@@ -39,6 +39,8 @@ async function browse(browser, port, protocols = false, streams = false) {
     const page = await ctx.newPage()
     if (protocols || streams) await observeProtocol(ctx, page, protocol)
     if (streams) stopTrace = await require('./streams.cjs').startTrace(browser)
+    const imageProbe = deferImages === undefined ? null : require('./viewport.cjs')
+    const counts = await imageProbe?.observeImages(page, deferImages)
     const tracked = req => ['image', 'xhr', 'fetch', 'stylesheet', 'script', 'font'].includes(req.resourceType())
     page.on('requestfailed', req => {
       if (!tracked(req)) return
@@ -57,10 +59,12 @@ async function browse(browser, port, protocols = false, streams = false) {
     if (!response.ok()) return Object.assign(out, { failure: 'http', stage })
     await wait(Math.max(0, 8000 - (performance.now() - start)))
     out.lcp = await page.evaluate(() => window.lastLcp ? Math.round(window.lastLcp) / 1000 : null)
+    if (imageProbe) out.viewport = await imageProbe.imageCounts(page, counts)
     stage = 'link'
     const link = page.locator('a[href="/models"]:visible').first()
     await link.waitFor({ timeout: 3000 })
     await navigate(page, link, out)
+    if (imageProbe) out.exact = page.url() === 'https://huggingface.co/models'
   } catch (err) {
     out.stage = stage
     out.failure = err.name
@@ -154,10 +158,10 @@ async function download(page, sample) {
   }
 }
 
-async function trial(browser, { mode, path, paired, source, disableHttp2, streams }) {
+async function trial(browser, { mode, path, paired, source, disableHttp2, streams, deferImages }) {
   const daily = process.env.LAB_D
   if (mode === 'web') {
-    const visit = async () => ({ web: await browse(browser, daily, disableHttp2 !== undefined, streams) })
+    const visit = async () => ({ web: await browse(browser, daily, disableHttp2 !== undefined, streams, deferImages) })
     return paired ? withDownload(visit) : visit()
   }
   const ctx = await browser.newContext({ proxy: localProxy(process.env[`LAB_${path}`]), acceptDownloads: true })

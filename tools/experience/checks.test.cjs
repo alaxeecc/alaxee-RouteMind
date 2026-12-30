@@ -112,6 +112,67 @@ test('stream diagnostics keep the original load pairs and never accept other pat
   assert.throws(() => planTrials('streams', [], {}))
 })
 
+test('viewport trials pair the same load, reverse order and finish with unmodified visits', () => {
+  const env = { LAB_D: '7890' }
+  const trials = planTrials('viewport', [], env)
+  assert.throws(() => planTrials('viewport', ['D'], env))
+  assert.throws(() => planTrials('viewport', [], {}))
+  assert.deepEqual(trials.slice(12), planTrials('load', [], env))
+  assert.equal(trials.length, 18)
+  for (const paired of [false, true]) {
+    const group = trials.slice(0, 12).filter(t => t.paired === paired)
+    assert.deepEqual(group.map(t => t.round), [1, 1, 2, 2, 3, 3])
+    assert.deepEqual(group.map(t => t.deferImages), [!paired, paired, paired, !paired, !paired, paired])
+    assert.ok(group.every(t => t.streams && t.path === 'D' && t.mode === 'web' && !t.parallel && !t.disableHttp2))
+  }
+})
+
+test('viewport routing defers only hidden same-origin images and stops on navigation', async () => {
+  const { observeImages } = require('./viewport.cjs')
+  const { EventEmitter } = require('node:events')
+  const home = 'https://huggingface.co/'
+  const page = new EventEmitter()
+  const frame = { url: () => home + 'models' }
+  page.mainFrame = () => frame
+  page.route = async (_, callback) => { page.handle = callback }
+  const img = top => ({ src: home + 'fixture', checkVisibility: () => true,
+    getBoundingClientRect: () => ({ top, bottom: top + 10, left: 0, right: 10 }) })
+  let calls = 0, passed = 0, images = [img(1000)]
+  page.evaluate = async (fn, url) => {
+    calls++
+    return require('node:vm').runInNewContext(`(${fn})(url)`, {
+      url, document: { images }, location: { href: home }, innerWidth: 1440, innerHeight: 900,
+    })
+  }
+  const request = (url = home + 'fixture', type = 'image') => page.handle({
+    request: () => ({ url: () => url, resourceType: () => type }), fallback: async () => { passed++ },
+  })
+  const control = await observeImages(page, false)
+  await request()
+  assert.equal(control.held, 0)
+  const counts = await observeImages(page, true)
+  await request(home + 'models', 'document')
+  await request('https://example.org/other')
+  assert.equal(calls, 1)
+  const scrolling = request()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(counts.held, 1)
+  assert.equal(passed, 3)
+  images.push(img(10))
+  await scrolling
+  assert.equal(counts.released, 1)
+  await request(home + 'unmatched')
+  assert.equal(counts.unmatched, 1)
+  page.evaluate = async () => { throw Error('inspection failed') }
+  await request()
+  assert.equal(counts.errors, 1)
+  page.emit('framenavigated', frame)
+  await request()
+  assert.equal(counts.errors, 1)
+  assert.equal(passed, 7)
+  assert.doesNotMatch(JSON.stringify(counts), /fixture|https/)
+})
+
 test('HTTP/2 diagnostics require a unique stream and never return raw trace fields', async () => {
   const { startTrace } = require('./streams.cjs')
   const { EventEmitter } = require('node:events')
