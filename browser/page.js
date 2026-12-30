@@ -37,27 +37,44 @@ function inspectPage(action) {
     const batch = new Map()
     const expires = performance.now() + 60000
     const session = { count: 0, get queued() { return pending.size }, schedule, stop }
-    let timer
+    let timer, allLoaded = true, limit = 2
     function schedule(image, delay = 750) {
       if (seen.has(image) || session.count + pending.size >= 12 || !retryAttribute(image) || !area(image)) return
       seen.add(image)
       pending.set(image, { src: image.currentSrc, due: performance.now() + delay })
       arm(delay)
     }
+    function backOff() {
+      allLoaded = false
+      limit = 2
+    }
     const onAvailability = () => arm()
     function arm(delay = 750) {
       if (globalThis.routeMindImages !== session) return
-      if (performance.now() >= expires) return stop()
+      const now = performance.now()
+      if (now >= expires) return stop()
       if (!navigator.onLine || document.hidden) {
+        backOff()
         clearTimeout(timer)
         timer = undefined
-      } else if (pending.size && timer === undefined) timer = setTimeout(drain, delay)
+      } else if (pending.size && timer === undefined) {
+        const next = Math.min(...Array.from(pending.values(), item => item.due))
+        timer = setTimeout(drain, Math.max(delay, Math.ceil(next - now)))
+      }
     }
     function drain() {
       timer = undefined
       if (globalThis.routeMindImages !== session || !navigator.onLine || document.hidden) return
       const now = performance.now()
       if (now >= expires) return stop()
+      // A replaced or detached image may never emit a terminal event. Keep slots for slow requests.
+      for (const [image, src] of batch) {
+        if (!image.isConnected || image.complete || (image.currentSrc && image.currentSrc !== src)) {
+          batch.delete(image)
+          backOff()
+        }
+      }
+      if (batch.size >= limit) return arm()
       // Read layout before any writes. Give the largest visible failures the first slots.
       const ready = []
       for (const [image, { src, due }] of pending) {
@@ -67,27 +84,39 @@ function inspectPage(action) {
         if (size) ready.push({ image, attr, size })
         else pending.delete(image)
       }
-      batch.clear()
-      for (const { image, attr } of ready.sort((a, b) => b.size - a.size).slice(0, 2)) {
+      if (!ready.length) return arm(1)
+      if (!batch.size) allLoaded = true
+      const slots = Math.min(2, limit - batch.size)
+      for (const { image, attr } of ready.sort((a, b) => b.size - a.size).slice(0, slots)) {
         pending.delete(image)
         batch.set(image, image.currentSrc)
         session.count++
         retry(image, attr)
       }
       if (session.count === 12) stop()
-      else arm()
+      else arm(limit === 4 && batch.size < limit ? 150 : 750)
     }
     function onLoad({ target }) {
-      if (!batch.has(target) || target.currentSrc !== batch.get(target) || !target.naturalWidth) return
+      if (!batch.has(target)) return
+      if (!target.naturalWidth || target.currentSrc !== batch.get(target)) backOff()
       batch.delete(target)
       // Fast connections needn't wait out the pacing delay after a successful batch.
-      if (!batch.size && pending.size && timer !== undefined && navigator.onLine && !document.hidden) {
+      if (allLoaded && !batch.size && pending.size && timer !== undefined) {
+        limit = 4
         clearTimeout(timer)
-        timer = setTimeout(drain, 50)
+        timer = undefined
+        arm(50)
       }
     }
-    function onError(event) {
-      if (event.target instanceof HTMLImageElement) schedule(event.target)
+    function onError({ target }) {
+      if (!batch.delete(target)) {
+        if (target instanceof HTMLImageElement) schedule(target)
+        return
+      }
+      backOff()
+      clearTimeout(timer)
+      timer = undefined
+      arm()
     }
     function stop() {
       if (globalThis.routeMindImages !== session) return
@@ -124,7 +153,7 @@ function inspectPage(action) {
     if (!attr) continue
     result.retryable++
     // Already broken when the user opted in. Newly arriving errors get more time.
-    if (action === 'watch') watch.schedule(image, 400)
+    if (action === 'watch') watch.schedule(image, 200)
     if (action === 'retry' && !result.offline && !watch && result.retried < 12) {
       retry(image, attr)
       result.retried++
@@ -186,7 +215,8 @@ function inspectPage(action) {
       lastGrowth = now
     }
     // Only wait longer for a slow segment if the player demonstrably fetches while paused.
-    const idleLimit = best - info.seconds >= 0.25 && playable < 2 ? 4000 : 2000
+    // Already-buffered playback covers part of the gap; don't spend all four seconds paused.
+    const idleLimit = best - info.seconds >= 0.25 ? Math.max(2000, 4000 - playable * 1000) : 2000
     if (now - lastGrowth >= idleLimit || playable >= 6 ||
         seconds >= video.duration - video.currentTime - 0.1) finish(true)
   }

@@ -14,7 +14,7 @@ const html = '<!doctype html><body>' + Array.from({ length: 6 }, (_, index) =>
   `<img width="${40 + index * 5}" height="60" src="/${index}">`).join('')
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="green"/></svg>'
 
-async function trial(browser, version, outage) {
+async function trial(browser, version, outage, delayMs) {
   const context = await browser.newContext({ serviceWorkers: 'block', acceptDownloads: false })
   try {
     const page = await context.newPage()
@@ -29,7 +29,7 @@ async function trial(browser, version, outage) {
         return route.abort('internetdisconnected')
       }
       peak = Math.max(peak, ++inFlight)
-      await delay(80)
+      await delay(delayMs)
       inFlight--
       return route.fulfill({ contentType: 'image/svg+xml', body: svg })
     })
@@ -52,13 +52,13 @@ async function trial(browser, version, outage) {
       await context.setOffline(false)
     }
     try {
-      await page.waitForFunction(() => completedAt.length === 6, null, { timeout: 3500 })
+      await page.waitForFunction(() => completedAt.length === 6, null, { timeout: 3500 + 3 * delayMs })
     } catch (error) {
       if (error.name !== 'TimeoutError') throw error
     }
     const result = await page.evaluate(() => ({ recovered: inspectPage('stop').loaded,
       lastMs: completedAt.length === 6 ? Math.round(completedAt.at(-1) - started) : null }))
-    return { version, outage, offline, retries, peak, ...result }
+    return { version, outage, delayMs, offline, retries, peak, ...result }
   } finally { await context.close() }
 }
 
@@ -66,11 +66,11 @@ async function run() {
   const browser = await chromium.launch({ channel: 'msedge', headless: true, chromiumSandbox: true,
     proxy: { server: 'http://127.0.0.1:1' }, args: ['--disable-background-networking'] })
   try {
-    for (const outage of [true, false]) {
+    for (const [outage, delayMs] of [[true, 80], [false, 80], [false, 1000]]) {
       for (let round = 1; round <= 3; round++) {
         const versions = Object.keys(sources)
         if (round === 2) versions.reverse()
-        for (const version of versions) console.log(JSON.stringify({ round, ...await trial(browser, version, outage) }))
+        for (const version of versions) console.log(JSON.stringify({ round, ...await trial(browser, version, outage, delayMs) }))
       }
     }
   } finally { await browser.close() }

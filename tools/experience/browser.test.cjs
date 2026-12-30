@@ -203,10 +203,10 @@ test('temporary image recovery retries once, cancels on navigation, stop, expiry
     if (mode === 'removed') image.isConnected = false
     if (mode === 'loaded') image.naturalWidth = 20
     if (mode === 'hidden') image.checkVisibility = () => false
-    if (timers.has(400)) {
-      timers.get(400)()
+    if (timers.has(200)) {
+      timers.get(200)()
       run('watch')
-      assert.equal(timers.has(400), false)
+      assert.equal(timers.has(200), false)
       run('stop')
     }
     assert.equal(attempts, mode === 'recover' ? 1 : 0)
@@ -262,7 +262,7 @@ test('advance the next image batch early only when both original requests loaded
     ctx.document.dispatchEvent(Object.defineProperty(new Event('load'), 'target', { value: image }))
   }
   run('watch')
-  timers.get(400)()
+  timers.get(200)()
   loaded(images[4])
   loaded(images[4])
   assert.equal(timers.has(50), false)
@@ -276,11 +276,126 @@ test('advance the next image batch early only when both original requests loaded
   assert.equal(timers.size, 0)
 })
 
+test('expand only after success, then stop refilling on a new failure or outage', () => {
+  for (const mode of ['error', 'offline', 'hidden']) {
+    const { ctx, timers, run, images, attempts } = failedGallery(10)
+    const emit = (type, image) => ctx.document.dispatchEvent(Object.defineProperty(new Event(type), 'target', { value: image }))
+    run('watch')
+    timers.get(200)()
+    for (const i of [9, 8]) {
+      images[i].naturalWidth = 24
+      emit('load', images[i])
+    }
+    timers.get(50)()
+    images[7].complete = images[6].complete = false
+    timers.get(150)()
+    images[5].complete = images[4].complete = false
+    timers.get(750)()
+    assert.deepEqual(attempts, [9, 8, 7, 6, 5, 4])
+    if (mode === 'error') {
+      images[7].complete = true
+      emit('error', images[7])
+    } else if (mode === 'offline') {
+      ctx.navigator.onLine = false
+      ctx.window.dispatchEvent(new Event('offline'))
+      ctx.navigator.onLine = true
+      ctx.window.dispatchEvent(new Event('online'))
+    } else {
+      ctx.document.hidden = true
+      ctx.document.dispatchEvent(new Event('visibilitychange'))
+      ctx.document.hidden = false
+      ctx.document.dispatchEvent(new Event('visibilitychange'))
+    }
+    images[7].complete = images[6].complete = true
+    for (const i of [7, 6]) {
+      images[i].naturalWidth = 24
+      emit('load', images[i])
+    }
+    timers.get(750)()
+    assert.equal(attempts.length, 6)
+    images[5].complete = images[4].complete = true
+    timers.get(750)()
+    assert.deepEqual(attempts, [9, 8, 7, 6, 5, 4, 3, 2])
+    assert.equal(timers.has(150), false)
+    run('stop')
+    assert.equal(timers.size, 0)
+  }
+})
+
+test('slow retries retain their slots, failures and missing events release them without a burst', () => {
+  for (const mode of ['error', 'both-fail', 'removed', 'changed', 'silent']) {
+    const { ctx, timers, run, images, attempts } = failedGallery(6)
+    const emit = (type, image) => ctx.document.dispatchEvent(Object.defineProperty(new Event(type), 'target', { value: image }))
+    run('watch')
+    timers.get(200)()
+    const [first, second] = [images[5], images[4]]
+    first.complete = second.complete = false
+    timers.get(750)()
+    assert.deepEqual(attempts, [5, 4])
+    if (mode === 'removed') first.isConnected = false
+    if (mode === 'changed') first.currentSrc += '?different'
+    if (mode === 'silent') first.complete = true
+    if (mode === 'error' || mode === 'both-fail') {
+      first.complete = second.complete = true
+      emit('error', first)
+      if (mode === 'error') second.naturalWidth = 90
+      emit(mode === 'error' ? 'load' : 'error', second)
+    }
+    assert.equal(timers.has(50), false)
+    timers.get(750)()
+    assert.deepEqual(attempts, second.complete ? [5, 4, 3, 2] : [5, 4, 3])
+    run('stop')
+    assert.equal(timers.size, 0)
+  }
+})
+
+test('pause scheduling mid-batch without losing active slots; cancel on stop, pagehide or expiry', () => {
+  for (const exit of ['stop', 'pagehide', 'expire']) {
+    const { ctx, timers, run, images, attempts } = failedGallery(5)
+    run('watch')
+    timers.get(200)()
+    images[4].complete = images[3].complete = false
+    ctx.document.hidden = true
+    ctx.document.dispatchEvent(new Event('visibilitychange'))
+    assert.deepEqual([...timers.keys()], [60000])
+    ctx.document.hidden = false
+    ctx.document.dispatchEvent(new Event('visibilitychange'))
+    timers.get(750)()
+    assert.deepEqual(attempts, [4, 3])
+    const late = timers.get(750)
+    if (exit === 'stop') run('stop')
+    if (exit === 'pagehide') ctx.window.dispatchEvent(new Event('pagehide'))
+    if (exit === 'expire') timers.get(60000)()
+    assert.equal(timers.size, 0)
+    images[4].complete = images[3].complete = true
+    late()
+    assert.deepEqual(attempts, [4, 3])
+    assert.equal(timers.size, 0)
+  }
+})
+
+test('image retries and video buffering coexist and release timers independently', () => {
+  const { ctx, timers, run, images } = failedGallery(4)
+  const v = media()
+  ctx.document.querySelectorAll = () => [v]
+  run('watch')
+  run('buffer')
+  timers.get(200)()
+  images[2].complete = images[3].complete = false
+  timers.get(250)()
+  assert.equal(run('refresh').video.state, 'buffering')
+  run('stop')
+  assert.deepEqual([...timers.keys()], [10000, 250])
+  run('resume')
+  assert.equal(v.paused, false)
+  assert.equal(timers.size, 0)
+})
+
 test('bound a burst of automatic retries and clean up at twelve or offline expiry', () => {
   const { ctx, timers, run, attempts } = failedGallery(15)
   assert.equal(run('watch').queued, 12)
   for (let batch = 1; batch <= 6; batch++) {
-    timers.get(batch === 1 ? 400 : 750)()
+    timers.get(batch === 1 ? 200 : 750)()
     assert.equal(attempts.length, 2 * batch)
     assert.equal(new Set(attempts).size, attempts.length)
   }
@@ -358,6 +473,23 @@ test('allow a slow segment only for a growing, nearly exhausted buffer, with a b
     if (mode === 'user-play') v.dispatchEvent(new Event('play'))
     for (let i = 0; i < 8 && timers.has(250); i++) tick()
     assert.equal(v.paused, mode === 'user-play')
+    assert.equal(timers.size, 0)
+  }
+})
+
+test('credit playable time toward the slow-segment allowance at the current rate', () => {
+  for (const [rate, growth, idleTicks] of [[1, 0.1, 8], [1, 0.5, 10], [2, 0.5, 13], [0.5, 0.5, 8]]) {
+    const v = media()
+    const { run, timers } = fixture([], [v])
+    run('buffer')
+    v.buffered.end = () => 21 + growth
+    v.playbackRate = rate
+    const tick = timers.get(250)
+    tick()
+    for (let i = 1; i < idleTicks; i++) tick()
+    assert.equal(v.paused, true)
+    tick()
+    assert.equal(v.paused, false)
     assert.equal(timers.size, 0)
   }
 })
