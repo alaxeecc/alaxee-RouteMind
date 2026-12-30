@@ -20,7 +20,7 @@ import updater
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "RouteMind"
 HELPER = Path(__file__).with_name("routemind-helper.exe")
 INSTALLED = DATA / HELPER.name
-VERSION = "26.10"
+VERSION = "26.11"
 WEB_FILES = ('manifest.json', 'popup.html', 'popup.css', 'page.js', 'popup.js')
 BG, INK, MUTED, TEAL = "#f3f6fa", "#142c43", "#536980", "#006f68"
 FONT = "Microsoft YaHei UI"

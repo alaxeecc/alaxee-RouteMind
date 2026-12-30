@@ -244,6 +244,70 @@ class UpdateTests(unittest.TestCase):
                 (3 * block + 12345, len(body) - 1),
             ])
 
+    def test_slow_probe_starts_one_distinct_range_and_refills_after_validation(self):
+        block = 1024 * 1024
+        body = b''.join(bytes([i]) * block for i in range(5))
+        release = updater.Release('v26.11', len(body), hashlib.sha256(body).hexdigest())
+        advanced = Event()
+        calls, windows = [], []
+        wait = updater.wait
+
+        def observe(active, *, return_when, timeout=None):
+            windows.append((len(active), timeout))
+            return wait(active, return_when=return_when, timeout=timeout)
+
+        def fetch(cmd, **kwargs):
+            start, end = map(int, cmd[cmd.index('--range') + 1].split('-'))
+            calls.append((start, end))
+            if start == 0:
+                self.assertTrue(advanced.wait(3), 'the slow first request blocked all other ranges')
+            if start == 3 * block:
+                advanced.set()
+            headers = f'HTTP/2 206\r\nContent-Range: bytes {start}-{end}/{release.size}\r\n\r\n'
+            return subprocess.CompletedProcess(cmd, 0, headers.encode() + body[start:end + 1])
+
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(updater, 'github', side_effect=subprocess.TimeoutExpired('gh', 45)), \
+                patch.object(updater, 'wait', side_effect=observe), \
+                patch.object(subprocess, 'run', side_effect=fetch):
+            self.assertEqual(updater.download(release, root).read_bytes(), body)
+        self.assertEqual(windows[:3], [(1, 0.75), (2, None), (3, None)])
+        self.assertEqual(sum(timeout is not None for _, timeout in windows), 1)
+        self.assertEqual(sorted(calls), [(i, i + block - 1) for i in range(0, len(body), block)])
+
+    def test_late_probe_cannot_undo_backoff_when_its_neighbour_fails(self):
+        block = 1024 * 1024
+        body = b'x' * (5 * block)
+        release = updater.Release('v26.11', len(body), hashlib.sha256(body).hexdigest())
+        windows = []
+        wait = updater.wait
+
+        def observe(active, *, return_when, timeout):
+            windows.append(sorted(active.values()))
+            if len(windows) == 1:
+                self.assertEqual(timeout, 0.75)
+                return set(), set(active)
+            self.assertIsNone(timeout)
+            if len(windows) == 2:
+                # Report the second request first, regardless of worker scheduling.
+                return wait([f for f, job in active.items() if job[0] == block])
+            return wait(active)
+
+        def fetch(cmd, **kwargs):
+            start, end = map(int, cmd[cmd.index('--range') + 1].split('-'))
+            headers = f'HTTP/2 206\r\nContent-Range: bytes {start}-{end}/{release.size}\r\n\r\n'
+            if start == block:
+                return subprocess.CompletedProcess(cmd, 56, headers.encode() + b'x')
+            return subprocess.CompletedProcess(cmd, 0, headers.encode() + body[start:end + 1])
+
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(updater, 'github', side_effect=subprocess.TimeoutExpired('gh', 45)), \
+                patch.object(updater, 'wait', side_effect=observe), \
+                patch.object(subprocess, 'run', side_effect=fetch):
+            self.assertEqual(updater.download(release, root).read_bytes(), body)
+        self.assertEqual([len(w) for w in windows], [1, 2, 1, 1, 1, 2])
+        self.assertEqual(windows[3], [(block + 1, 2 * block - 1, 2)])
+
     def test_slow_range_does_not_block_healthy_slots(self):
         block = 1024 * 1024
         body = b''.join(bytes([i]) * block for i in range(5)) + b'tail'
@@ -284,7 +348,8 @@ class UpdateTests(unittest.TestCase):
         windows = []
         wait_all = updater.wait
 
-        def observe(active, *, return_when):
+        def observe(active, *, return_when, timeout=None):
+            self.assertEqual(timeout, None if windows else 0.75)
             # Collect each wave in the coordinator, independent of worker execution order.
             windows.append(sorted(offset for offset, _, _ in active.values()))
             return wait_all(active)
@@ -336,5 +401,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_packaged_versions_match(self):
         import desktop
+        manifest = Path(__file__).with_name('browser') / 'manifest.json'
+        self.assertEqual(json.loads(manifest.read_text(encoding='utf-8'))['version'], desktop.VERSION)
         helper = Path(__file__).with_name('tools') / 'helper/main.go'
         self.assertIn(f'const Version = "{desktop.VERSION}"', helper.read_text(encoding='utf-8'))

@@ -105,10 +105,10 @@ def _download_ranges(release, staged, start, stop, deadline):
             return data
         return b''
 
-    # Probe alone. Refill each free slot without waiting for a slow neighbour.
+    # Start with one range. Allow one distinct neighbour if the probe stalls.
     retries = deque()
     active = {}
-    probe = start
+    probing = True
     limit, clean = 1, 0
     with staged.open('r+b') as stream, ThreadPoolExecutor(max_workers=3) as pool:
         while active or retries or start < stop:
@@ -119,7 +119,11 @@ def _download_ranges(release, staged, start, stop, deadline):
                     job = (start, min(start + block, stop) - 1, 1)
                     start += block
                 active[pool.submit(fetch, *job)] = job
-            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            timeout = 0.75 if probing and limit == 1 and start < stop else None
+            done, _ = wait(active, return_when=FIRST_COMPLETED, timeout=timeout)
+            if not done:
+                limit = 2
+                continue
             failures = 0
             for future in done:
                 offset, end, attempt = active.pop(future)
@@ -133,15 +137,17 @@ def _download_ranges(release, staged, start, stop, deadline):
                         raise ValueError('分段下载失败，请稍后重试')
                     retries.append((offset + len(data), end, attempt + 1))
                     failures += 1
-                elif offset == probe and attempt == 1:
-                    limit = 3
                 elif attempt == 1:
                     clean += 1
             # Apply losses before refilling. Don't cancel healthy transfers in flight.
             if failures:
                 limit, clean = max(1, limit - failures), 0
+            elif probing:
+                limit, clean = 3, 0
             elif clean >= 2:
                 limit, clean = min(3, limit + 1), 0
+            # A late probe must not reset the window after an intervening loss.
+            probing = False
 
 
 def _verified(staged, release):

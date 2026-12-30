@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "RouteMind 网页助手",
-  "version": "26.10",
+  "version": "26.11",
   "minimum_chrome_version": "106",
   "description": "检查网页加载，在隐私窗口手动打开等待中的公开链接，重试首屏图片，给视频留出缓冲时间。",
   "permissions": ["activeTab", "scripting"],
