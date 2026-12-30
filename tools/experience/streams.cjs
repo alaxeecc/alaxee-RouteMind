@@ -8,7 +8,8 @@ const events = new Set([
   'HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS', 'HTTP2_SESSION_SEND_HEADERS',
   'HTTP2_SESSION_RECV_HEADERS', 'HTTP2_SESSION_RECV_DATA', 'HTTP2_SESSION_RECV_RST_STREAM',
   'HTTP2_SESSION_SEND_RST_STREAM', 'HTTP2_SESSION_CLOSE', 'HTTP2_SESSION_RECV_GOAWAY',
-  'HTTP2_SESSION_PING',
+  'HTTP2_SESSION_PING', 'HTTP2_SESSION_INITIALIZED', 'SOCKET_POOL_BOUND_TO_SOCKET',
+  'SOCKET_POOL_BOUND_TO_CONNECT_JOB', 'SOCKET_ALIVE', 'SOCKET_BYTES_SENT', 'SOCKET_BYTES_RECEIVED',
 ])
 
 // Discard headers, URLs, socket addresses and unrelated events at ingestion.
@@ -25,6 +26,7 @@ function select(event) {
   return {
     name, document, time: event.ts, process: event.pid, id: event.id2?.local,
     created: p.source_start_time, job: p.source_dependency?.id, stream: p.stream_id,
+    bytes: Number.isSafeInteger(p.byte_count) && p.byte_count > 0 ? p.byte_count : undefined,
     error: Number.isInteger(p.net_error) ? p.net_error : undefined,
     ack: typeof p.is_ack === 'boolean' ? p.is_ack : undefined,
   }
@@ -49,6 +51,28 @@ function match(rows, document) {
   const sent = sends[0]
   if (sends.length !== 1 || !sent.id || sent.created == null || !Number.isInteger(sent.stream)) return
   return { start, sent }
+}
+
+// NetLog dependency IDs and trace-local IDs are different namespaces. Follow the
+// socket pool's two bindings through the connect job. Never compare across traces.
+function socketActivity(rows, session, sent, until) {
+  const only = events => events.length === 1 ? events[0] : undefined
+  const init = only(session.filter(e => e.name === 'HTTP2_SESSION_INITIALIZED'))
+  if (!Number.isSafeInteger(init?.job) || init.time > sent.time) return
+  const local = rows.filter(e => e.process === sent.process)
+  const pool = only(local.filter(e => e.name === 'SOCKET_POOL_BOUND_TO_SOCKET' && e.job === init.job))
+  if (!pool?.id || pool.created == null || pool.time > init.time) return
+  const job = only(local.filter(e => e.name === 'SOCKET_POOL_BOUND_TO_CONNECT_JOB' && sameSource(e, pool)))
+  if (!Number.isSafeInteger(job?.job) || job.time > pool.time) return
+  const socket = only(local.filter(e => e.name === 'SOCKET_ALIVE' && e.job === job.job))
+  if (!socket?.id || socket.created == null || socket.time > job.time) return
+  const io = local.filter(e => sameSource(e, socket) && e.bytes && e.time >= socket.time &&
+    (e.name === 'SOCKET_BYTES_SENT' || e.name === 'SOCKET_BYTES_RECEIVED'))
+  if (!io.some(e => e.time <= init.time)) return
+  const waiting = io.filter(e => e.time >= sent.time && e.time < until)
+  const total = name => waiting.reduce((n, e) => n + (e.name === name ? e.bytes : 0), 0)
+  // Socket totals include other streams and control frames, even on a silent target stream.
+  return { sent: total('SOCKET_BYTES_SENT'), received: total('SOCKET_BYTES_RECEIVED') }
 }
 
 function summarize(rows, lost) {
@@ -79,6 +103,7 @@ function summarize(rows, lost) {
   return {
     state: 'matched', sameHomeSession: first && sameSource(first.sent, sent),
     firstStream: sent.stream === 1, priorWithoutHeaders: pending.size,
+    socketBytes: socketActivity(rows, session, sent, until),
     pingMs: ms(waiting.find(e => e.name === 'HTTP2_SESSION_PING' && e.ack === false)),
     pingAckMs: ms(waiting.find(e => e.name === 'HTTP2_SESSION_PING' && e.ack === true)),
     sendMs: ms(sent), replyMs: ms(reply), lastInboundBeforeSendMs: ms(previous),

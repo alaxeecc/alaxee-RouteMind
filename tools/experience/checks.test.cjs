@@ -148,7 +148,32 @@ test('HTTP/2 diagnostics require a unique stream and never return raw trace fiel
   assert.equal(pending.sendMs, 6)
   assert.equal(pending.replyMs, undefined)
   assert.equal(pending.otherFramesWhileWaiting, 1)
+  assert.equal(pending.socketBytes, undefined)
   assert.equal((await run([...rows, reply])).replyMs, 325)
+
+  const dependency = id => ({ source_dependency: { id } })
+  const alive = event('SOCKET_ALIVE', 0, 'sock', dependency(40))
+  const pool = event('SOCKET_POOL_BOUND_TO_SOCKET', 3, 'pool', dependency(42))
+  const job = event('SOCKET_POOL_BOUND_TO_CONNECT_JOB', 2, 'pool', dependency(40))
+  const init = event('HTTP2_SESSION_INITIALIZED', 4, 'session', dependency(42))
+  const bytes = (time, count, created) => event('SOCKET_BYTES_RECEIVED', time, 'sock', { byte_count: count }, created)
+  const io = [...rows, reply, alive, job, pool, init, bytes(1, 500), bytes(7, 110), bytes(8, 130),
+    bytes(10, 600, 2), { ...bytes(9, 800), pid: 10 }, bytes(325, 700), bytes(360, 900),
+    event('SOCKET_BYTES_SENT', 6, 'sock', { byte_count: 80, bytes: 'private' })]
+  assert.deepEqual((await run(io)).socketBytes, { sent: 80, received: 240 })
+  const resetAtSend = event('HTTP2_SESSION_SEND_RST_STREAM', 6, 'session', { stream_id: 3 })
+  assert.deepEqual((await run([...io, resetAtSend])).socketBytes, { sent: 0, received: 0 })
+  assert.deepEqual((await run(io.filter(row => row !== reply))).socketBytes, { sent: 80, received: 1840 })
+  assert.equal((await run(io, true)).socketBytes, undefined)
+  assert.equal((await run(io.map(row => row === job ? { ...row, pid: 10 } : row))).socketBytes, undefined)
+  const close = event('HTTP2_SESSION_CLOSE', 8, 'session', { net_error: -352 })
+  assert.deepEqual((await run([...io, close])).socketBytes, { sent: 80, received: 110 })
+  for (const link of [alive, job, pool, init]) {
+    assert.equal((await run([...io, link])).socketBytes, undefined)
+    assert.equal((await run(io.filter(row => row !== link))).socketBytes, undefined)
+  }
+  assert.equal((await run(io.filter(row => row.ts !== 1000))).socketBytes, undefined)
+  assert.equal((await run(io.map(row => row === pool ? { ...row, ts: 5000 } : row))).socketBytes, undefined)
   const ping = (ms, ack) => event('HTTP2_SESSION_PING', ms, 'session', { is_ack: ack })
   const prior = (name, stream) => event(`HTTP2_SESSION_${name}`, 2, 'session', { stream_id: stream })
   const active = await run([...rows, prior('SEND_HEADERS', 1), prior('SEND_HEADERS', 5),
