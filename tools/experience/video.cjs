@@ -103,7 +103,7 @@ async function playback({ segments, maxSeconds, readAhead, height = 360 }) {
 
 async function run() {
   const trials = videoTrials(process.argv[2] ?? 'baseline')
-  const browser = await chromium.launch({ channel: 'msedge', headless: true, proxy: localProxy(process.env.LAB_D) })
+  const browser = await chromium.launch({ channel: 'msedge', headless: true, chromiumSandbox: true, proxy: localProxy(process.env.LAB_D) })
   try {
     for (const trial of trials) {
       const page = await browser.newPage()

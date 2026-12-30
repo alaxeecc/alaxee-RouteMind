@@ -603,6 +603,54 @@ test('CDP throttling requires matching evidence on both main documents in either
   }
 })
 
+test('direct visits are a separate comparison to clicks, with the same protocol and load', () => {
+  const env = { LAB_D: '7890' }
+  assert.throws(() => planTrials('direct', ['D'], env))
+  assert.throws(() => planTrials('direct', [], {}))
+  const trials = planTrials('direct', [], env)
+  assert.equal(trials.length, 12)
+  for (const paired of [true, false]) {
+    const rows = trials.filter(t => t.paired === paired)
+    assert.deepEqual(rows.map(t => t.direct), [true, false, false, true, true, false])
+    assert.deepEqual(rows.map(t => t.round), [1, 1, 2, 2, 3, 3])
+    assert.ok(rows.every(t => t.path === 'D' && !t.parallel && t.streams && !t.disableHttp2))
+  }
+  assert.equal(trials.at(-1).paired, false)
+})
+
+test('direct visits require one exact 200 document, a commit and a visible heading', async () => {
+  const { EventEmitter } = require('node:events')
+  const { navigate } = require('./edge.cjs')
+  for (const fault of ['http', 'address', 'replacement', 'response', 'heading', null]) {
+    const page = new EventEmitter()
+    const url = 'https://huggingface.co/models'
+    const frame = { url: () => url }
+    page.mainFrame = () => frame
+    page.url = frame.url
+    page.waitForURL = async () => {}
+    const timeout = () => { throw Object.assign(Error(), { name: 'TimeoutError' }) }
+    page.getByRole = () => ({ first: () => ({ waitFor: async () => { if (fault === 'heading') timeout() } }) })
+    const visits = []
+    page.goto = async (target, options) => {
+      visits.push([target, options])
+      const req = { frame: () => frame, isNavigationRequest: () => true, redirectedFrom: () => null,
+        url: () => fault === 'address' ? url + '?other' : url }
+      page.emit('request', req)
+      if (fault === 'response') timeout()
+      page.emit('response', { request: () => req, status: () => fault === 'http' ? 500 : 200 })
+      if (fault === 'replacement') page.emit('request', { ...req })
+      page.emit('framenavigated', frame)
+    }
+    const out = {}
+    await navigate(page, null, out)
+    assert.deepEqual(visits, [[url, { waitUntil: 'commit', timeout: 10000 }]])
+    assert.equal(out.stage ?? null, fault)
+    assert.equal(out.clickReturned, undefined)
+    assert.equal(out.navigation !== undefined, !fault)
+    assert.equal(page.eventNames().length, 0)
+  }
+})
+
 test('protocol pairs keep the entry and workload fixed, ending on defaults', () => {
   const trials = planTrials('protocol', [], { LAB_D: '7890' })
   assert.throws(() => planTrials('protocol', ['D'], { LAB_D: '7890' }))

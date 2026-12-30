@@ -79,14 +79,14 @@ async function observeProtocol(ctx, page, out, throttle) {
   if (throttle !== undefined) return limitSite(session, frameTree.frame.id, throttle)
 }
 
-async function browse(browser, port, protocols = false, streams = false, deferImages, scroll = false, throttle) {
+async function browse(browser, port, { disableHttp2, streams, deferImages, scroll, throttle, direct } = {}) {
   const ctx = await browser.newContext({ proxy: localProxy(port), viewport: { width: 1440, height: 900 } })
   const out = { errors: 0, aborted: 0, lcp: null }
   const protocol = {}
   let stage = 'setup', stopTrace, verifyRules
   try {
     const page = await ctx.newPage()
-    if (protocols || streams || throttle) verifyRules = await observeProtocol(ctx, page, protocol, throttle)
+    if (disableHttp2 !== undefined || streams || throttle) verifyRules = await observeProtocol(ctx, page, protocol, throttle)
     if (streams) stopTrace = await require('./streams.cjs').startTrace(browser)
     const imageProbe = deferImages !== undefined || throttle ? require('./viewport.cjs') : null
     let start
@@ -105,24 +105,31 @@ async function browse(browser, port, protocols = false, streams = false, deferIm
       new PerformanceObserver(list => { window.lastLcp = list.getEntries().at(-1).startTime })
         .observe({ type: 'largest-contentful-paint', buffered: true })
     })
-    stage = 'home'
     start = performance.now()
-    const response = await page.goto(home, { waitUntil: 'commit', timeout: 8000 })
-    out.http = response.status()
-    if (!response.ok()) return Object.assign(out, { failure: 'http', stage })
-    if (scroll) {
-      stage = 'scroll'
-      out.shots = []
-      await imageProbe.scrollHome(page, counts, elapsed, out.shots)
+    let link = null
+    if (!direct) {
+      stage = 'home'
+      const response = await page.goto(home, { waitUntil: 'commit', timeout: 8000 })
+      out.http = response.status()
+      if (!response.ok()) return Object.assign(out, { failure: 'http', stage })
+      if (scroll) {
+        stage = 'scroll'
+        out.shots = []
+        await imageProbe.scrollHome(page, counts, elapsed, out.shots)
+      }
+      // Cold-start comparisons click at the first opportunity. Never charge the 8 s observation to one side.
+      if (direct === undefined) {
+        await wait(Math.max(0, 8000 - elapsed()))
+        out.lcp = await page.evaluate(() => window.lastLcp ? Math.round(window.lastLcp) / 1000 : null)
+        if (imageProbe) out.viewport = await imageProbe.imageCounts(page, counts)
+      } else if (out.http !== 200 || page.url() !== home) return Object.assign(out, { failure: 'home', stage })
+      stage = 'link'
+      link = page.locator('a[href="/models"]:visible').first()
+      await link.waitFor({ timeout: 3000 })
+      if (scroll || throttle || direct === false) out.clickAtMs = Math.round(elapsed())
     }
-    await wait(Math.max(0, 8000 - elapsed()))
-    out.lcp = await page.evaluate(() => window.lastLcp ? Math.round(window.lastLcp) / 1000 : null)
-    if (imageProbe) out.viewport = await imageProbe.imageCounts(page, counts)
-    stage = 'link'
-    const link = page.locator('a[href="/models"]:visible').first()
-    await link.waitFor({ timeout: 3000 })
-    if (scroll || throttle) out.clickAtMs = Math.round(elapsed())
     await navigate(page, link, out)
+    if (direct !== undefined && out.navigation !== undefined) out.totalMs = Math.round(elapsed())
   } catch (err) {
     out.stage = stage
     out.failure = err.name
@@ -143,7 +150,7 @@ async function browse(browser, port, protocols = false, streams = false, deferIm
 async function navigate(page, link, out) {
   const start = performance.now()
   const elapsed = () => seconds(performance.now() - start)
-  let document, stage = 'click', invalid
+  let document, stage = link === null ? 'direct' : 'click', invalid
   out.documentRequests = 0
   const events = {
     request(req) {
@@ -193,8 +200,12 @@ async function navigate(page, link, out) {
   }
   for (const [name, handler] of Object.entries(events)) page.on(name, handler)
   try {
-    await link.click({ timeout: 10000 })
-    out.clickReturned = elapsed()
+    if (link === null) {
+      await page.goto(models, { waitUntil: 'commit', timeout: 10000 })
+    } else {
+      await link.click({ timeout: 10000 })
+      out.clickReturned = elapsed()
+    }
     if (invalid) return
     if (stage === 'click') stage = 'navigation'
     await page.waitForURL(models, { waitUntil: 'commit', timeout: 10000 })
@@ -243,10 +254,11 @@ async function download(page, sample) {
   }
 }
 
-async function trial(browser, { mode, path, paired, source, disableHttp2, streams, deferImages, scroll, throttle }) {
+async function trial(browser, settings) {
+  const { mode, path, paired, source } = settings
   const daily = process.env.LAB_D
   if (mode === 'web') {
-    const visit = async () => ({ web: await browse(browser, daily, disableHttp2 !== undefined, streams, deferImages, scroll, throttle) })
+    const visit = async () => ({ web: await browse(browser, daily, settings) })
     return paired ? withDownload(visit) : visit()
   }
   const ctx = await browser.newContext({ proxy: localProxy(process.env[`LAB_${path}`]), acceptDownloads: true })
