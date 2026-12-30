@@ -12,7 +12,8 @@ async function record() {
   document.body.appendChild(canvas)
   const ctx = canvas.getContext('2d')
   ctx.fillRect(0, 0, canvas.width, canvas.height)
-  const stream = canvas.captureStream(25)
+  const stream = canvas.captureStream(0)
+  const [track] = stream.getVideoTracks()
   try {
     const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' })
     const chunks = []
@@ -23,6 +24,7 @@ async function record() {
       ctx.fillRect(0, 0, canvas.width, canvas.height)
       ctx.fillStyle = 'white'
       ctx.fillRect(frame * 2, 10, 15, 15)
+      track.requestFrame()
       await new Promise(resolve => setTimeout(resolve, 40))
     }
     const stopped = new Promise(resolve => { recorder.onstop = resolve })
@@ -35,7 +37,7 @@ async function record() {
   }
 }
 
-async function trial(bytes) {
+async function trial({ bytes, prebuffered, validate }) {
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
   const once = (object, event) => new Promise(resolve => object.addEventListener(event, resolve, { once: true }))
   const segment = Uint8Array.from(bytes)
@@ -58,6 +60,10 @@ async function trial(bytes) {
       if (source.readyState !== 'open' || !buffer.buffered.length) throw Error('Invalid WebM segment')
     }
     await append()
+    if (validate) return buffer.buffered.end(0)
+    if (prebuffered) {
+      for (let i = 0; i < 10 && buffer.buffered.end(0) < 3.6; i++) await append()
+    }
     await video.play()
     const start = performance.now(), position = video.currentTime
     let resumed, waiting, stalls = 0, waitMs = 0
@@ -70,12 +76,18 @@ async function trial(bytes) {
       waiting = undefined
     })
     if (inspectPage('buffer').video.state !== 'buffering') throw Error('Buffer action unavailable')
-    await delay(350)
-    await append()
+    if (!prebuffered) {
+      await delay(350)
+      await append()
+    }
     const earlySeconds = video.buffered.end(0) - video.currentTime
-    if (earlySeconds >= 2 || earlySeconds < 0.8) throw Error('Unexpected sample duration')
-    await delay(start + 4100 - performance.now())
-    for (let i = 0; i < 12; i++) await append()
+    if (prebuffered) {
+      if (earlySeconds < 3.5 || earlySeconds >= 5) throw Error('Unexpected initial buffer')
+    } else {
+      if (earlySeconds >= 2 || earlySeconds < 0.8) throw Error('Unexpected sample duration')
+      await delay(start + 4100 - performance.now())
+      for (let i = 0; i < 12; i++) await append()
+    }
     while (!video.error && video.currentTime - position < 2) await delay(20)
     if (!resumed || video.paused || waiting || video.error || video.readyState < 3) throw Error('Playback did not recover')
     return { earlySeconds, pauseMs: Math.round(resumed - start), stalls, waitMs: Math.round(waitMs),
@@ -88,7 +100,7 @@ async function trial(bytes) {
 
 async function run() {
   const scripts = {
-    '26.9': execFileSync('git', ['show', '984ea8b10d262e51ba3c2c7fec49e23db978659b:browser/page.js'],
+    '26.10': execFileSync('git', ['show', '0588912fa45de263efbb9c6e04d10a6167f19989:browser/page.js'],
       { cwd: __dirname, encoding: 'utf8' }),
     current: readFileSync(join(__dirname, '../../browser/page.js'), 'utf8'),
   }
@@ -99,7 +111,8 @@ async function run() {
     for (let round = 1; round <= 3; round++) {
       const versions = Object.keys(scripts)
       if (round === 2) versions.reverse()
-      for (const version of versions) {
+      const trials = [false, true].flatMap(prebuffered => versions.map(version => ({ version, prebuffered })))
+      for (const { version, prebuffered } of trials) {
         const page = await browser.newPage({ serviceWorkers: 'block', acceptDownloads: false })
         let timer
         try {
@@ -109,12 +122,25 @@ async function run() {
           await page.addScriptTag({ content: scripts[version] })
           const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(Error('Playback timeout')), 15000) })
           if (!bytes) {
-            // A cold encoder can emit a header without any frames. Warm it before sampling.
-            await Promise.race([page.evaluate(record), deadline])
-            bytes = await Promise.race([page.evaluate(record), deadline])
+            // Validate the recording before comparing versions. A cold encoder may emit only a header.
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              const sample = await Promise.race([page.evaluate(record), deadline])
+              try {
+                const duration = await Promise.race([page.evaluate(trial, { bytes: sample, validate: true }), deadline])
+                if (duration < 0.45 || duration >= 0.95) throw Error('Unexpected segment duration')
+                bytes = sample
+                break
+              } catch (error) {
+                console.log(JSON.stringify({ rejectedSample: attempt, size: sample.length, error: error.message.split('\n')[0] }))
+                if (attempt === 3 || error.message === 'Playback timeout') throw error
+              }
+            }
           }
-          const result = await Promise.race([page.evaluate(trial, bytes), deadline])
-          console.log(JSON.stringify({ round, version, ...result }))
+          const result = await Promise.race([page.evaluate(trial, { bytes, prebuffered }), deadline])
+          console.log(JSON.stringify({ round, version, prebuffered, ...result }))
+        } catch (error) {
+          console.log(JSON.stringify({ round, version, prebuffered, error: error.message.split('\n')[0] }))
+          process.exitCode = 1
         } finally { clearTimeout(timer); await page.close() }
       }
     }

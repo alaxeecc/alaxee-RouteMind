@@ -1,6 +1,6 @@
 const byId = id => document.getElementById(id)
 const time = ms => ms ? `${(ms / 1000).toFixed(2)} 秒` : '未测得'
-let tabId, documentId, timer, buffering = false
+let tabId, documentId, timer, pendingUrl, buffering = false, generation = 0
 
 // Only offer the exact HTTPS link the browser is still trying to open in this tab.
 function pendingLink(tab) {
@@ -41,8 +41,9 @@ function hidePending() {
   byId('private').disabled = true
 }
 
-async function offerPrivate(tabId, documentId, url) {
-  if (!url || !chrome.windows?.create || !await stillPending(tabId, documentId, url)) return
+async function offerPrivate(tabId, documentId, url, request) {
+  if (!url || !chrome.windows?.create || !await stillPending(tabId, documentId, url) || request !== generation) return
+  byId('message').textContent = '正常刷新只会重载原页。请先核对要打开的链接。'
   byId('destination').textContent = url
   byId('pending').hidden = false
   byId('private').disabled = false
@@ -98,40 +99,44 @@ function render(data) {
 
 async function run(action, loadingChecks = 0) {
   clearTimeout(timer)
-  const previous = byId('destination').textContent
+  const request = ++generation
   hidePending()
   for (const button of document.querySelectorAll('button')) button.disabled = true
   try {
-    let url = previous
     if (action === 'check') {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+      if (request !== generation) return
       tabId = tab.id
-      url = pendingLink(tab)
+      pendingUrl = pendingLink(tab)
     }
     // Bind actions to the inspected document, even if the tab navigated since the popup opened.
     const target = documentId && action !== 'check' ? { tabId, documentIds: [documentId] } : { tabId }
     // Don't wait for document_idle behind slow resources. Recheck the same document as it fills in.
     const [frame] = await chrome.scripting.executeScript({ target, injectImmediately: true, func: inspectPage, args: [action] })
+    if (request !== generation) return
     if (!frame?.result) throw Error('unsupported')
     documentId = frame.documentId
     if (action === 'reload') {
       window.close()
       return
     }
-    await offerPrivate(tabId, documentId, url).catch(hidePending)
     render(frame.result)
-    if (!byId('pending').hidden) byId('message').textContent = '正常刷新只会重载原页。请先核对要打开的链接。'
     if (frame.result.retried || buffering || frame.result.watching) {
       timer = setTimeout(() => run('refresh'), buffering || frame.result.retried || action === 'watch' ? 1000 : 3000)
     } else if (frame.result.loading && loadingChecks < 3) {
       timer = setTimeout(() => run('refresh', loadingChecks + 1), 1000 * 2 ** loadingChecks)
     }
+    // Let finally enable rechecks immediately while the optional link is still being verified.
+    return offerPrivate(tabId, documentId, pendingUrl, request).catch(() => {
+      if (request === generation) hidePending()
+    })
   } catch {
+    if (request !== generation) return
     byId('timing').textContent = '无法检查此页。'
     byId('images').textContent = byId('video').textContent = '—'
     byId('message').textContent = '请在普通 HTTP 或 HTTPS 网页重新打开助手。'
   } finally {
-    byId('check').disabled = false
+    if (request === generation) byId('check').disabled = false
   }
 }
 byId('check').onclick = () => run('check')

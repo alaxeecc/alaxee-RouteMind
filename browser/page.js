@@ -31,15 +31,16 @@ function inspectPage(action) {
 
   // One opt-in session per document. Listen for failures instead of repeatedly scanning the page.
   if (action === 'stop') globalThis.routeMindImages?.stop()
-  if (action === 'watch' && !globalThis.routeMindImages) {
+  const startWatch = action === 'watch' && !globalThis.routeMindImages
+  if (startWatch) {
     const pending = new Map()
     const seen = new WeakSet()
     const batch = new Map()
     const expires = performance.now() + 60000
     const session = { count: 0, get queued() { return pending.size }, schedule, stop }
-    let timer, allLoaded = true, limit = 2
-    function schedule(image, delay = 750) {
-      if (seen.has(image) || session.count + pending.size >= 12 || !retryAttribute(image) || !area(image)) return
+    let timer, wakeAt, retryAfter = 0, allLoaded = true, limit = 2
+    function schedule(image, delay) {
+      if (seen.has(image) || session.count + pending.size >= 12) return
       seen.add(image)
       pending.set(image, { src: image.currentSrc, due: performance.now() + delay })
       arm(delay)
@@ -48,7 +49,7 @@ function inspectPage(action) {
       allLoaded = false
       limit = 2
     }
-    const onAvailability = () => arm()
+    const onAvailability = () => arm(150)
     function arm(delay = 750) {
       if (globalThis.routeMindImages !== session) return
       const now = performance.now()
@@ -57,9 +58,13 @@ function inspectPage(action) {
         backOff()
         clearTimeout(timer)
         timer = undefined
-      } else if (pending.size && timer === undefined) {
+      } else if (pending.size) {
         const next = Math.min(...Array.from(pending.values(), item => item.due))
-        timer = setTimeout(drain, Math.max(delay, Math.ceil(next - now)))
+        const due = Math.max(now + delay, next, retryAfter)
+        if (timer !== undefined && wakeAt <= due && wakeAt >= retryAfter) return
+        clearTimeout(timer)
+        wakeAt = due
+        timer = setTimeout(drain, Math.ceil(due - now))
       }
     }
     function drain() {
@@ -94,28 +99,29 @@ function inspectPage(action) {
         retry(image, attr)
       }
       if (session.count === 12) stop()
-      else arm(limit === 4 && batch.size < limit ? 150 : 750)
+      else arm(limit === 4 && batch.size < limit ? 50 : 750)
     }
     function onLoad({ target }) {
       if (!batch.has(target)) return
-      if (!target.naturalWidth || target.currentSrc !== batch.get(target)) backOff()
+      if (!target.isConnected || !target.naturalWidth || target.currentSrc !== batch.get(target)) {
+        return onError({ target })
+      }
       batch.delete(target)
-      // Fast connections needn't wait out the pacing delay after a successful batch.
-      if (allLoaded && !batch.size && pending.size && timer !== undefined) {
-        limit = 4
-        clearTimeout(timer)
-        timer = undefined
+      // Refill a free slot early, but only expand after the whole batch succeeds.
+      if (allLoaded && pending.size) {
+        if (!batch.size) limit = 4
         arm(50)
       }
     }
     function onError({ target }) {
       if (!batch.delete(target)) {
-        if (target instanceof HTMLImageElement) schedule(target)
+        if (target instanceof HTMLImageElement && !seen.has(target) && retryAttribute(target) && area(target)) {
+          schedule(target, 750)
+        }
         return
       }
       backOff()
-      clearTimeout(timer)
-      timer = undefined
+      retryAfter = performance.now() + 750
       arm()
     }
     function stop() {
@@ -144,17 +150,29 @@ function inspectPage(action) {
   const watch = globalThis.routeMindImages
   result.watching = !!watch
   result.automatic = watch?.count || 0
+  const manual = action === 'retry' && !result.offline && !document.hidden && !watch
+  const candidates = []
   for (const image of document.images) {
-    if (!(image.currentSrc || image.getAttribute('src') || image.srcset) || !area(image)) continue
+    if (!(image.currentSrc || image.getAttribute('src') || image.srcset)) continue
+    const size = area(image)
+    if (!size) continue
     if (!image.complete || !image.currentSrc) { result.pending++; continue }
     if (image.naturalWidth) { result.loaded++; continue }
     result.broken++
     const attr = retryAttribute(image)
     if (!attr) continue
     result.retryable++
-    // Already broken when the user opted in. Newly arriving errors get more time.
-    if (action === 'watch') watch.schedule(image, 200)
-    if (action === 'retry' && !result.offline && !watch && result.retried < 12) {
+    // Keep only the largest twelve in view, preserving document order for ties.
+    if (!startWatch && !manual) continue
+    if (candidates.length === 12 && size <= candidates[11].size) continue
+    const index = candidates.findIndex(item => item.size < size)
+    candidates.splice(index < 0 ? candidates.length : index, 0, { image, attr, size })
+    if (candidates.length > 12) candidates.pop()
+  }
+  // Complete all layout reads before writing any attributes.
+  for (const { image, attr } of candidates) {
+    if (startWatch) watch.schedule(image, 100)
+    else {
       retry(image, attr)
       result.retried++
     }
@@ -203,20 +221,25 @@ function inspectPage(action) {
   // Keep the bounded wait in the tab so closing the popup cannot strand a paused video.
   const source = video.currentSrc
   const cancel = () => finish(false)
-  let best = info.seconds, lastGrowth = performance.now()
+  let best = info.seconds, lastGrowth = performance.now(), previous = info.playable
   const sameMedia = () => video.isConnected && video.currentSrc === source &&
     !video.srcObject && Number.isFinite(video.duration) && Number.isFinite(video.playbackRate) && video.playbackRate > 0
   const check = () => {
     if (!sameMedia()) return cancel()
     const { seconds, playable } = snapshot()
     const now = performance.now()
-    if (seconds > best) {
+    // Accumulate small appends so a trickle cannot keep restarting the wait.
+    if (seconds - best >= 0.25) {
       best = seconds
       lastGrowth = now
     }
+    // Require two readings before shortening the wait after a rate change.
+    const stable = Math.min(previous, playable)
+    previous = playable
+    let idleLimit = 2000
+    if (stable >= 3) idleLimit = Math.max(750, 4250 - stable * 1000)
     // Only wait longer for a slow segment if the player demonstrably fetches while paused.
-    // Already-buffered playback covers part of the gap; don't spend all four seconds paused.
-    const idleLimit = best - info.seconds >= 0.25 ? Math.max(2000, 4000 - playable * 1000) : 2000
+    else if (best > info.seconds) idleLimit = Math.max(2000, 4000 - playable * 1000)
     if (now - lastGrowth >= idleLimit || playable >= 6 ||
         seconds >= video.duration - video.currentTime - 0.1) finish(true)
   }
