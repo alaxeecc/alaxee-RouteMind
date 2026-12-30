@@ -225,6 +225,16 @@ class PanelLayoutTests(unittest.TestCase):
                     yield child
                 yield from buttons(child)
 
+        def visible_actions(window):
+            window.update()
+            actions = {widget['text']: widget for widget in buttons(window)}
+            for name, widget in actions.items():
+                with self.subTest(button=name):
+                    self.assertTrue(widget.winfo_ismapped())
+                    self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())
+                    self.assertGreaterEqual(widget.winfo_height(), widget.winfo_reqheight())
+            return actions
+
         with patch.object(tk.Tk, '__init__', transparent_panel), patch.object(desktop.Panel, 'after'), \
                 patch.object(desktop, 'installed', return_value=desktop.VERSION), \
                 patch.object(desktop, 'helper_state', return_value='live'), \
@@ -232,14 +242,25 @@ class PanelLayoutTests(unittest.TestCase):
             panel = desktop.Panel()
             self.addCleanup(panel.destroy)
             panel.refresh()
-            panel.update()
-            actions = {widget['text']: widget for widget in buttons(panel)}
+            actions = visible_actions(panel)
             self.assertIn('网页助手', actions)
-            for name, widget in actions.items():
-                with self.subTest(button=name):
-                    self.assertTrue(widget.winfo_ismapped())
-                    self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())
-                    self.assertGreaterEqual(widget.winfo_height(), widget.winfo_reqheight())
+            self.assertIn(panel.update_button, actions.values())
+            with patch.object(tk.Toplevel, 'grab_set'), \
+                    patch.object(panel, 'open_models_window') as open_window, \
+                    patch.object(panel, 'export_browser') as export:
+                actions['网页助手'].invoke()
+                dialog, = (w for w in panel.winfo_children() if isinstance(w, tk.Toplevel))
+                dialog.attributes('-alpha', 0)
+                choices = visible_actions(dialog)
+                choices['直达 Models…'].invoke()
+                open_window.assert_called_once_with(dialog, direct=True)
+                open_window.reset_mock()
+                choices['用兼容窗口打开首页…'].invoke()
+                open_window.assert_called_once_with(dialog, direct=False)
+                choices['导出网页助手…'].invoke()
+                export.assert_called_once_with(dialog)
+                choices['关闭'].invoke()
+                self.assertFalse(dialog.winfo_exists())
 
 
 class DesktopStatusTests(unittest.TestCase):
