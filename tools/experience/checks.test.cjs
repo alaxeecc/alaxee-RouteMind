@@ -651,6 +651,52 @@ test('direct visits require one exact 200 document, a commit and a visible headi
   }
 })
 
+test('cold visits measure only the selected path, including bytes received before a failure', async t => {
+  const { EventEmitter } = require('node:events')
+  const { browse } = require('./edge.cjs')
+  const home = 'https://huggingface.co/', models = home + 'models'
+  let clock = 0
+  t.mock.method(performance, 'now', () => clock)
+  for (const { direct, fail, path, total, received, click } of [
+    { direct: true, path: [models], total: 120, received: 12 },
+    { direct: false, path: [home, models], total: 220, received: 22, click: 100 },
+    { direct: false, fail: true, path: [home], received: 10 },
+  ]) {
+    const visits = []
+    let bytes = 100, current = 'about:blank', closed = false
+    const page = new EventEmitter()
+    const frame = { url: () => current }
+    page.mainFrame = () => frame
+    page.url = frame.url
+    page.addInitScript = async () => { bytes += 5; clock += 50 }
+    function document(url) {
+      visits.push(url)
+      current = url
+      clock += 100
+      bytes += 10
+      const req = { frame: () => frame, url: () => url, isNavigationRequest: () => true,
+        redirectedFrom: () => null, resourceType: () => 'document' }
+      const response = { request: () => req, status: () => fail ? 503 : 200, ok: () => !fail }
+      page.emit('request', req)
+      page.emit('response', response)
+      page.emit('framenavigated', frame)
+      return response
+    }
+    page.goto = document
+    page.locator = () => ({ first: () => ({ waitFor() {}, click: () => document(models) }) })
+    page.waitForURL = () => {}
+    page.getByRole = () => ({ first: () => ({ waitFor() { clock += 20; bytes += 2 } }) })
+    const browser = { newContext: () => ({ newPage: () => page, close() { closed = true; bytes += 10 } }) }
+    const result = await browse(browser, '8123', { direct }, () => bytes)
+    assert.equal(closed, true)
+    assert.deepEqual(visits, path)
+    assert.equal(result.stage, fail ? 'home' : undefined)
+    assert.equal(result.totalMs, total)
+    assert.equal(result.downloadBytes, received)
+    assert.equal(result.clickAtMs, click)
+  }
+})
+
 test('protocol pairs keep the entry and workload fixed, ending on defaults', () => {
   const trials = planTrials('protocol', [], { LAB_D: '7890' })
   assert.throws(() => planTrials('protocol', ['D'], { LAB_D: '7890' }))
