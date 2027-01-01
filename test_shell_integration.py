@@ -123,6 +123,19 @@ class _ProxyHandler(_QuietHandler):
 
 
 class _HelperHandler(_QuietHandler):
+    def _abort_strategy_response(self) -> bool:
+        server = self.server
+        if not getattr(server, "abort_strategy_responses", 0):
+            return False
+        server.abort_strategy_responses -= 1
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.connection.close()
+        return True
+
     def do_GET(self):
         server = self.server
         path = urlsplit(self.path).path
@@ -182,7 +195,11 @@ class _HelperHandler(_QuietHandler):
                     self._send(503, b"strategy unavailable")
                     return
                 already = server.strategy_applied
+                if not already:
+                    server.strategy_apply_changes += 1
                 server.strategy_applied = True
+                if self._abort_strategy_response():
+                    return
                 self._send(
                     200,
                     json.dumps(
@@ -195,8 +212,11 @@ class _HelperHandler(_QuietHandler):
                 if mode == "restore-fail":
                     self._send(503, b"restore unavailable")
                     return
-                server.strategy_applied = False
-                server.strategy_restored += 1
+                if server.strategy_applied:
+                    server.strategy_applied = False
+                    server.strategy_restored += 1
+                if self._abort_strategy_response():
+                    return
                 self._send(204, b"")
                 return
         self._send(404, b"not found")
@@ -257,7 +277,9 @@ class ProfileTestCase(unittest.TestCase):
         helper.redirected_hits = 0
         helper.strategy_mode = "ok"
         helper.strategy_applied = False
+        helper.strategy_apply_changes = 0
         helper.strategy_restored = 0
+        helper.abort_strategy_responses = 0
         helper.valid_body = lambda: str(helper.proxy_port).encode("ascii")
         return local, proxy, helper
 
@@ -1507,7 +1529,9 @@ class StrategyFlowTests(ProfileTestCase):
         self.helper.redirected_hits = 0
         self.helper.strategy_mode = "ok"
         self.helper.strategy_applied = False
+        self.helper.strategy_apply_changes = 0
         self.helper.strategy_restored = 0
+        self.helper.abort_strategy_responses = 0
         self.helper.valid_body = lambda: str(self.helper.proxy_port).encode("ascii")
         self._helper_port_patch = mock.patch.object(
             si, "HELPER_PORT", self.helper.server_address[1]
@@ -1523,18 +1547,39 @@ class StrategyFlowTests(ProfileTestCase):
 
         si.enable()
         self.assertTrue(self.helper.strategy_applied)
-        self.assertEqual(self.helper.hits.count("/strategy/apply"), 1)
+        self.assertEqual(self.helper.strategy_apply_changes, 1)
         enabled_51 = self.profile_51.read_bytes()
         enabled_7 = self.profile_7.read_bytes()
 
         si.enable()
         self.assertEqual(self.profile_51.read_bytes(), enabled_51)
         self.assertEqual(self.profile_7.read_bytes(), enabled_7)
-        self.assertEqual(self.helper.hits.count("/strategy/apply"), 2)
+        self.assertGreaterEqual(self.helper.hits.count("/strategy/apply"), 2)
+        self.assertEqual(self.helper.strategy_apply_changes, 1)
 
         si.disable()
         self.assertFalse(self.helper.strategy_applied)
         self.assertEqual(self.helper.strategy_restored, 1)
+        self.assertEqual(self.profile_51.read_bytes(), original_51)
+        self.assertEqual(self.profile_7.read_bytes(), original_7)
+
+    def test_strategy_request_retries_after_transient_connection_abort(self):
+        original_51 = b"# original 51\n"
+        original_7 = b"# original 7\n"
+        self.profile_51.write_bytes(original_51)
+        self.profile_7.write_bytes(original_7)
+
+        self.helper.abort_strategy_responses = 1
+        si.enable()
+        self.assertTrue(self.helper.strategy_applied)
+        self.assertEqual(self.helper.strategy_apply_changes, 1)
+        self.assertGreaterEqual(self.helper.hits.count("/strategy/apply"), 2)
+
+        self.helper.abort_strategy_responses = 1
+        si.disable()
+        self.assertFalse(self.helper.strategy_applied)
+        self.assertEqual(self.helper.strategy_restored, 1)
+        self.assertEqual(self.helper.hits.count("/strategy/restore"), 2)
         self.assertEqual(self.profile_51.read_bytes(), original_51)
         self.assertEqual(self.profile_7.read_bytes(), original_7)
 
