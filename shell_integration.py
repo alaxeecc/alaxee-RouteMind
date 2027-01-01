@@ -16,6 +16,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -25,6 +26,17 @@ from typing import Any
 
 HELPER_PORT = 47891
 STRATEGY_REQUEST_TIMEOUT = 90.0
+STRATEGY_REQUEST_RETRIES = 1
+STRATEGY_REQUEST_RETRY_DELAY = 0.05
+_TRANSIENT_STRATEGY_ERRORS = (
+    ConnectionAbortedError,
+    ConnectionRefusedError,
+    ConnectionResetError,
+    BrokenPipeError,
+    http.client.BadStatusLine,
+    http.client.IncompleteRead,
+    http.client.RemoteDisconnected,
+)
 
 BLOCK_BEGIN = "# >>> RouteMind 26.13 PowerShell proxy (managed block) >>>"
 BLOCK_END = "# <<< RouteMind 26.13 PowerShell proxy (managed block) <<<"
@@ -265,38 +277,51 @@ def _strategy_request(
     if payload is not None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    connection = http.client.HTTPConnection(
-        "127.0.0.1", helper_port, timeout=timeout
-    )
-    try:
-        connection.request(method, path, body=body, headers=headers)
-        with connection.getresponse() as response:
-            data = response.read(1 << 20)
-            if response.status < 200 or response.status >= 300:
-                raise ShellIntegrationError(
-                    f"RouteMind 策略接口失败：{path} HTTP {response.status}。"
-                )
-            if not data:
-                return {}
-            try:
-                value = json.loads(data.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ShellIntegrationError(
-                    f"RouteMind 策略接口返回无效响应：{path}。"
-                ) from exc
-            if not isinstance(value, dict):
-                raise ShellIntegrationError(
-                    f"RouteMind 策略接口返回格式无效：{path}。"
-                )
-            return value
-    except ShellIntegrationError:
-        raise
-    except (OSError, http.client.HTTPException) as exc:
-        raise ShellIntegrationError(
-            f"无法连接 RouteMind 策略接口：{path}：{exc}"
-        ) from exc
-    finally:
-        connection.close()
+    last_error: OSError | http.client.HTTPException | None = None
+    # Apply and restore are idempotent at the helper boundary.  Retry one
+    # loopback connection abort, while leaving HTTP errors and long timeouts
+    # to the existing failure path.
+    for attempt in range(STRATEGY_REQUEST_RETRIES + 1):
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", helper_port, timeout=timeout
+        )
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            with connection.getresponse() as response:
+                data = response.read(1 << 20)
+                if response.status < 200 or response.status >= 300:
+                    raise ShellIntegrationError(
+                        f"RouteMind 策略接口失败：{path} HTTP {response.status}。"
+                    )
+                if not data:
+                    return {}
+                try:
+                    value = json.loads(data.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ShellIntegrationError(
+                        f"RouteMind 策略接口返回无效响应：{path}。"
+                    ) from exc
+                if not isinstance(value, dict):
+                    raise ShellIntegrationError(
+                        f"RouteMind 策略接口返回格式无效：{path}。"
+                    )
+                return value
+        except ShellIntegrationError:
+            raise
+        except (OSError, http.client.HTTPException) as exc:
+            last_error = exc
+            if (
+                attempt >= STRATEGY_REQUEST_RETRIES
+                or not isinstance(exc, _TRANSIENT_STRATEGY_ERRORS)
+            ):
+                break
+            time.sleep(STRATEGY_REQUEST_RETRY_DELAY)
+        finally:
+            connection.close()
+    assert last_error is not None
+    raise ShellIntegrationError(
+        f"无法连接 RouteMind 策略接口：{path}：{last_error}"
+    ) from last_error
 
 
 def _apply_strategy() -> bool:
