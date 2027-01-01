@@ -296,6 +296,32 @@ func TestStrategyHandlerExposesStatusAndKeepsShellHandlerSeparate(t *testing.T) 
 	}
 }
 
+func TestStrategyStatusDistinguishesDisabledFromMissingGroups(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proxies":{}}`)
+	}))
+	defer server.Close()
+	statePath := filepath.Join(t.TempDir(), "strategy-state.json")
+	discover := func(*Ctl) (*Ctl, ProxyPorts, error) { return newHTTPCtl(server.URL, ""), ProxyPorts{}, nil }
+	handler := strategyHandler(discover, statePath)
+	for _, applied := range []bool{false, true} {
+		if applied {
+			if err := saveStrategyState(statePath, StrategySnapshot{RulesPresent: true, Rules: []string{"MATCH,DIRECT"}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/strategy/status", nil))
+		var status StrategyStatus
+		if err := json.Unmarshal(recorder.Body.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		if status.Applied != applied || (status.Failure != "") != applied {
+			t.Fatalf("unexpected status for applied=%t: %+v", applied, status)
+		}
+	}
+}
+
 func TestStrategyHandlerRequiresLoopbackTokenWhenConfigured(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/proxies" {

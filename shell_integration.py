@@ -240,7 +240,8 @@ def fetch_active_port(timeout: float = 1.0) -> int:
 
 
 def _strategy_request(
-    method: str, path: str, payload: dict[str, Any] | None = None
+    method: str, path: str, payload: dict[str, Any] | None = None, *,
+    timeout: float = STRATEGY_REQUEST_TIMEOUT,
 ) -> dict[str, Any]:
     helper_port = _helper_port_value()
     body = None
@@ -261,7 +262,7 @@ def _strategy_request(
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     connection = http.client.HTTPConnection(
-        "127.0.0.1", helper_port, timeout=STRATEGY_REQUEST_TIMEOUT
+        "127.0.0.1", helper_port, timeout=timeout
     )
     try:
         connection.request(method, path, body=body, headers=headers)
@@ -303,10 +304,10 @@ def _restore_strategy() -> None:
     _strategy_request("POST", "/strategy/restore", {})
 
 
-def strategy_status() -> dict[str, Any]:
+def strategy_status(*, timeout: float = STRATEGY_REQUEST_TIMEOUT) -> dict[str, Any]:
     """Return the helper's minimal applied/current/failure strategy status."""
 
-    return _strategy_request("GET", "/strategy/status")
+    return _strategy_request("GET", "/strategy/status", timeout=timeout)
 
 
 def _block_lines(port: int) -> list[str]:
