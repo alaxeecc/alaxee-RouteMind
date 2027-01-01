@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -468,6 +469,105 @@ func TestStrategyStateRoundTripAndIncompleteConfigError(t *testing.T) {
 	defer server.Close()
 	if _, err := newHTTPCtl(server.URL, "").ApplyStrategyWithSnapshot(context.Background(), DefaultStrategyOptions()); err == nil {
 		t.Fatal("incomplete Mihomo config must fail without a write")
+	}
+}
+
+func TestMonitorReselectsOnlyAfterConfirmedIndependentDegradation(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "strategy-state.json")
+	options := DefaultStrategyOptions()
+	options.WebProbeURLs = []string{"web-a", "web-b", "web-c"}
+	options.IDMHealthURL = "idm-health"
+	policy, err := BuildStrategyPolicy(options, []string{"A", "B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveStrategyRecord(statePath, strategyState{
+		Snapshot: StrategySnapshot{RulesPresent: true, Rules: []string{"MATCH,DIRECT"}},
+		Policy:   policy,
+		Options:  options,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var switched atomic.Bool
+	var puts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/proxies":
+			current := "A"
+			if switched.Load() {
+				current = "B"
+			}
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"proxies":{
+"RouteMind-Web":{"name":"RouteMind-Web","type":"Fallback","now":%q,"fixed":"","all":["A","B"],"emptyFallback":"DIRECT"},
+"RouteMind-IDM":{"name":"RouteMind-IDM","type":"Fallback","now":%q,"fixed":"","all":["A","B"],"emptyFallback":"DIRECT"},
+"A":{"name":"A","type":"Vmess","alive":true,"history":[{"delay":400}]},
+"B":{"name":"B","type":"Vmess","alive":true,"history":[{"delay":100}]}}}`, current, current))
+		case r.Method == http.MethodGet && r.URL.Path == "/configs":
+			payload, _ := json.Marshal(map[string]any{"rules": policy.Rules})
+			_, _ = w.Write(payload)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/proxies/") && strings.HasSuffix(r.URL.Path, "/delay"):
+			candidate := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/proxies/"), "/delay")
+			delay := 400
+			if candidate == "B" {
+				delay = 100
+			}
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"delay":%d}`, delay))
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/proxies/"):
+			puts.Add(1)
+			switched.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	discover := func(*Ctl) (*Ctl, ProxyPorts, error) { return newHTTPCtl(server.URL, ""), ProxyPorts{}, nil }
+	webState := &strategyMonitorGroup{BaselineDelay: 100}
+	idmState := &strategyMonitorGroup{BaselineDelay: 100}
+	ctx := context.Background()
+	for i := 0; i < strategySlowConfirmations; i++ {
+		monitorStrategyOnce(ctx, discover, statePath, webState, idmState, filepath.Join(t.TempDir(), "monitor.log"))
+	}
+	if got := puts.Load(); got != 2 {
+		t.Fatalf("web and IDM should each switch once after confirmation, puts=%d", got)
+	}
+}
+
+func TestStrategyMatchesDetectsExternalReloadedRulesAndGroups(t *testing.T) {
+	policy, err := BuildStrategyPolicy(DefaultStrategyOptions(), []string{"A", "B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := true
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/proxies" {
+			if valid {
+				_, _ = io.WriteString(w, `{"proxies":{"RouteMind-Web":{"type":"Fallback","all":["A","B"],"emptyFallback":"DIRECT"},"RouteMind-IDM":{"type":"Fallback","all":["A","B"],"emptyFallback":"DIRECT"}}}`)
+			} else {
+				_, _ = io.WriteString(w, `{"proxies":{"RouteMind-Web":{"type":"Fallback","all":["A"],"emptyFallback":"DIRECT"},"RouteMind-IDM":{"type":"Fallback","all":["A","B"],"emptyFallback":"DIRECT"}}}`)
+			}
+			return
+		}
+		if r.URL.Path == "/configs" {
+			rules := policy.Rules
+			if !valid {
+				rules = []string{"MATCH,DIRECT"}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"rules": rules})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	ctl := newHTTPCtl(server.URL, "")
+	matched, err := ctl.StrategyMatches(context.Background(), policy)
+	if err != nil || !matched {
+		t.Fatalf("valid runtime policy did not match: matched=%v err=%v", matched, err)
+	}
+	valid = false
+	matched, err = ctl.StrategyMatches(context.Background(), policy)
+	if err != nil || matched {
+		t.Fatalf("external reload was not detected: matched=%v err=%v", matched, err)
 	}
 }
 

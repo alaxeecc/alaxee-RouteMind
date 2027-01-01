@@ -17,7 +17,7 @@ import shell_integration
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "RouteMind"
 HELPER = Path(__file__).with_name("routemind-helper.exe")
 INSTALLED = DATA / HELPER.name
-VERSION = "26.12"
+VERSION = "26.13"
 BG, INK, MUTED, TEAL = "#f3f6fa", "#142c43", "#536980", "#006f68"
 FONT = "Microsoft YaHei UI"
 
@@ -85,6 +85,8 @@ def button(parent, text, action, primary=False):
 
 def strategy_summary(status):
     if status.get("failure"):
+        if "请重新启用" in status["failure"]:
+            return "Mihomo 策略已丢失 · 请点击「启用自动接入」重新应用"
         return f"Mihomo 策略异常 · {status['failure']}"
     if status.get("applied") is False:
         return "Mihomo 网页和 IDM 策略未启用"

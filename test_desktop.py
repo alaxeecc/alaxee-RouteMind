@@ -125,6 +125,7 @@ class DesktopStatusTests(unittest.TestCase):
         self.assertIn('未知', desktop.strategy_summary({'applied': True, 'web': 'unavailable'}))
         failure = {'applied': True, 'failure': '策略组不完整'}
         self.assertIn('策略组不完整', desktop.strategy_summary(failure))
+        self.assertIn('启用自动接入', desktop.strategy_summary({'applied': True, 'failure': 'Mihomo 策略已丢失或被外部配置重载，请重新启用'}))
         summary = desktop.strategy_summary({
             'applied': True,
             'web': {'current': 'A', 'failure': '健康检查失败，回退到 DIRECT'},
