@@ -129,11 +129,23 @@ class _HelperHandler(_QuietHandler):
         with server.lock:
             server.hits.append(path)
             mode = server.mode
-            if path == "/redirected":
+            if path == "/strategy/status":
+                body = json.dumps(
+                    {
+                        "applied": server.strategy_applied,
+                        "web": {"name": "RouteMind-Web", "current": "Node A"},
+                        "idm": {"name": "RouteMind-IDM", "current": "Node B"},
+                    }
+                ).encode("utf-8")
+                status = 200
+                headers = None
+                content_type = "application/json"
+            elif path == "/redirected":
                 server.redirected_hits += 1
                 body = server.valid_body()
                 status = 200
                 headers = None
+                content_type = "text/plain; charset=ascii"
             elif mode == "redirect" and path == "/shell-port":
                 status = 302
                 body = b""
@@ -141,19 +153,53 @@ class _HelperHandler(_QuietHandler):
                     f"http://127.0.0.1:{server.server_address[1]}/redirected"
                 )
                 headers = {"Location": location}
+                content_type = "text/plain; charset=ascii"
             elif mode == "status500":
                 status = 500
                 body = b"server error"
                 headers = None
+                content_type = "text/plain; charset=ascii"
             elif server.response_bodies:
                 status = 200
                 body = server.response_bodies.pop(0)
                 headers = None
+                content_type = "text/plain; charset=ascii"
             else:
                 status = 200
                 body = server.valid_body()
                 headers = None
-        self._send(status, body, extra_headers=headers)
+                content_type = "text/plain; charset=ascii"
+        self._send(status, body, content_type, extra_headers=headers)
+
+    def do_POST(self):
+        server = self.server
+        path = urlsplit(self.path).path
+        with server.lock:
+            server.hits.append(path)
+            mode = server.strategy_mode
+            if path == "/strategy/apply":
+                if mode == "strategy-fail":
+                    self._send(503, b"strategy unavailable")
+                    return
+                already = server.strategy_applied
+                server.strategy_applied = True
+                self._send(
+                    200,
+                    json.dumps(
+                        {"applied": True, "alreadyApplied": already}
+                    ).encode("utf-8"),
+                    "application/json",
+                )
+                return
+            if path == "/strategy/restore":
+                if mode == "restore-fail":
+                    self._send(503, b"restore unavailable")
+                    return
+                server.strategy_applied = False
+                server.strategy_restored += 1
+                self._send(204, b"")
+                return
+        self._send(404, b"not found")
 
 
 class ProfileTestCase(unittest.TestCase):
@@ -177,6 +223,12 @@ class ProfileTestCase(unittest.TestCase):
         self._state_patch.start()
         self.addCleanup(self._discover_patch.stop)
         self.addCleanup(self._state_patch.stop)
+        self._strategy_apply_patch = mock.patch.object(si, "_apply_strategy", return_value=False)
+        self._strategy_restore_patch = mock.patch.object(si, "_restore_strategy")
+        self._strategy_apply_patch.start()
+        self._strategy_restore_patch.start()
+        self.addCleanup(self._strategy_apply_patch.stop)
+        self.addCleanup(self._strategy_restore_patch.stop)
 
     def start_server(self, handler, **attrs):
         while True:
@@ -203,6 +255,9 @@ class ProfileTestCase(unittest.TestCase):
         helper.mode = "ok"
         helper.response_bodies = []
         helper.redirected_hits = 0
+        helper.strategy_mode = "ok"
+        helper.strategy_applied = False
+        helper.strategy_restored = 0
         helper.valid_body = lambda: str(helper.proxy_port).encode("ascii")
         return local, proxy, helper
 
@@ -1438,6 +1493,110 @@ Write-Output ('RM|off=' + [string]$PSDefaultParameterValues['Invoke-RestMethod:N
                     'no': '*', 'iwr': 'False', 'irm': 'False',
                     'wild': 'http://user.invalid:1234', 'off': 'True',
                 })
+
+
+class StrategyFlowTests(ProfileTestCase):
+    def setUp(self):
+        super().setUp()
+        self._strategy_apply_patch.stop()
+        self._strategy_restore_patch.stop()
+        self.helper = self.start_server(_HelperHandler)
+        self.helper.proxy_port = 17890
+        self.helper.mode = "ok"
+        self.helper.response_bodies = []
+        self.helper.redirected_hits = 0
+        self.helper.strategy_mode = "ok"
+        self.helper.strategy_applied = False
+        self.helper.strategy_restored = 0
+        self.helper.valid_body = lambda: str(self.helper.proxy_port).encode("ascii")
+        self._helper_port_patch = mock.patch.object(
+            si, "HELPER_PORT", self.helper.server_address[1]
+        )
+        self._helper_port_patch.start()
+        self.addCleanup(self._helper_port_patch.stop)
+
+    def test_enable_applies_strategy_and_repeat_keeps_original_snapshot(self):
+        original_51 = b"# original 51\n"
+        original_7 = b"# original 7\n"
+        self.profile_51.write_bytes(original_51)
+        self.profile_7.write_bytes(original_7)
+
+        si.enable()
+        self.assertTrue(self.helper.strategy_applied)
+        self.assertEqual(self.helper.hits.count("/strategy/apply"), 1)
+        enabled_51 = self.profile_51.read_bytes()
+        enabled_7 = self.profile_7.read_bytes()
+
+        si.enable()
+        self.assertEqual(self.profile_51.read_bytes(), enabled_51)
+        self.assertEqual(self.profile_7.read_bytes(), enabled_7)
+        self.assertEqual(self.helper.hits.count("/strategy/apply"), 2)
+
+        si.disable()
+        self.assertFalse(self.helper.strategy_applied)
+        self.assertEqual(self.helper.strategy_restored, 1)
+        self.assertEqual(self.profile_51.read_bytes(), original_51)
+        self.assertEqual(self.profile_7.read_bytes(), original_7)
+
+    def test_strategy_api_failure_leaves_profiles_untouched(self):
+        original_51 = b"# original 51\n"
+        original_7 = b"# original 7\n"
+        self.profile_51.write_bytes(original_51)
+        self.profile_7.write_bytes(original_7)
+        self.helper.strategy_mode = "strategy-fail"
+
+        with self.assertRaises(si.ShellIntegrationError) as ctx:
+            si.enable()
+        self.assertIn("策略接口失败", str(ctx.exception))
+        self.assertEqual(self.profile_51.read_bytes(), original_51)
+        self.assertEqual(self.profile_7.read_bytes(), original_7)
+        self.assertFalse((self.state_root / "backups").exists())
+
+    def test_profile_failure_restores_strategy(self):
+        original_51 = b"# original 51\n"
+        signed_7 = (
+            b"# SIG # Begin signature block\r\n"
+            b"# AAAA\r\n"
+            b"# SIG # End signature block\r\n"
+        )
+        self.profile_51.write_bytes(original_51)
+        self.profile_7.write_bytes(signed_7)
+
+        with self.assertRaises(si.ShellIntegrationError):
+            si.enable()
+        self.assertFalse(self.helper.strategy_applied)
+        self.assertEqual(self.helper.strategy_restored, 1)
+        self.assertEqual(self.profile_51.read_bytes(), original_51)
+        self.assertEqual(self.profile_7.read_bytes(), signed_7)
+
+    def test_restore_failure_keeps_profile_enabled_for_retry(self):
+        self.profile_51.write_bytes(b"# original 51\n")
+        self.profile_7.write_bytes(b"# original 7\n")
+        si.enable()
+        enabled_51 = self.profile_51.read_bytes()
+        enabled_7 = self.profile_7.read_bytes()
+        self.helper.strategy_mode = "restore-fail"
+
+        with self.assertRaises(si.ShellIntegrationError) as ctx:
+            si.disable()
+        self.assertIn("策略接口失败", str(ctx.exception))
+        self.assertEqual(self.profile_51.read_bytes(), enabled_51)
+        self.assertEqual(self.profile_7.read_bytes(), enabled_7)
+        self.assertTrue(self.helper.strategy_applied)
+
+        self.helper.strategy_mode = "ok"
+        si.disable()
+        self.assertFalse(self.helper.strategy_applied)
+
+    def test_strategy_status_reports_applied_groups(self):
+        self.helper.strategy_applied = True
+        status = si.strategy_status()
+        self.assertTrue(status["applied"])
+        self.assertEqual(status["web"]["name"], "RouteMind-Web")
+        self.assertEqual(status["idm"]["name"], "RouteMind-IDM")
+
+    def test_strategy_requests_allow_multi_site_probe_time(self):
+        self.assertGreater(si.STRATEGY_REQUEST_TIMEOUT, 3.0)
 
 
 if __name__ == "__main__":

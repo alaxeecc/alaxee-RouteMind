@@ -1,7 +1,7 @@
 // RouteMind PowerShell 会话代理助手。
 //
-// 这个进程只做两件事：发现正在运行的 Mihomo，并在 127.0.0.1:47891
-// 提供 /shell-port。它不读取或修改规则、DNS、TUN、Smart、IDM 或浏览器配置。
+// 这个进程发现正在运行的 Mihomo，并在 127.0.0.1:47891 提供
+// /shell-port 和显式调用的策略控制接口。PowerShell profile 的公共入口不变。
 
 package main
 
@@ -132,7 +132,8 @@ func runBackground(cfg Config, self string) {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := serveShellPort(ctx, ln, proxyPortReader(Discover)); err != nil && ctx.Err() == nil {
+	strategyStatePath := filepath.Join(cfg.DataDir, "strategy-state.json")
+	if err := serveShellPortWithStrategyState(ctx, ln, proxyPortReader(Discover), Discover, strategyStatePath); err != nil && ctx.Err() == nil {
 		logger.Printf("PowerShell 端口服务停止：%v", err)
 	}
 }
