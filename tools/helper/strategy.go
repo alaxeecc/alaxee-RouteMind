@@ -1084,6 +1084,8 @@ func mergeStrategyRules(raw any, generated []string) []string {
 	return merged
 }
 
+var errNoStrategyGroups = errors.New("Mihomo 未提供 RouteMind 策略组状态")
+
 func (c *Ctl) StrategyStatus(ctx context.Context) (StrategyStatus, error) {
 	states, err := c.ProxyStates(ctx)
 	if err != nil {
@@ -1091,8 +1093,11 @@ func (c *Ctl) StrategyStatus(ctx context.Context) (StrategyStatus, error) {
 	}
 	web, okWeb := states[webStrategyGroup]
 	idm, okIDM := states[idmStrategyGroup]
+	if !okWeb && !okIDM {
+		return StrategyStatus{}, errNoStrategyGroups
+	}
 	if !okWeb || !okIDM {
-		return StrategyStatus{}, errors.New("Mihomo 未提供 RouteMind 策略组状态")
+		return StrategyStatus{}, errors.New("Mihomo 的 RouteMind 策略组不完整")
 	}
 	return StrategyStatus{
 		Web: explainStrategyGroup(web, states),
@@ -1195,7 +1200,7 @@ func strategyHandler(discover func(*Ctl) (*Ctl, ProxyPorts, error), statePath st
 		status.Applied = applied
 		if stateErr != nil {
 			status.Failure = stateErr.Error()
-		} else if statusErr != nil {
+		} else if statusErr != nil && (applied || !errors.Is(statusErr, errNoStrategyGroups)) {
 			status.Failure = statusErr.Error()
 		}
 		w.Header().Set("Content-Type", "application/json")

@@ -7,8 +7,7 @@ try {
     & $Go -C tools/helper build -trimpath -ldflags '-s -w -H=windowsgui' -o $helper .
     if ($LASTEXITCODE) { throw 'Go build failed' }
     & $Python -m PyInstaller --noconfirm --onefile --windowed --name RouteMind `
-        --distpath dist --workpath build --specpath build --add-binary "$helper;." `
-        --add-data "$PSScriptRoot/browser;browser" desktop.py
+        --distpath dist --workpath build --specpath build --add-binary "$helper;." desktop.py
     if ($LASTEXITCODE) { throw 'Packaging failed' }
 } finally {
     Pop-Location
