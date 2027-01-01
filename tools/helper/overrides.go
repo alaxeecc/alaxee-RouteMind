@@ -112,8 +112,10 @@ func serveShellPortWithStrategyState(ctx context.Context, ln net.Listener, readP
 		if token != "" {
 			defer func() { _ = os.Remove(strategyAuthTokenPath(statePath)) }()
 		}
-		strategy := strategyHandler(discover, statePath, token)
+		strategyMu := &sync.Mutex{}
+		strategy := strategyHandlerWithMutex(discover, statePath, strategyMu, token)
 		handler.Handle("/strategy/", strategy)
+		go monitorStrategy(ctx, discover, statePath, strategyMu)
 	}
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	defer srv.Close()

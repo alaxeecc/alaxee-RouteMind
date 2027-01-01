@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -79,8 +80,8 @@ type ProxyGroupConfig struct {
 }
 
 type StrategyPolicy struct {
-	Groups []ProxyGroupConfig
-	Rules  []string
+	Groups []ProxyGroupConfig `json:"groups"`
+	Rules  []string           `json:"rules"`
 }
 
 func normalizedStrategyOptions(options StrategyOptions) StrategyOptions {
@@ -229,18 +230,26 @@ func uniqueNonEmpty(values []string) []string {
 }
 
 type ProxyState struct {
-	Name          string   `json:"name"`
-	Type          string   `json:"type"`
-	Alive         bool     `json:"alive"`
-	Now           string   `json:"now"`
-	Fixed         string   `json:"fixed"`
-	All           []string `json:"all"`
-	TestURL       string   `json:"testUrl"`
-	EmptyFallback string   `json:"emptyFallback"`
-	History       []struct {
-		Time  time.Time `json:"time"`
-		Delay int       `json:"delay"`
-	} `json:"history"`
+	Name          string                      `json:"name"`
+	Type          string                      `json:"type"`
+	Alive         bool                        `json:"alive"`
+	Now           string                      `json:"now"`
+	Fixed         string                      `json:"fixed"`
+	All           []string                    `json:"all"`
+	TestURL       string                      `json:"testUrl"`
+	EmptyFallback string                      `json:"emptyFallback"`
+	History       []delaySample               `json:"history"`
+	Extra         map[string]ProxyHealthState `json:"extra"`
+}
+
+type delaySample struct {
+	Time  time.Time `json:"time"`
+	Delay int       `json:"delay"`
+}
+
+type ProxyHealthState struct {
+	Alive   bool          `json:"alive"`
+	History []delaySample `json:"history"`
 }
 
 type StrategyGroupStatus struct {
@@ -275,9 +284,21 @@ type StrategySnapshot struct {
 type strategyState struct {
 	Version  int              `json:"version"`
 	Snapshot StrategySnapshot `json:"snapshot"`
+	Policy   StrategyPolicy   `json:"policy,omitempty"`
+	Options  StrategyOptions  `json:"options,omitempty"`
 }
 
-const strategyStateVersion = 1
+const (
+	strategyStateVersion       = 2
+	legacyStrategyStateVersion = 1
+	strategyMonitorInterval    = 20 * time.Second
+	strategyReselectCooldown   = 5 * time.Minute
+	strategySlowConfirmations  = 3
+	strategySlowFactor         = 1.5
+	strategySlowDelta          = 150
+	strategyBetterDelta        = 50
+	strategyProbeConcurrency   = 4
+)
 
 func (c *Ctl) ProxyStates(ctx context.Context) (map[string]ProxyState, error) {
 	var response struct {
@@ -383,29 +404,62 @@ func medianInt(values []int) int {
 // responses exposed by Mihomo's delay API. This is application-layer timing,
 // rather than one ICMP-like probe, and requires a majority of probes to pass.
 func (c *Ctl) rankWebCandidates(ctx context.Context, candidates, probeURLs []string, timeout int) ([]string, error) {
+	scores, err := c.rankWebCandidateScores(ctx, candidates, probeURLs, timeout, 1)
+	if err != nil {
+		return nil, err
+	}
+	ordered := make([]string, 0, len(scores))
+	for _, score := range scores {
+		ordered = append(ordered, score.name)
+	}
+	return ordered, nil
+}
+
+func (c *Ctl) rankWebCandidateScores(ctx context.Context, candidates, probeURLs []string, timeout, concurrency int) ([]candidateScore, error) {
 	probeURLs = uniqueNonEmpty(probeURLs)
 	if len(probeURLs) == 0 {
 		return nil, errors.New("网页应用层探测 URL 为空")
 	}
+	if len(candidates) == 0 {
+		return nil, errors.New("没有可探测的网页代理节点")
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	if concurrency > len(candidates) {
+		concurrency = len(candidates)
+	}
 	minimumSuccess := (len(probeURLs) + 1) / 2
 	scores := make([]candidateScore, 0, len(candidates))
-	for _, candidate := range candidates {
-		delays := make([]int, 0, len(probeURLs))
-		for _, probeURL := range probeURLs {
-			delay, err := c.proxyDelay(ctx, candidate, probeURL, timeout)
-			if err == nil && delay > 0 {
-				delays = append(delays, delay)
+	results := make(chan candidateScore, len(candidates))
+	jobs := make(chan string)
+	var workers sync.WaitGroup
+	for worker := 0; worker < concurrency; worker++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for candidate := range jobs {
+				delays := make([]int, 0, len(probeURLs))
+				for _, probeURL := range probeURLs {
+					delay, err := c.proxyDelay(ctx, candidate, probeURL, timeout)
+					if err == nil && delay > 0 {
+						delays = append(delays, delay)
+					}
+				}
+				if len(delays) >= minimumSuccess {
+					results <- candidateScore{name: candidate, delay: medianInt(delays), success: len(delays), probes: len(probeURLs)}
+				}
 			}
-		}
-		if len(delays) < minimumSuccess {
-			continue
-		}
-		scores = append(scores, candidateScore{
-			name:    candidate,
-			delay:   medianInt(delays),
-			success: len(delays),
-			probes:  len(probeURLs),
-		})
+		}()
+	}
+	for _, candidate := range candidates {
+		jobs <- candidate
+	}
+	close(jobs)
+	workers.Wait()
+	close(results)
+	for score := range results {
+		scores = append(scores, score)
 	}
 	if len(scores) == 0 {
 		return nil, errors.New("没有通过网页应用层探测的代理节点")
@@ -419,6 +473,14 @@ func (c *Ctl) rankWebCandidates(ctx context.Context, candidates, probeURLs []str
 		}
 		return scores[i].name < scores[j].name
 	})
+	return scores, nil
+}
+
+func (c *Ctl) rankCandidates(ctx context.Context, candidates []string, healthURL string, timeout int, label string) ([]string, error) {
+	scores, err := c.rankCandidateScores(ctx, candidates, healthURL, timeout, label, 1)
+	if err != nil {
+		return nil, err
+	}
 	ordered := make([]string, 0, len(scores))
 	for _, score := range scores {
 		ordered = append(ordered, score.name)
@@ -426,14 +488,40 @@ func (c *Ctl) rankWebCandidates(ctx context.Context, candidates, probeURLs []str
 	return ordered, nil
 }
 
-func (c *Ctl) rankCandidates(ctx context.Context, candidates []string, healthURL string, timeout int, label string) ([]string, error) {
+func (c *Ctl) rankCandidateScores(ctx context.Context, candidates []string, healthURL string, timeout int, label string, concurrency int) ([]candidateScore, error) {
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("没有可探测的%s代理节点", label)
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	if concurrency > len(candidates) {
+		concurrency = len(candidates)
+	}
 	scores := make([]candidateScore, 0, len(candidates))
+	results := make(chan candidateScore, len(candidates))
+	jobs := make(chan string)
+	var workers sync.WaitGroup
+	for worker := 0; worker < concurrency; worker++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for candidate := range jobs {
+				delay, err := c.proxyDelay(ctx, candidate, healthURL, timeout)
+				if err == nil && delay > 0 {
+					results <- candidateScore{name: candidate, delay: delay, success: 1, probes: 1}
+				}
+			}
+		}()
+	}
 	for _, candidate := range candidates {
-		delay, err := c.proxyDelay(ctx, candidate, healthURL, timeout)
-		if err != nil || delay <= 0 {
-			continue
-		}
-		scores = append(scores, candidateScore{name: candidate, delay: delay})
+		jobs <- candidate
+	}
+	close(jobs)
+	workers.Wait()
+	close(results)
+	for score := range results {
+		scores = append(scores, score)
 	}
 	if len(scores) == 0 {
 		return nil, fmt.Errorf("没有通过%s健康延迟探测的代理节点", label)
@@ -444,11 +532,7 @@ func (c *Ctl) rankCandidates(ctx context.Context, candidates []string, healthURL
 		}
 		return scores[i].delay < scores[j].delay
 	})
-	ordered := make([]string, 0, len(scores))
-	for _, score := range scores {
-		ordered = append(ordered, score.name)
-	}
-	return ordered, nil
+	return scores, nil
 }
 
 func (c *Ctl) proxyDelay(ctx context.Context, candidate, healthURL string, timeout int) (int, error) {
@@ -535,6 +619,17 @@ func (c *Ctl) ApplyStrategyWithSnapshot(ctx context.Context, options StrategyOpt
 	if err != nil {
 		return StrategySnapshot{}, err
 	}
+	return c.applyStrategyWithPolicy(ctx, policy)
+}
+
+// ApplyStrategyPolicy writes an already-ranked policy without replacing the
+// caller's original recovery snapshot.
+func (c *Ctl) ApplyStrategyPolicy(ctx context.Context, policy StrategyPolicy) error {
+	_, err := c.applyStrategyWithPolicy(ctx, policy)
+	return err
+}
+
+func (c *Ctl) applyStrategyWithPolicy(ctx context.Context, policy StrategyPolicy) (StrategySnapshot, error) {
 	var config map[string]any
 	if err := c.do(ctx, http.MethodGet, "/configs", &config); err != nil {
 		return StrategySnapshot{}, err
@@ -972,24 +1067,33 @@ func restoreConfigYAML(current []byte, snapshot StrategySnapshot) ([]byte, error
 }
 
 func loadStrategyState(path string) (StrategySnapshot, bool, error) {
+	state, applied, err := loadStrategyRecord(path)
+	return state.Snapshot, applied, err
+}
+
+func loadStrategyRecord(path string) (strategyState, bool, error) {
 	if path == "" {
-		return StrategySnapshot{}, false, nil
+		return strategyState{}, false, nil
 	}
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return StrategySnapshot{}, false, nil
+		return strategyState{}, false, nil
 	}
 	if err != nil {
-		return StrategySnapshot{}, false, err
+		return strategyState{}, false, err
 	}
 	var state strategyState
-	if err := json.Unmarshal(data, &state); err != nil || state.Version != strategyStateVersion {
-		return StrategySnapshot{}, false, errors.New("RouteMind 策略状态文件格式无效")
+	if err := json.Unmarshal(data, &state); err != nil || (state.Version != strategyStateVersion && state.Version != legacyStrategyStateVersion) {
+		return strategyState{}, false, errors.New("RouteMind 策略状态文件格式无效")
 	}
-	return state.Snapshot, true, nil
+	return state, true, nil
 }
 
 func saveStrategyState(path string, snapshot StrategySnapshot) error {
+	return saveStrategyRecord(path, strategyState{Version: strategyStateVersion, Snapshot: snapshot})
+}
+
+func saveStrategyRecord(path string, state strategyState) error {
 	if path == "" {
 		return nil
 	}
@@ -1002,7 +1106,8 @@ func saveStrategyState(path string, snapshot StrategySnapshot) error {
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
-	data, err := json.MarshalIndent(strategyState{Version: strategyStateVersion, Snapshot: snapshot}, "", "  ")
+	state.Version = strategyStateVersion
+	data, err := json.MarshalIndent(state, "", "  ")
 	if err == nil {
 		_, err = tmp.Write(append(data, '\n'))
 	}
@@ -1132,6 +1237,315 @@ func explainStrategyGroup(group ProxyState, states map[string]ProxyState) Strate
 	return status
 }
 
+func policyGroup(policy StrategyPolicy, name string) (ProxyGroupConfig, bool) {
+	for _, group := range policy.Groups {
+		if group.Name == name {
+			return group, true
+		}
+	}
+	return ProxyGroupConfig{}, false
+}
+
+func equalStrings(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
+// StrategyMatches checks the live group definitions before treating the
+// persisted enabled state as valid. Mihomo builds that omit proxy-groups and
+// rules from /configs are still checked through /proxies, which is the runtime
+// source of truth for the two groups and their candidates.
+func (c *Ctl) StrategyMatches(ctx context.Context, policy StrategyPolicy) (bool, error) {
+	states, err := c.ProxyStates(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, name := range []string{webStrategyGroup, idmStrategyGroup} {
+		expected, ok := policyGroup(policy, name)
+		if !ok {
+			return false, nil
+		}
+		actual, ok := states[name]
+		if !ok || strings.ToLower(actual.Type) != expected.Type {
+			return false, nil
+		}
+		if !equalStrings(actual.All, expected.Proxies) || actual.EmptyFallback != expected.EmptyFallback {
+			return false, nil
+		}
+	}
+	var config map[string]any
+	if err := c.do(ctx, http.MethodGet, "/configs", &config); err != nil {
+		return false, err
+	}
+	if raw, ok := config["rules"]; ok {
+		var rules []string
+		encoded, marshalErr := json.Marshal(raw)
+		if marshalErr != nil || json.Unmarshal(encoded, &rules) != nil {
+			return false, errors.New("Mihomo /configs 的 rules 格式不完整")
+		}
+		generated := policy.Rules
+		if len(rules) < len(generated) || !equalStrings(rules[:len(generated)], generated) {
+			return false, nil
+		}
+	} else {
+		matches, err := c.runtimeRulesMatch(ctx, policy.Rules)
+		if err != nil {
+			return false, err
+		}
+		if !matches {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (c *Ctl) runtimeRulesMatch(ctx context.Context, expected []string) (bool, error) {
+	var response struct {
+		Rules []struct {
+			Type    string `json:"type"`
+			Payload string `json:"payload"`
+			Proxy   string `json:"proxy"`
+		} `json:"rules"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/rules", &response); err != nil {
+		return false, err
+	}
+	if len(response.Rules) < len(expected) {
+		return false, nil
+	}
+	for index, rule := range expected {
+		parts := strings.SplitN(rule, ",", 3)
+		if len(parts) != 3 {
+			return false, nil
+		}
+		actualType := strings.ToLower(strings.ReplaceAll(response.Rules[index].Type, "-", ""))
+		expectedType := strings.ToLower(strings.ReplaceAll(parts[0], "-", ""))
+		actualPayload := response.Rules[index].Payload
+		expectedPayload := parts[1]
+		if expectedType == "geoip" || expectedType == "geosite" {
+			actualPayload = strings.ToLower(actualPayload)
+			expectedPayload = strings.ToLower(expectedPayload)
+		}
+		if actualType != expectedType || actualPayload != expectedPayload || response.Rules[index].Proxy != parts[2] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (c *Ctl) SelectProxy(ctx context.Context, group, candidate string) error {
+	path := "/proxies/" + url.PathEscape(group)
+	return c.doJSON(ctx, http.MethodPut, path, map[string]string{"name": candidate}, nil)
+}
+
+type strategyMonitorGroup struct {
+	BaselineDelay int
+	SlowCount     int
+	LastSwitch    time.Time
+}
+
+func latestProxyDelay(state ProxyState, testURL string) int {
+	if extra, ok := state.Extra[testURL]; ok && len(extra.History) > 0 {
+		return extra.History[len(extra.History)-1].Delay
+	}
+	if len(state.History) == 0 {
+		return 0
+	}
+	return state.History[len(state.History)-1].Delay
+}
+
+func slowerThanBaseline(sample, baseline int) bool {
+	if sample <= 0 || baseline <= 0 {
+		return false
+	}
+	threshold := int(float64(baseline) * strategySlowFactor)
+	if baseline+strategySlowDelta > threshold {
+		threshold = baseline + strategySlowDelta
+	}
+	return sample >= threshold
+}
+
+func betterScore(current, best candidateScore, web bool) bool {
+	if best.name == "" || best.name == current.name {
+		return false
+	}
+	if web && best.success != current.success {
+		return best.success > current.success
+	}
+	return best.delay+strategyBetterDelta <= current.delay
+}
+
+func scoreFor(scores []candidateScore, name string) (candidateScore, bool) {
+	for _, score := range scores {
+		if score.name == name {
+			return score, true
+		}
+	}
+	return candidateScore{}, false
+}
+
+func (c *Ctl) monitorGroup(ctx context.Context, name string, group ProxyState, options StrategyOptions, state *strategyMonitorGroup, logPath string) error {
+	current := group.Now
+	if current == "" {
+		current = group.Fixed
+	}
+	if current == "" || len(group.All) == 0 {
+		return nil
+	}
+	currentState, exists := stateForProxy(c, ctx, current)
+	healthy := exists && currentState.Alive
+	if extra, ok := currentState.Extra[group.TestURL]; ok {
+		healthy = extra.Alive
+	}
+	if !healthy {
+		state.SlowCount = strategySlowConfirmations
+	} else {
+		delay := latestProxyDelay(currentState, group.TestURL)
+		if delay > 0 && state.BaselineDelay == 0 {
+			state.BaselineDelay = delay
+		}
+		if slowerThanBaseline(delay, state.BaselineDelay) {
+			state.SlowCount++
+		} else {
+			state.SlowCount = 0
+			if delay > 0 && (state.BaselineDelay == 0 || delay < state.BaselineDelay) {
+				state.BaselineDelay = delay
+			}
+		}
+	}
+	if state.SlowCount < strategySlowConfirmations || time.Since(state.LastSwitch) < strategyReselectCooldown {
+		return nil
+	}
+	candidates := filterConcreteCandidates(group.All)
+	if len(candidates) < 2 {
+		return nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var scores []candidateScore
+	var err error
+	if name == webStrategyGroup {
+		scores, err = c.rankWebCandidateScores(probeCtx, candidates, webProbeURLs(options), options.Timeout, strategyProbeConcurrency)
+	} else {
+		scores, err = c.rankCandidateScores(probeCtx, candidates, options.IDMHealthURL, options.Timeout, "IDM", strategyProbeConcurrency)
+	}
+	if err != nil {
+		return err
+	}
+	currentScore, currentOK := scoreFor(scores, current)
+	if !currentOK {
+		currentScore = candidateScore{name: current, delay: int(^uint(0) >> 1), probes: 1}
+		currentOK = true
+	}
+	if !currentOK || len(scores) == 0 || !betterScore(currentScore, scores[0], name == webStrategyGroup) {
+		return nil
+	}
+	before := currentScore
+	if err := c.SelectProxy(probeCtx, name, scores[0].name); err != nil {
+		return err
+	}
+	states, err := c.ProxyStates(probeCtx)
+	if err != nil {
+		return err
+	}
+	actual := states[name].Now
+	if actual == "" {
+		actual = states[name].Fixed
+	}
+	if actual != scores[0].name {
+		return fmt.Errorf("Mihomo 未确认 %s 切换到 %q", name, scores[0].name)
+	}
+	state.LastSwitch = time.Now()
+	state.SlowCount = 0
+	state.BaselineDelay = scores[0].delay
+	writeMonitorEvent(logPath, name, current, scores[0], before)
+	return nil
+}
+
+func stateForProxy(c *Ctl, ctx context.Context, name string) (ProxyState, bool) {
+	states, err := c.ProxyStates(ctx)
+	if err != nil {
+		return ProxyState{}, false
+	}
+	value, ok := states[name]
+	return value, ok
+}
+
+func writeMonitorEvent(path, group, before string, after, previous candidateScore) {
+	if path == "" {
+		return
+	}
+	entry := map[string]any{
+		"time": time.Now().UTC(), "group": group, "before": before,
+		"after": after.name, "beforeDelay": previous.delay, "afterDelay": after.delay,
+		"beforeSuccess": previous.success, "afterSuccess": after.success,
+	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	_, _ = file.Write(append(data, '\n'))
+}
+
+func monitorStrategy(ctx context.Context, discover func(*Ctl) (*Ctl, ProxyPorts, error), statePath string, strategyMu *sync.Mutex) {
+	webState := &strategyMonitorGroup{}
+	idmState := &strategyMonitorGroup{}
+	logPath := ""
+	if statePath != "" {
+		logPath = filepath.Join(filepath.Dir(statePath), "strategy-monitor.log")
+	}
+	tick := time.NewTicker(strategyMonitorInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			strategyMu.Lock()
+			monitorStrategyOnce(ctx, discover, statePath, webState, idmState, logPath)
+			strategyMu.Unlock()
+		}
+	}
+}
+
+func monitorStrategyOnce(ctx context.Context, discover func(*Ctl) (*Ctl, ProxyPorts, error), statePath string, webState, idmState *strategyMonitorGroup, logPath string) {
+	record, applied, err := loadStrategyRecord(statePath)
+	if err != nil || !applied || len(record.Policy.Groups) == 0 {
+		return
+	}
+	ctl, _, err := discover(nil)
+	if err != nil {
+		return
+	}
+	matches, err := ctl.StrategyMatches(ctx, record.Policy)
+	if err != nil || !matches {
+		return
+	}
+	states, err := ctl.ProxyStates(ctx)
+	if err != nil {
+		return
+	}
+	options := normalizedStrategyOptions(record.Options)
+	if group, ok := states[webStrategyGroup]; ok {
+		_ = ctl.monitorGroup(ctx, webStrategyGroup, group, options, webState, logPath)
+	}
+	if group, ok := states[idmStrategyGroup]; ok {
+		_ = ctl.monitorGroup(ctx, idmStrategyGroup, group, options, idmState, logPath)
+	}
+}
+
 func (c *Ctl) doJSON(ctx context.Context, method, path string, body any, out any) error {
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -1165,6 +1579,10 @@ func (c *Ctl) doJSON(ctx context.Context, method, path string, body any, out any
 }
 
 func strategyHandler(discover func(*Ctl) (*Ctl, ProxyPorts, error), statePath string, tokens ...string) http.Handler {
+	return strategyHandlerWithMutex(discover, statePath, &sync.Mutex{}, tokens...)
+}
+
+func strategyHandlerWithMutex(discover func(*Ctl) (*Ctl, ProxyPorts, error), statePath string, strategyMu *sync.Mutex, tokens ...string) http.Handler {
 	mux := http.NewServeMux()
 	token := ""
 	if len(tokens) > 0 {
@@ -1190,7 +1608,7 @@ func strategyHandler(discover func(*Ctl) (*Ctl, ProxyPorts, error), statePath st
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		_, applied, stateErr := loadStrategyState(statePath)
+		record, applied, stateErr := loadStrategyRecord(statePath)
 		ctl, _, err := discover(nil)
 		if err != nil {
 			http.Error(w, "Mihomo 不可用，无法读取策略状态", http.StatusServiceUnavailable)
@@ -1200,8 +1618,19 @@ func strategyHandler(discover func(*Ctl) (*Ctl, ProxyPorts, error), statePath st
 		status.Applied = applied
 		if stateErr != nil {
 			status.Failure = stateErr.Error()
+		} else if statusErr != nil && applied && errors.Is(statusErr, errNoStrategyGroups) {
+			status.Failure = "Mihomo 策略已丢失或被外部配置重载，请重新启用"
 		} else if statusErr != nil && (applied || !errors.Is(statusErr, errNoStrategyGroups)) {
 			status.Failure = statusErr.Error()
+		} else if applied && len(record.Policy.Groups) > 0 {
+			matches, matchErr := ctl.StrategyMatches(r.Context(), record.Policy)
+			if matchErr != nil {
+				status.Failure = "无法核对 Mihomo 策略：" + matchErr.Error()
+			} else if !matches {
+				status.Failure = "Mihomo 策略已丢失或被外部配置重载，请重新启用"
+			}
+		} else if applied {
+			status.Failure = "旧版策略状态无法完整核对，请重新启用"
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(status)
@@ -1215,31 +1644,56 @@ func strategyHandler(discover func(*Ctl) (*Ctl, ProxyPorts, error), statePath st
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		strategyMu.Lock()
+		defer strategyMu.Unlock()
 		defer r.Body.Close()
 		var options StrategyOptions
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&options); err != nil && !errors.Is(err, io.EOF) {
 			http.Error(w, "invalid strategy options", http.StatusBadRequest)
 			return
 		}
-		if _, applied, err := loadStrategyState(statePath); err != nil {
+		record, applied, err := loadStrategyRecord(statePath)
+		if err != nil {
 			http.Error(w, "RouteMind 策略状态不可读", http.StatusServiceUnavailable)
 			return
-		} else if applied {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]bool{"applied": true, "alreadyApplied": true})
-			return
+		}
+		if applied && len(record.Options.WebProcesses) > 0 && len(options.WebProcesses) == 0 && len(options.IDMProcesses) == 0 && options.HealthURL == "" && options.WebHealthURL == "" && options.IDMHealthURL == "" {
+			options = record.Options
 		}
 		ctl, _, err := discover(nil)
-		if err == nil {
+		if err == nil && applied && len(record.Policy.Groups) > 0 {
+			matches, matchErr := ctl.StrategyMatches(r.Context(), record.Policy)
+			if matchErr == nil && matches {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]bool{"applied": true, "alreadyApplied": true})
+				return
+			}
+		}
+		if err == nil && applied {
+			policy, buildErr := ctl.BuildStrategy(r.Context(), options)
+			if buildErr == nil {
+				err = ctl.ApplyStrategyPolicy(r.Context(), policy)
+				if err == nil {
+					record.Policy = policy
+					record.Options = normalizedStrategyOptions(options)
+					err = saveStrategyRecord(statePath, record)
+				}
+			}
+		} else if err == nil {
 			var snapshot StrategySnapshot
 			snapshotReady := false
 			snapshot, err = ctl.CaptureStrategySnapshot(r.Context())
 			snapshotReady = err == nil
 			if err == nil {
-				err = saveStrategyState(statePath, snapshot)
-			}
-			if err == nil {
-				_, err = ctl.ApplyStrategyWithSnapshot(r.Context(), options)
+				policy, buildErr := ctl.BuildStrategy(r.Context(), options)
+				err = buildErr
+				if err == nil {
+					record = strategyState{Version: strategyStateVersion, Snapshot: snapshot, Policy: policy, Options: normalizedStrategyOptions(options)}
+					err = saveStrategyRecord(statePath, record)
+				}
+				if err == nil {
+					err = ctl.ApplyStrategyPolicy(r.Context(), policy)
+				}
 			}
 			if err != nil && snapshotReady {
 				if rollbackErr := ctl.RestoreStrategy(r.Context(), snapshot); rollbackErr != nil {
@@ -1265,6 +1719,8 @@ func strategyHandler(discover func(*Ctl) (*Ctl, ProxyPorts, error), statePath st
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		strategyMu.Lock()
+		defer strategyMu.Unlock()
 		snapshot, applied, err := loadStrategyState(statePath)
 		if err != nil {
 			http.Error(w, "RouteMind 策略状态不可读", http.StatusServiceUnavailable)
