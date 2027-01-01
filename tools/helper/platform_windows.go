@@ -18,16 +18,17 @@ import (
 )
 
 const (
-	createNoWindow        = 0x08000000
-	detachedProcess       = 0x00000008
-	createNewProcessGroup = 0x00000200
-	synchronizeAccess     = 0x00100000 // SYNCHRONIZE
-	waitTimeout           = 0x00000102 // WAIT_TIMEOUT
-	errorPipeBusy         = syscall.Errno(231)
-	errorAlreadyExists    = syscall.Errno(183)
-	mutexName             = `Local\RouteMindHelper`
-	runKey                = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-	runValue              = "RouteMind"
+	createNoWindow                 = 0x08000000
+	detachedProcess                = 0x00000008
+	createNewProcessGroup          = 0x00000200
+	synchronizeAccess              = 0x00100000 // SYNCHRONIZE
+	processQueryLimitedInformation = 0x1000
+	waitTimeout                    = 0x00000102 // WAIT_TIMEOUT
+	errorPipeBusy                  = syscall.Errno(231)
+	errorAlreadyExists             = syscall.Errno(183)
+	mutexName                      = `Local\RouteMindHelper`
+	runKey                         = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+	runValue                       = "RouteMind"
 )
 
 var (
@@ -35,6 +36,7 @@ var (
 	user32                          = syscall.NewLazyDLL("user32.dll")
 	procCreateMutexW                = kernel32.NewProc("CreateMutexW")
 	procOpenMutexW                  = kernel32.NewProc("OpenMutexW")
+	procOpenProcess                 = kernel32.NewProc("OpenProcess")
 	procMessageBoxW                 = user32.NewProc("MessageBoxW")
 	procGetNamedPipeServerProcessId = kernel32.NewProc("GetNamedPipeServerProcessId")
 	procQueryFullProcessImageNameW  = kernel32.NewProc("QueryFullProcessImageNameW")
@@ -87,7 +89,44 @@ func pipeCtl(path string) *Ctl {
 		}
 		return nil, lastErr
 	})
+	c.configPath = configPathForPipe(path)
 	return c
+}
+
+// configPathForPipe maps a discovered Mihomo named pipe to the generated
+// configuration served by that exact core. Mihomo intentionally omits
+// proxy-groups and rules from GET /configs.
+func configPathForPipe(path string) string {
+	exePath := pipeServerExecutable(path)
+	if exePath == "" {
+		return ""
+	}
+	return clashPartyConfigForCore(exePath, os.Getenv("APPDATA"))
+}
+
+func pipeServerExecutable(path string) string {
+	f, err := os.OpenFile(path, os.O_RDWR|syscall.FILE_FLAG_OVERLAPPED, 0)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	var pid uint32
+	result, _, _ := procGetNamedPipeServerProcessId.Call(uintptr(f.Fd()), uintptr(unsafe.Pointer(&pid)))
+	if result == 0 || pid == 0 {
+		return ""
+	}
+	h, _, _ := procOpenProcess.Call(processQueryLimitedInformation, 0, uintptr(pid))
+	if h == 0 {
+		return ""
+	}
+	defer syscall.CloseHandle(syscall.Handle(h))
+	buf := make([]uint16, syscall.MAX_PATH)
+	size := uint32(len(buf))
+	result, _, _ = procQueryFullProcessImageNameW.Call(h, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
+	if result == 0 || size == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf[:size])
 }
 
 func listPipes() []string {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -11,7 +12,7 @@ import (
 
 const shellPort = 47891
 
-func shellHandler(shellProxy func() (ProxyPorts, error)) http.Handler {
+func shellHandler(shellProxy func() (ProxyPorts, error)) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/shell-port", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -94,7 +95,27 @@ func listenShellPort() (net.Listener, error) {
 
 // serveShellPort 在本机提供 PowerShell 所需的数字端口；不参与选路或连接观测。
 func serveShellPort(ctx context.Context, ln net.Listener, readPorts func() (ProxyPorts, error)) error {
-	srv := &http.Server{Handler: shellHandler(readPorts), ReadHeaderTimeout: 5 * time.Second}
+	return serveShellPortWithStrategy(ctx, ln, readPorts, nil)
+}
+
+func serveShellPortWithStrategy(ctx context.Context, ln net.Listener, readPorts func() (ProxyPorts, error), discover func(*Ctl) (*Ctl, ProxyPorts, error)) error {
+	return serveShellPortWithStrategyState(ctx, ln, readPorts, discover, "")
+}
+
+func serveShellPortWithStrategyState(ctx context.Context, ln net.Listener, readPorts func() (ProxyPorts, error), discover func(*Ctl) (*Ctl, ProxyPorts, error), statePath string) error {
+	handler := shellHandler(readPorts)
+	if discover != nil {
+		token, err := ensureStrategyAuthToken(strategyAuthTokenPath(statePath))
+		if err != nil {
+			return err
+		}
+		if token != "" {
+			defer func() { _ = os.Remove(strategyAuthTokenPath(statePath)) }()
+		}
+		strategy := strategyHandler(discover, statePath, token)
+		handler.Handle("/strategy/", strategy)
+	}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	defer srv.Close()
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stop()

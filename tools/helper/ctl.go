@@ -23,6 +23,9 @@ type Ctl struct {
 	rt     roundTripFunc
 	openFn func(context.Context) (io.ReadWriteCloser, error)
 	Desc   string
+	// configPath is populated for discovered local cores whose generated
+	// config can be read without exposing it through the control API.
+	configPath string
 }
 
 type ProxyPorts struct {

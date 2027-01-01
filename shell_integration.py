@@ -24,6 +24,7 @@ from typing import Any
 
 
 HELPER_PORT = 47891
+STRATEGY_REQUEST_TIMEOUT = 90.0
 
 BLOCK_BEGIN = "# >>> RouteMind 26.6 PowerShell proxy (managed block) >>>"
 BLOCK_END = "# <<< RouteMind 26.6 PowerShell proxy (managed block) <<<"
@@ -236,6 +237,76 @@ def fetch_active_port(timeout: float = 1.0) -> int:
     if len(body) > 5 or not body.isdigit():
         raise ShellIntegrationError("RouteMind 辅助服务返回的代理端口不是有效的数字。")
     return _validate_port(int(body), "RouteMind 本地代理端口")
+
+
+def _strategy_request(
+    method: str, path: str, payload: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    helper_port = _helper_port_value()
+    body = None
+    headers = {"Accept": "application/json", "Connection": "close"}
+    data_root = os.environ.get("RM_DATA_DIR")
+    if data_root:
+        token_path = Path(data_root) / "strategy-auth.token"
+    else:
+        token_root = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        token_path = Path(token_root) / "RouteMind" / "strategy-auth.token"
+    try:
+        token = token_path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        token = ""
+    if token:
+        headers["X-RouteMind-Strategy-Token"] = token
+    if payload is not None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    connection = http.client.HTTPConnection(
+        "127.0.0.1", helper_port, timeout=STRATEGY_REQUEST_TIMEOUT
+    )
+    try:
+        connection.request(method, path, body=body, headers=headers)
+        with connection.getresponse() as response:
+            data = response.read(1 << 20)
+            if response.status < 200 or response.status >= 300:
+                raise ShellIntegrationError(
+                    f"RouteMind 策略接口失败：{path} HTTP {response.status}。"
+                )
+            if not data:
+                return {}
+            try:
+                value = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ShellIntegrationError(
+                    f"RouteMind 策略接口返回无效响应：{path}。"
+                ) from exc
+            if not isinstance(value, dict):
+                raise ShellIntegrationError(
+                    f"RouteMind 策略接口返回格式无效：{path}。"
+                )
+            return value
+    except ShellIntegrationError:
+        raise
+    except (OSError, http.client.HTTPException) as exc:
+        raise ShellIntegrationError(
+            f"无法连接 RouteMind 策略接口：{path}：{exc}"
+        ) from exc
+    finally:
+        connection.close()
+
+
+def _apply_strategy() -> bool:
+    result = _strategy_request("POST", "/strategy/apply", {})
+    return not bool(result.get("alreadyApplied"))
+
+
+def _restore_strategy() -> None:
+    _strategy_request("POST", "/strategy/restore", {})
+
+
+def strategy_status() -> dict[str, Any]:
+    """Return the helper's minimal applied/current/failure strategy status."""
+
+    return _strategy_request("GET", "/strategy/status")
 
 
 def _block_lines(port: int) -> list[str]:
@@ -1047,11 +1118,27 @@ def enable() -> str:
     a short Chinese summary on success.
     """
 
+    strategy_changed = False
     try:
+        strategy_changed = _apply_strategy()
         return _enable()
     except ShellIntegrationError:
+        if strategy_changed:
+            try:
+                _restore_strategy()
+            except ShellIntegrationError as restore_error:
+                raise ShellIntegrationError(
+                    f"启用 RouteMind PowerShell 代理失败，且策略回滚失败：{restore_error}"
+                ) from restore_error
         raise
     except Exception as exc:
+        if strategy_changed:
+            try:
+                _restore_strategy()
+            except ShellIntegrationError as restore_error:
+                raise ShellIntegrationError(
+                    f"启用 RouteMind PowerShell 代理失败，且策略回滚失败：{restore_error}"
+                ) from restore_error
         raise ShellIntegrationError(
             f"启用 RouteMind PowerShell 代理失败：{exc}"
         ) from exc
@@ -1065,6 +1152,7 @@ def disable() -> str:
     """
 
     try:
+        _restore_strategy()
         return _disable()
     except ShellIntegrationError:
         raise
